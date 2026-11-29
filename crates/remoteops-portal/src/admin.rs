@@ -197,6 +197,9 @@ impl PortalStore {
         let mut updated = previous.clone();
         updated.principal_id = destination.principal_id;
         updated.revision = next_revision(previous.revision)?;
+        if updated.agent_id.is_none() {
+            rotate_transferred_enrollment(&tx, &self.key, &updated)?;
+        }
         revoke_target(&tx, target_id)?;
         tx.execute(
             "UPDATE portal_assets SET principal_id=?1,revision=?2 WHERE target_id=?3",

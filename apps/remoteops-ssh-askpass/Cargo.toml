@@ -15,6 +15,9 @@ ProductName = "RemoteOps"
 OriginalFilename = "remoteops-ssh-askpass.exe"
 LegalCopyright = "Copyright (c) RemoteOps contributors"
 
+[dependencies]
+zeroize.workspace = true
+
 [build-dependencies]
 remoteops-build = { path = "../../crates/remoteops-build" }
 winresource.workspace = true

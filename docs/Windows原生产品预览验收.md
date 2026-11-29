@@ -12,7 +12,7 @@
 
 - 原生窗口与产品状态：[win32.rs](../apps/remoteops-agent-native-prototype/src/win32.rs)、[product_ui.rs](../apps/remoteops-agent-native-prototype/src/win32/product_ui.rs)、[product.rs](../apps/remoteops-agent-native-prototype/src/product.rs)、`src/product/runtime.rs`（0.2.0 原入口，0.3.0 已移至[共享宿主 runtime.rs](../crates/remoteops-agent-desktop-host/src/runtime.rs)）。
 - 公共执行与观察：[Agent lib.rs](../apps/remoteops-agent/src/lib.rs)、[operation_log.rs](../apps/remoteops-agent/src/operation_log.rs)、[observation.rs](../apps/remoteops-agent/src/observation.rs)。旧 GUI 只增加对新上下文事件的兼容忽略分支。
-- SSH 与凭据：[Device lib.rs](../crates/remoteops-device/src/lib.rs)、[ssh_plink.rs](../crates/remoteops-device/src/ssh_plink.rs)、[ssh_password_file.rs](../crates/remoteops-device/src/ssh_password_file.rs)、[askpass](../apps/remoteops-ssh-askpass/src/main.rs)、[公共脱敏](../crates/remoteops-audit/src/lib.rs)。
+- SSH 与凭据：[Device lib.rs](../crates/remoteops-device/src/lib.rs)、[ssh_plink.rs](../crates/remoteops-device/src/ssh_plink.rs)、[凭据通道](../crates/remoteops-device/src/ssh_credential.rs)、[askpass](../apps/remoteops-ssh-askpass/src/main.rs)、[公共脱敏](../crates/remoteops-audit/src/lib.rs)。
 - 分发与验收：[Copy-BundledPlink.ps1](../scripts/Copy-BundledPlink.ps1)、[产品测试](../scripts/Test-NativeGuiProduct.ps1)、[真实环回测试](../scripts/test-native-ui-e2e.mjs)、[UIA 客户端](../scripts/NativeGui-TestClient.ps1)、[Plink 许可与说明](../third-party/putty/README.md)。
 
 ## 共用只读观察窗
@@ -57,7 +57,7 @@ SSH 传输使用可控子进程和既有信任/ACL单测验证，串口使用真
 
 1. 用户明确暂缓真实 RDP 断开重连和实际 100%→150%→200%→100% 缩放。本轮不改变系统缩放或现场连接；后续需对最终产品入口单独复验。
 2. 真实交换机 SSH、物理串口、此前特殊网络／认证环境仍需现场验证。可控子进程、分片脱敏单测和本机普通命令不等于现场 SSH／串口通过。
-3. 临时凭据文件会在正常、失败、超时、取消路径尝试清理；Windows 外部文件共享锁仅有界重试 500 毫秒，持续占用或强制杀进程／断电时可能残留受当前身份 ACL 保护的文件。不是加密持久存储。
+3. 本轮验收时的旧版本使用临时密码文件，强制终止可能造成残留。现行 Agent 用一次性本地通道交接 SSH 密码，详见[安全模型](安全模型.md)。
 4. 当前身份查询与 askpass 协议探测使用同步子进程调用，尚未纳入后续 SSH 执行的 120 秒统一超时／取消预算；相关系统进程长期无响应的故障注入尚未验证。
 5. 资源内嵌释放及按需下载资源站属于后续分发架构，不在本次实现范围。
 

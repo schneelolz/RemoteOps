@@ -4598,6 +4598,7 @@ version = "0.2.0-preview.7"
 dependencies = [
  "remoteops-build",
  "winresource",
+ "zeroize",
 ]
 
 [[package]]

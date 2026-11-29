@@ -1620,7 +1620,15 @@ pub(super) fn command(app: &App, id: i32) {
         THEME_LIGHT => perform(app, ProductAction::SetAppearance(NativeAppearance::Light)),
         THEME_DARK => perform(app, ProductAction::SetAppearance(NativeAppearance::Dark)),
         STEP if snapshot.control_enabled && !snapshot.control_pending => {
-            perform(app, ProductAction::RequestControl { full: false });
+            if let Some(target) = snapshot.control_target.clone() {
+                perform(
+                    app,
+                    ProductAction::RequestControl {
+                        target,
+                        full: false,
+                    },
+                );
+            }
         }
         FULL if snapshot.control_enabled && !snapshot.control_pending => {
             confirm_full(app, &snapshot, false);
@@ -1719,15 +1727,21 @@ fn confirm_full(app: &App, snapshot: &ProductSnapshot, default: bool) {
             "Allow full control for this AI session? Subsequent operations will not require individual confirmation."),
          snapshot.t("确认本次完全控制", "Confirm session full control"))
     };
-    if confirm(app, message, title) {
-        perform(
-            app,
-            if default {
-                ProductAction::SaveDefaultControl { full: true }
-            } else {
-                ProductAction::RequestControl { full: true }
-            },
-        );
+    let (message, action) = if default {
+        (
+            message.to_owned(),
+            ProductAction::SaveDefaultControl { full: true },
+        )
+    } else if let Some(target) = snapshot.control_target.clone() {
+        (
+            format!("{message}\r\n\r\n{}", target.label(snapshot.language)),
+            ProductAction::RequestControl { target, full: true },
+        )
+    } else {
+        return;
+    };
+    if confirm(app, &message, title) {
+        perform(app, action);
     }
 }
 

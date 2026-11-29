@@ -11,11 +11,11 @@
 
 `scripts/Build-Windows.ps1` 常规发布会在全新的 Windows 输出根携带 Agent 所需的 `tools/plink.exe`、`tools/Plink-LICENCE.txt` 与 `remoteops-ssh-askpass.exe`。`-PlinkSourcePath` 默认指向上述本机已验证文件，其他构建机须显式指定官方匹配文件；不自动下载。`-IncludeNativePreview` 显式增加 `native-preview` 独立目录及同一组侧工具，不替换旧 `remoteops-agent-gui.exe`，默认不把预览当成正式版本。输出目录只允许不存在或为空的普通目录，拒绝覆盖已有交付；也拒绝链接/重解析路径。上层 `Build-Release.ps1` 同样在构建前拒绝已有非空目录，不再删除原发布根目录；旧 `-CleanLegacyArtifacts` 开关会明确拒绝执行，避免顺手删除仍需保留的旧版。上层也支持传递 `-PlinkSourcePath` 和 `-IncludeNativePreview`。
 
-组件复制在写入前核验固定 Plink SHA-256、官方许可证 SHA-256 `914288c99f1b97fdfba323ad56cd935b0f195ce399a650ea6b1039abb0e2d879` 和 helper 的 `--protocol-version` 输出 `remoteops-askpass-file-v1`。目的文件已存在时只接受相同摘要，许可证和 helper 也不例外；复制后再次核验。发布目录的 `bundled-tools.json` 记录组件摘要和 helper 协议，第三方清单另列 Plink 0.83 / MIT 及完整许可。
+组件复制在写入前核验固定 Plink SHA-256、官方许可证 SHA-256 `914288c99f1b97fdfba323ad56cd935b0f195ce399a650ea6b1039abb0e2d879` 和 helper 的 `--protocol-version` 输出 `remoteops-askpass-channel-v2`。目的文件已存在时只接受相同摘要，许可证和 helper 也不例外；复制后再次核验。发布目录的 `bundled-tools.json` 记录组件摘要和 helper 协议，第三方清单另列 Plink 0.83 / MIT 及完整许可。
 
 仅密码认证、未指定 identity_file 且现有 known_hosts 存在可精确映射的目标公钥时启用 Plink；以 SHA256 指纹传入 -hostkey 并使用 -batch，未知/变更密钥失败。未匹配、哈希主机名、证书/撤销规则和 identity_file 等保留 OpenSSH 兼容路径，不能静默丢掉传入的信任或私钥参数。新密码路径不再在首次连接时自动 keyscan/TOFU；未知目标或非默认端口缺少对应记录会明确失败，需先核对并固定主机密钥。这是对旧版自动信任行为的有意收紧，旧发布程序不修改。
 
-密码仅写入创建时即有当前身份专用 DACL 的随机临时凭据文件，Plink 使用 -pwfile；不放认证密码到进程命令参数/环境。OpenSSH fallback 改用新版 askpass 的 REMOTEOPS_SSH_PASSWORD_FILE 安全文件交接，环境只携带随机文件路径。新版 helper 不接受旧明文 REMOTEOPS_SSH_PASSWORD；旧 helper 未携带时明确失败，不降级回明文环境。RAII 在正常、启动失败、超时或取消路径尝试清理；Windows 共享锁会在 500 毫秒内重试，外部持续占用超过此界限时可能残留仅当前身份可读的文件。进程在操作系统强制杀死/断电时仍可能残留受 ACL 保护的文件，这不等于加密持久存储；不能宣称磁盘没有留下任何痕迹。
+Plink 的 `-pwfile` 参数现在指向一次性本机命名管道。Windows Agent 根据操作系统提供的管道客户端 PID 核对本次 SSH Job，OpenSSH 的 askpass 也使用同一交接方式。Unix Agent 核对套接字客户端的父进程。仅传递通道名，密码通过内核缓冲区传递，进程异常退出也不会留下明文凭据文件。OpenSSH 密码认证需要配套的 `remoteops-askpass-channel-v2` helper。
 
 SSH 的实际交换机回归需用户提供可用环境；模拟输出与本机 ACL 测试不代替现场通过。
 

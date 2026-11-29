@@ -1313,7 +1313,8 @@ impl Relay {
         let Some(password) = configured_password.filter(|value| !value.is_empty()) else {
             return Ok(());
         };
-        validate_admin_password(password).map_err(anyhow::Error::msg)?;
+        self.validate_admin_password(password, "")
+            .map_err(anyhow::Error::msg)?;
         let mut state = self.state.lock().await;
         if force_reset || state.admin_password_hash.is_none() {
             state.admin_password_hash = Some(hash_admin_password(password));
@@ -1324,6 +1325,9 @@ impl Relay {
 
     /// 验证管理页面密码。
     pub async fn admin_password_matches(&self, password: &str) -> bool {
+        if self.validate_admin_password(password, "").is_err() {
+            return false;
+        }
         let mut state = self.state.lock().await;
         let Some(stored) = state.admin_password_hash.as_ref() else {
             return false;
@@ -1350,6 +1354,7 @@ impl Relay {
         new_password: &str,
         source: &str,
         fallback_password: Option<&str>,
+        admin_token: &str,
     ) -> AdminActionOutcome {
         let mut state = self.state.lock().await;
         let valid = state
@@ -1360,7 +1365,11 @@ impl Relay {
                 && fallback_password.is_some_and(|configured| {
                     constant_time_bytes_eq(current_password.as_bytes(), configured.as_bytes())
                 }));
-        if !valid {
+        if !valid
+            || self
+                .validate_admin_password(current_password, admin_token)
+                .is_err()
+        {
             append_audit(
                 &mut state,
                 "admin_password_change",
@@ -1376,20 +1385,20 @@ impl Relay {
                 message: "当前密码不正确".to_owned(),
             };
         }
-        if let Err(error) = validate_admin_password(new_password) {
+        if let Err(error) = self.validate_admin_password(new_password, admin_token) {
             append_audit(
                 &mut state,
                 "admin_password_change",
                 Some("relay_admin".to_owned()),
                 false,
                 source,
-                &error,
+                error,
             );
             let _ = self.persist_state_locked(&state);
             return AdminActionOutcome {
                 success: false,
                 changed: false,
-                message: error,
+                message: error.to_owned(),
             };
         }
         state.admin_password_hash = Some(hash_admin_password(new_password));
@@ -1540,9 +1549,6 @@ impl Relay {
                         .finalize_agent_resume(agent_id, connection_generation)
                         .await
                     {
-                        if central_tools {
-                            self.send_tool_catalog(&sender);
-                        }
                         self.forward_connection_update(update).await;
                         info!(
                             agent_instance_id = %agent_id,
@@ -2728,6 +2734,7 @@ impl Relay {
                 }
             }
         }
+        self.send_tool_catalog(&state, agent_id);
         Some(update)
     }
 
@@ -3099,6 +3106,7 @@ impl Relay {
             for message in binding_messages {
                 let _ = sender.send(message);
             }
+            self.send_tool_catalog(&state, agent_id);
         }
         if let Some(sender) = replaced_controller_sender {
             let _ = sender.send(WireMessage::ConnectionRemoved {
@@ -4531,18 +4539,21 @@ fn token_fingerprint(token: &str) -> Option<String> {
     Some(hex::encode(Sha256::digest(token.as_bytes())))
 }
 
-const MIN_ADMIN_PASSWORD_CHARS: usize = 12;
-
-fn validate_admin_password(password: &str) -> Result<(), String> {
-    if password.chars().count() < MIN_ADMIN_PASSWORD_CHARS {
-        return Err(format!(
-            "管理密码至少需要 {MIN_ADMIN_PASSWORD_CHARS} 个字符"
-        ));
+impl Relay {
+    pub(crate) fn validate_admin_password(
+        &self,
+        value: &str,
+        admin_token: &str,
+    ) -> Result<(), &'static str> {
+        crate::admin_credentials::password(
+            value,
+            &[
+                &self.ai_controller_token,
+                &self.human_controller_token,
+                admin_token,
+            ],
+        )
     }
-    if password.len() > 1024 {
-        return Err("管理密码不能超过 1024 字节".to_owned());
-    }
-    Ok(())
 }
 
 fn hash_admin_password(password: &str) -> AdminPasswordHash {
@@ -8354,7 +8365,7 @@ mod tests {
         assert!(!relay.admin_password_matches(replacement).await);
 
         let outcome = relay
-            .admin_change_password(initial, replacement, "test", None)
+            .admin_change_password(initial, replacement, "test", None, "")
             .await;
         assert!(outcome.success);
         assert!(!relay.admin_password_matches(initial).await);
@@ -8400,9 +8411,41 @@ mod tests {
         assert!(!relay.admin_password_matches("wrong-password-123").await);
     }
 
-    #[test]
-    fn admin_password_requires_twelve_characters() {
-        assert!(validate_admin_password("123456789012").is_ok());
-        assert!(validate_admin_password("12345678901").is_err());
+    #[tokio::test]
+    async fn existing_example_password_requires_explicit_reset_and_cannot_be_restored() {
+        let relay = relay(Duration::minutes(10));
+        let example = "replace-with-a-long-random-password";
+        let replacement = "independent-fixture-secret-new";
+        relay.state.lock().await.admin_password_hash = Some(hash_admin_password(example));
+        assert!(!relay.admin_password_matches(example).await);
+        assert!(
+            relay
+                .initialize_admin_password(Some(example), true)
+                .await
+                .is_err()
+        );
+        relay
+            .initialize_admin_password(Some(replacement), true)
+            .await
+            .unwrap();
+        assert!(relay.admin_password_matches(replacement).await);
+        assert!(
+            !relay
+                .admin_change_password(replacement, example, "test", None, "")
+                .await
+                .success
+        );
+        assert!(
+            !relay
+                .admin_change_password(
+                    replacement,
+                    "fixture-management-token",
+                    "test",
+                    None,
+                    "fixture-management-token"
+                )
+                .await
+                .success
+        );
     }
 }

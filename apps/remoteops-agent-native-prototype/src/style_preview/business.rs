@@ -40,8 +40,7 @@ pub(super) struct Business {
     page_frame_samples: VecDeque<serde_json::Value>,
     setup_shown: bool,
     shown_tls: Option<String>,
-    // 仅保存确认框用途，不把默认授权与本次会话授权混为一谈。
-    pending_default: bool,
+    pending_grant: Option<ProductAction>,
     // 原生控件重建保留尚未保存的 Relay 输入。
     draft_relay: Option<String>,
     copy_error: bool,
@@ -81,7 +80,7 @@ impl Business {
             page_frame_samples: VecDeque::new(),
             setup_shown: false,
             shown_tls: None,
-            pending_default: false,
+            pending_grant: None,
             draft_relay: None,
             copy_error: false,
             copied_code: None,
@@ -444,6 +443,17 @@ pub(super) fn poll(app: &App) -> bool {
     true
 }
 
+fn open_grant(panel: &Panel, action: ProductAction) {
+    let app = panel.app();
+    let mut slot = app.business.borrow_mut();
+    let pending = &mut slot.as_mut().expect("业务宿主").pending_grant;
+    if pending.is_none() {
+        *pending = Some(action);
+    }
+    drop(slot);
+    app.open(Kind::Grant, panel.hwnd.get());
+}
+
 pub(super) fn command(panel: &Panel, id: i32) -> bool {
     let app = panel.app();
     if !has_business(app) {
@@ -526,53 +536,49 @@ pub(super) fn command(panel: &Panel, id: i32) -> bool {
             }
         }
         422 => {
-            perform(app, ProductAction::RequestControl { full: false });
+            let target = app
+                .state
+                .borrow()
+                .product
+                .as_ref()
+                .and_then(|snapshot| snapshot.control_target.clone());
+            if let Some(target) = target {
+                perform(
+                    app,
+                    ProductAction::RequestControl {
+                        target,
+                        full: false,
+                    },
+                );
+            }
         }
         423 => {
             let snapshot = app.state.borrow().product.clone().expect("业务快照");
-            if snapshot.control_enabled && !snapshot.control_pending {
-                app.business
-                    .borrow_mut()
-                    .as_mut()
-                    .expect("业务宿主")
-                    .pending_default = false;
-                app.open(Kind::Grant, panel.hwnd.get());
+            if let Some(target) = snapshot.control_target {
+                open_grant(panel, ProductAction::RequestControl { target, full: true });
             }
         }
         424 => {
             let checked = unsafe { SendMessageW(panel.control(424), BM_GETCHECK, 0, 0) } != 0;
             if checked {
-                app.business
-                    .borrow_mut()
-                    .as_mut()
-                    .expect("业务宿主")
-                    .pending_default = true;
                 decorate(panel);
-                app.open(Kind::Grant, panel.hwnd.get());
+                open_grant(panel, ProductAction::SaveDefaultControl { full: true });
             } else {
                 perform(app, ProductAction::SaveDefaultControl { full: false });
             }
         }
         443 => {
-            let default = app
+            let action = app
                 .business
-                .borrow()
-                .as_ref()
+                .borrow_mut()
+                .as_mut()
                 .expect("业务宿主")
-                .pending_default;
-            let action = if default {
-                ProductAction::SaveDefaultControl { full: true }
-            } else {
-                ProductAction::RequestControl { full: true }
-            };
-            if perform(app, action) {
-                app.business
-                    .borrow_mut()
-                    .as_mut()
-                    .expect("业务宿主")
-                    .pending_default = false;
-                dismiss(panel);
+                .pending_grant
+                .take();
+            if let Some(action) = action {
+                perform(app, action);
             }
+            dismiss(panel);
         }
         506 => {
             let relay = app
@@ -641,7 +647,7 @@ pub(super) fn close(panel: &Panel) -> bool {
                 .borrow_mut()
                 .as_mut()
                 .expect("业务宿主")
-                .pending_default = false;
+                .pending_grant = None;
             dismiss(panel);
             refresh_values(app);
             true
@@ -814,10 +820,14 @@ pub(super) fn text_for(panel: &Panel, id: i32, original: &str) -> String {
             text
         }
         441 => {
-            let default = app.business.borrow().as_ref().is_some_and(|business| business.pending_default);
+            let slot = app.business.borrow();
+            let grant = slot.as_ref().and_then(|business| business.pending_grant.as_ref());
+            let default = matches!(grant, Some(ProductAction::SaveDefaultControl { .. }));
             let text = if default { t("以后新连接将默认允许完全控制。\r\n工程师可以执行命令、SSH、串口和文件操作。\r\n仅在可信维护环境中允许。", "Future connections will allow full control by default.\r\nCommands, SSH, serial and file operations will be permitted.\r\nAllow only in a trusted maintenance environment.") }
                 else { t("本次会话将申请完全控制权限。\r\n工程师可执行命令、SSH、串口和文件操作。\r\n权限以服务端确认结果为准。", "Full control will be requested for this session.\r\nCommands, SSH, serial and file operations may be performed.\r\nPermission depends on the confirmed server result.") };
-            if state.business_error.is_empty() { text.into() } else { format!("{text}\r\n{}", state.business_error) }
+            if let Some(ProductAction::RequestControl { target, .. }) = grant {
+                format!("{text}\r\n\r\n{}", target.label(snapshot.language))
+            } else { text.into() }
         }
         461 => {
             let text = if state.english { format!("Exiting stops assistance and disconnects this computer.\r\n\r\nConnected controllers: {}\r\nRunning operations: {}", snapshot.controllers, snapshot.running_count) }

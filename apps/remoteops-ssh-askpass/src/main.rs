@@ -1,30 +1,66 @@
-//! OpenSSH askpass 的安全文件交接；环境只保存受 ACL 保护的文件路径。
+//! OpenSSH askpass 的单次本地凭据通道。
+
+use std::io::{self, Read as _, Write as _};
+use zeroize::Zeroizing;
 
 fn main() -> std::process::ExitCode {
     if std::env::args().nth(1).as_deref() == Some("--protocol-version") {
-        print!("remoteops-askpass-file-v1");
+        print!("remoteops-askpass-channel-v2");
         return std::process::ExitCode::SUCCESS;
     }
-    let Some(path) = std::env::var_os("REMOTEOPS_SSH_PASSWORD_FILE") else {
-        return std::process::ExitCode::FAILURE;
-    };
-    match read_password(std::path::Path::new(&path)) {
-        Ok(password) => {
-            // stdout 仅由 OpenSSH askpass 协议读取；不进入 RemoteOps 操作日志。
-            print!("{password}");
-            std::process::ExitCode::SUCCESS
-        }
-        Err(_) => std::process::ExitCode::FAILURE,
+    let result = std::env::var("REMOTEOPS_SSH_CHANNEL")
+        .ok()
+        .and_then(|name| {
+            let source = connect(&name).ok()?;
+            let value = read_password(source).ok()?;
+            io::stdout().lock().write_all(&value).ok()
+        });
+    if result.is_some() {
+        std::process::ExitCode::SUCCESS
+    } else {
+        std::process::ExitCode::FAILURE
     }
 }
 
-fn read_password(path: &std::path::Path) -> std::io::Result<String> {
-    use std::io::Read as _;
-    let file = std::fs::File::open(path)?;
-    let mut value = String::new();
-    file.take(65_537).read_to_string(&mut value)?;
-    if value.len() > 65_536 || value.contains(['\r', '\n', '\0']) {
-        return Err(std::io::ErrorKind::InvalidData.into());
+fn connect(name: &str) -> io::Result<impl io::Read> {
+    if !name.strip_prefix("remoteops-ssh-").is_some_and(|id| {
+        id.len() == 36
+            && id
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() || byte == b'-')
+    }) {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .security_qos_flags(0x10000)
+            .open(format!(r"\\.\pipe\{name}"))
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::{
+            linux::net::SocketAddrExt as _,
+            unix::net::{SocketAddr, UnixStream},
+        };
+        UnixStream::connect_addr(&SocketAddr::from_abstract_name(name.as_bytes())?)
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
+    {
+        std::os::unix::net::UnixStream::connect(std::path::Path::new("/tmp").join(name))
+    }
+}
+
+fn read_password(source: impl io::Read) -> io::Result<Zeroizing<Vec<u8>>> {
+    let mut value = Zeroizing::new(Vec::new());
+    source.take(65_538).read_to_end(&mut value)?;
+    if value.len() > 65_537
+        || value.pop() != Some(b'\n')
+        || value.iter().any(|byte| matches!(byte, 0 | b'\r' | b'\n'))
+    {
+        return Err(io::ErrorKind::InvalidData.into());
     }
     Ok(value)
 }
@@ -32,15 +68,17 @@ fn read_password(path: &std::path::Path) -> std::io::Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn file_protocol_reads_unicode_and_rejects_multiline_or_missing() {
-        let path =
-            std::env::temp_dir().join(format!("remoteops-askpass-test-{}", std::process::id()));
-        std::fs::write(&path, "测试秘密abc").unwrap();
-        assert_eq!(read_password(&path).unwrap(), "测试秘密abc");
-        std::fs::write(&path, "invalid\nsecret").unwrap();
-        assert!(read_password(&path).is_err());
-        std::fs::remove_file(&path).unwrap();
-        assert!(read_password(&path).is_err());
+    fn only_named_channels_and_complete_single_responses_are_accepted() {
+        assert!(connect("/tmp/plain-file").is_err());
+        assert!(connect(r"remoteops-ssh-..\unsafe").is_err());
+        assert_eq!(
+            &**read_password("测试秘密\n".as_bytes()).unwrap(),
+            "测试秘密".as_bytes()
+        );
+        for input in [b"partial".as_slice(), b"two\nlines\n", b"invalid\0\n"] {
+            assert!(read_password(input).is_err());
+        }
     }
 }

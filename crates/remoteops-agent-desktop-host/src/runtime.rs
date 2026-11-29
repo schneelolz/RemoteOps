@@ -298,29 +298,12 @@ impl RuntimeHost {
                 }
                 Ok(())
             }
-            ProductAction::RequestControl { full } => {
-                if self.pending_control.is_some() {
-                    return Err(state
-                        .t("正在等待权限确认", "Waiting for permission confirmation")
-                        .into());
-                }
-                let current = self.control_state().ok_or_else(|| {
-                    state
-                        .t("尚未获得有效会话权限", "No confirmed session permission")
-                        .to_owned()
-                })?;
-                if !self.can_change_control() {
-                    return Err(state
-                        .t(
-                            "当前会话不允许修改控制模式",
-                            "This session does not allow changing control mode",
-                        )
-                        .into());
-                }
+            ProductAction::RequestControl { full, target } => {
+                let expected = self.confirmed_control(target, state)?;
                 let id = self
                     .permission
                     .request_control(
-                        current,
+                        expected,
                         if full {
                             ControllerControlMode::FullAccess
                         } else {
@@ -1171,6 +1154,35 @@ impl RuntimeHost {
             .and_then(|binding| binding.control_state.clone())
     }
 
+    fn confirmed_control(
+        &self,
+        target: super::ControlTarget,
+        state: &ProductSnapshot,
+    ) -> Result<SessionControlState, String> {
+        if self.pending_control.is_some() {
+            return Err(state
+                .t("正在等待权限确认", "Waiting for permission confirmation")
+                .into());
+        }
+        if self.control_state().as_ref() != Some(&target.state) {
+            return Err(state
+                .t(
+                    "会话权限已变化，请重新打开确认框",
+                    "Session authority changed. Reopen the confirmation.",
+                )
+                .into());
+        }
+        if !self.can_change_control() {
+            return Err(state
+                .t(
+                    "当前会话不允许修改控制模式",
+                    "This session does not allow changing control mode",
+                )
+                .into());
+        }
+        Ok(target.state)
+    }
+
     fn can_change_control(&self) -> bool {
         self.bindings
             .iter()
@@ -1229,6 +1241,10 @@ impl RuntimeHost {
         state.disconnect_pending = self.pending_disconnect.is_some();
         let current = self.control_state();
         state.control_enabled = self.can_change_control() && !state.control_pending;
+        state.control_target = current
+            .clone()
+            .filter(|_| state.control_enabled)
+            .map(|state| super::ControlTarget { state });
         let expired = current.as_ref().is_some_and(|s| {
             s.mode == ControllerControlMode::FullAccess
                 && s.expires_at.is_some_and(|end| end <= chrono::Utc::now())
@@ -2309,6 +2325,48 @@ mod tests {
         assert!(state.control_enabled);
         assert!(!state.control_pending);
         assert!(state.control_error.is_some());
+    }
+
+    #[test]
+    fn full_control_confirmation_uses_the_displayed_binding_and_revision() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut host, mut state) = isolated_host(directory.path());
+        let original = binding();
+        host.bindings = vec![original.clone()];
+        host.update_control(&mut state);
+        let target = state.control_target.clone().unwrap();
+        let label = target.label(state.language);
+        assert!(label.contains(&target.state.controller_id.to_string()));
+        assert!(label.contains(&target.state.session_id.to_string()));
+        for field in 0..5 {
+            let mut changed = original.clone();
+            let authority = changed.control_state.as_mut().unwrap();
+            match field {
+                0 => authority.session_id = remoteops_domain::SessionId::new(),
+                1 => authority.controller_id = remoteops_domain::ControllerInstanceId::new(),
+                2 => authority.agent_generation += 1,
+                3 => authority.controller_generation += 1,
+                _ => authority.revision += 1,
+            }
+            host.bindings = vec![changed];
+            host.update_control(&mut state);
+            assert_eq!(
+                host.action(
+                    ProductAction::RequestControl {
+                        target: target.clone(),
+                        full: true
+                    },
+                    &mut state
+                )
+                .unwrap_err(),
+                "会话权限已变化，请重新打开确认框"
+            );
+            assert!(host.pending_control.is_none());
+        }
+        host.bindings = vec![original];
+        host.update_control(&mut state);
+        let expected = target.state.clone();
+        assert_eq!(host.confirmed_control(target, &state).unwrap(), expected);
     }
 
     #[test]

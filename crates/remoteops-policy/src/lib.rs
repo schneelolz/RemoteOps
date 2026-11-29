@@ -457,6 +457,9 @@ fn finish_risk_invocation(invocations: &mut Vec<String>, words: &mut Vec<String>
 }
 
 fn is_structured_readonly_command(shell: Option<ShellKind>, command: &str) -> bool {
+    if shell == Some(ShellKind::Cmd) {
+        return remoteops_domain::CmdQuery::parse(command).is_some();
+    }
     let command = command.trim();
     if command.is_empty()
         || command.len() > 4_096
@@ -471,35 +474,23 @@ fn is_structured_readonly_command(shell: Option<ShellKind>, command: &str) -> bo
         return false;
     };
     match shell {
-        Some(ShellKind::Cmd) => readonly_program_name(shell, program)
-            .is_some_and(|program| is_cmd_readonly(&program, command)),
         Some(ShellKind::WindowsPowerShell | ShellKind::PowerShell) => {
             is_literal_read(command)
                 || is_environment_read(command)
-                || readonly_program_name(shell, program)
-                    .is_some_and(|program| is_powershell_readonly(&program, command))
+                || remoteops_domain::PowerShellQuery::parse(command).is_some()
         }
-        Some(ShellKind::System) => readonly_program_name(shell, program)
-            .is_some_and(|program| is_posix_readonly(&program, command)),
-        None => false,
+        Some(ShellKind::System) => {
+            posix_program_name(program).is_some_and(|program| is_posix_readonly(program, command))
+        }
+        Some(ShellKind::Cmd) | None => false,
     }
 }
 
-// Do not infer executable identity from a caller-controlled basename. The sole
-// path exception preserves the existing IIS query at its fixed system location;
-// this does not trust arbitrary Windows directories, drive letters or modules.
-// Bare names still require a trusted target PATH/current directory and command
-// resolution environment. That cannot be verified by this string-only policy.
-fn readonly_program_name(shell: Option<ShellKind>, program: &str) -> Option<String> {
+fn posix_program_name(program: &str) -> Option<&str> {
     let program = program
         .strip_prefix('"')
         .and_then(|quoted| quoted.strip_suffix('"'))
         .unwrap_or(program);
-    if shell == Some(ShellKind::Cmd)
-        && program.eq_ignore_ascii_case(r"C:\Windows\System32\inetsrv\appcmd.exe")
-    {
-        return Some("appcmd.exe".to_owned());
-    }
     if program.is_empty()
         || !program
             .bytes()
@@ -507,12 +498,7 @@ fn readonly_program_name(shell: Option<ShellKind>, program: &str) -> Option<Stri
     {
         return None;
     }
-    // POSIX executable names are case-sensitive. Windows command lookup is not.
-    Some(if shell == Some(ShellKind::System) {
-        program.to_owned()
-    } else {
-        program.to_ascii_lowercase()
-    })
+    Some(program)
 }
 
 fn is_literal_read(command: &str) -> bool {
@@ -553,165 +539,6 @@ fn is_environment_read(command: &str) -> bool {
         && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-}
-
-fn is_cmd_readonly(program: &str, command: &str) -> bool {
-    match program {
-        "echo" | "ver" | "hostname" | "whoami" | "tasklist" | "systeminfo" | "netstat"
-        | "nslookup" | "ping" | "tracert" | "pathping" => true,
-        "arp" | "arp.exe" => is_cmd_arp_readonly(command),
-        "ipconfig" => command.split_whitespace().skip(1).all(|argument| {
-            matches!(
-                argument.to_ascii_lowercase().as_str(),
-                "/all" | "/displaydns"
-            )
-        }),
-        "route" => command
-            .split_whitespace()
-            .nth(1)
-            .is_some_and(|argument| argument.eq_ignore_ascii_case("print")),
-        "sc" | "sc.exe" => command.split_whitespace().nth(1).is_some_and(|argument| {
-            matches!(
-                argument.to_ascii_lowercase().as_str(),
-                "query" | "queryex" | "qc" | "enumdepend" | "getkeyname" | "getdisplayname"
-            )
-        }),
-        "appcmd" | "appcmd.exe" => is_appcmd_readonly(command),
-        _ => false,
-    }
-}
-
-fn is_cmd_arp_readonly(command: &str) -> bool {
-    let mut arguments = command.split_whitespace().skip(1).peekable();
-    match arguments.next() {
-        None => true,
-        Some("/?") => arguments.next().is_none(),
-        Some("-a" | "-g") => {
-            if arguments
-                .peek()
-                .is_some_and(|argument| argument.parse::<std::net::Ipv4Addr>().is_ok())
-            {
-                let _ = arguments.next();
-            }
-            while let Some(argument) = arguments.next() {
-                match argument {
-                    "-v" => {}
-                    "-N" => {
-                        if arguments
-                            .next()
-                            .is_none_or(|address| address.parse::<std::net::Ipv4Addr>().is_err())
-                        {
-                            return false;
-                        }
-                    }
-                    _ => return false,
-                }
-            }
-            true
-        }
-        Some(_) => false,
-    }
-}
-
-fn is_appcmd_readonly(command: &str) -> bool {
-    let mut arguments = command.split_whitespace().skip(1);
-    if !arguments
-        .next()
-        .is_some_and(|action| action.eq_ignore_ascii_case("list"))
-    {
-        return false;
-    }
-    arguments.next().is_some_and(|object| {
-        matches!(
-            object.trim_matches('"').to_ascii_lowercase().as_str(),
-            "site" | "app" | "apppool" | "vdir" | "config" | "wp" | "request" | "module" | "backup"
-        )
-    })
-}
-
-fn is_powershell_readonly(program: &str, command: &str) -> bool {
-    matches!(
-        program,
-        "get-process"
-            | "get-service"
-            | "get-computerinfo"
-            | "get-nettcpconnection"
-            | "get-netudpendpoint"
-            | "get-netipaddress"
-            | "get-netipconfiguration"
-            | "get-netroute"
-            | "get-ciminstance"
-            | "get-wmiobject"
-            | "get-childitem"
-            | "get-item"
-            | "get-content"
-            | "get-filehash"
-            | "get-acl"
-            | "get-location"
-            | "get-date"
-            | "get-command"
-            | "get-host"
-            | "get-variable"
-            | "test-path"
-            | "test-netconnection"
-            | "resolve-dnsname"
-            | "select-string"
-            | "write-output"
-    ) && is_simple_powershell_invocation(command)
-}
-
-fn is_simple_powershell_invocation(command: &str) -> bool {
-    if command.chars().any(is_powershell_smart_quote) {
-        return false;
-    }
-    let mut quote = None;
-    let mut chars = command.chars().peekable();
-    while let Some(character) = chars.next() {
-        match quote {
-            Some('\'') if character == '\'' => {
-                if chars.peek() == Some(&'\'') {
-                    let _ = chars.next();
-                } else {
-                    quote = None;
-                }
-            }
-            Some('"') if character == '"' => quote = None,
-            Some('"') if matches!(character, '$' | '`') => return false,
-            None if matches!(character, '\'' | '"') => quote = Some(character),
-            None if matches!(
-                character,
-                '(' | ')' | '{' | '}' | '[' | ']' | '$' | '@' | '='
-            ) =>
-            {
-                return false;
-            }
-            None if character == ':' && chars.peek() == Some(&':') => return false,
-            Some(_) | None => {}
-        }
-    }
-    if quote.is_some() {
-        return false;
-    }
-
-    !command.split_whitespace().any(|argument| {
-        let parameter = argument
-            .split_once(':')
-            .map_or(argument, |(name, _)| name)
-            .to_ascii_lowercase();
-        matches!(
-            parameter.as_str(),
-            "-outvariable"
-                | "-ov"
-                | "-errorvariable"
-                | "-ev"
-                | "-warningvariable"
-                | "-wv"
-                | "-informationvariable"
-                | "-iv"
-                | "-pipelinevariable"
-                | "-pv"
-        )
-    })
 }
 
 fn is_posix_readonly(program: &str, command: &str) -> bool {
@@ -1132,6 +959,30 @@ mod tests {
                     assert_readonly_query(shell, &format!("Write-Output {literal}"), false);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cmd_readonly_plan_accepts_only_complete_literal_invocations() {
+        use remoteops_domain::CmdQuery;
+        assert_eq!(
+            CmdQuery::parse("IPCONFIG /all"),
+            Some(CmdQuery::SystemTool {
+                executable: "ipconfig.exe",
+                arguments: vec!["/all"]
+            })
+        );
+        for text in [
+            "whoami\n",
+            "echo %PATH%",
+            "hostname %OPTIONS%",
+            "ver /?",
+            "echo ^word",
+            "ipconfig /all & ver",
+            "\u{2002}whoami",
+            r".\hostname",
+        ] {
+            assert_readonly_query(ShellKind::Cmd, text, false);
         }
     }
 

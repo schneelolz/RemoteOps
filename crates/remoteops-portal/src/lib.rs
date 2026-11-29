@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 /// 门户持久授权操作的返回结果。
 pub type PortalResult<T> = Result<T, PortalError>;
 const APPLICATION_ID: i64 = 0x524f_5054;
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const INVITATION_SECONDS: i64 = 600;
 
 /// 门户存储拥有独立数据库；运行态修改由 Relay 在同一目标状态锁内协调。
@@ -122,7 +122,7 @@ impl PortalStore {
         } else if application == APPLICATION_ID && version == 1 {
             tx.execute_batch(admin::SCHEMA)?;
             tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
-        } else if application != APPLICATION_ID || version != SCHEMA_VERSION {
+        } else if application != APPLICATION_ID || !matches!(version, 2 | SCHEMA_VERSION) {
             return Err(PortalError::Storage);
         }
         let (stored_owner, key): (String, Vec<u8>) =
@@ -131,6 +131,19 @@ impl PortalStore {
             })?;
         if stored_owner != owner_id.to_string() || key.len() != 32 {
             return Err(PortalError::Storage);
+        }
+        if version == 2 {
+            let transferred = tx
+                .prepare(
+                    "SELECT target_id FROM portal_assets WHERE agent_id IS NULL AND revision>1",
+                )?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            for target in transferred {
+                let asset = read_asset(&tx, &target)?;
+                rotate_transferred_enrollment(&tx, &key, &asset)?;
+            }
+            tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
         }
         let check: String = tx.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
         if check != "ok"
@@ -401,6 +414,30 @@ impl PortalStore {
         }
         tx.commit()?;
         Ok(asset)
+    }
+
+    /// 当前主体在迁移完成后领取尚未绑定的资产证明。
+    ///
+    /// # Errors
+    /// 身份或白名单无效、迁移尚未完成或资产已登记时拒绝交付。
+    pub fn claim_transferred_enrollment(
+        &self,
+        credential: &str,
+        target_id: &str,
+    ) -> PortalResult<CreatedAsset> {
+        let owner = self.authenticate_principal(credential)?;
+        let mut db = self.db()?;
+        let tx = db.transaction()?;
+        let asset = authorize_target(&tx, owner.principal_id, target_id)?;
+        admin::require_target_ready(&tx, target_id)?;
+        if asset.agent_id.is_some() || asset.revision <= 1 {
+            return Err(PortalError::Conflict);
+        }
+        tx.commit()?;
+        Ok(CreatedAsset {
+            enrollment_token: transferred_enrollment(&self.key, &asset),
+            asset,
+        })
     }
 
     /// 已登记资产即使集成被撤销也保持受管，不能退回自动签码模式。
@@ -907,6 +944,28 @@ fn unsigned_revision(value: i64) -> PortalResult<u64> {
 fn hash(value: &[u8]) -> [u8; 32] {
     Sha256::digest(value).into()
 }
+fn transferred_enrollment(key: &[u8], asset: &Asset) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("固定长度 HMAC 密钥有效");
+    mac.update(b"remoteops-transferred-enrollment-v1\0");
+    mac.update(asset.target_id.as_bytes());
+    mac.update(asset.principal_id.as_bytes());
+    mac.update(&asset.revision.to_be_bytes());
+    format!(
+        "rope1.{}.{}",
+        asset.target_id,
+        URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+    )
+}
+
+fn rotate_transferred_enrollment(db: &Connection, key: &[u8], asset: &Asset) -> PortalResult<()> {
+    let token = Zeroizing::new(transferred_enrollment(key, asset));
+    db.execute(
+        "UPDATE portal_assets SET enrollment_hash=?1 WHERE target_id=?2",
+        params![hash(token.as_bytes()).as_slice(), asset.target_id],
+    )?;
+    Ok(())
+}
+
 fn random_secret() -> String {
     let mut bytes = Zeroizing::new([0_u8; 32]);
     OsRng.fill_bytes(bytes.as_mut());

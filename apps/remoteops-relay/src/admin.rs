@@ -345,7 +345,13 @@ async fn login(
         .username
         .as_ref()
         .is_some_and(|username| constant_time_eq(request.username.as_bytes(), username.as_bytes()));
-    let password_valid = if state.relay.admin_password_configured().await {
+    let password_valid = if state
+        .relay
+        .validate_admin_password(&request.password, &state.token)
+        .is_err()
+    {
+        false
+    } else if state.relay.admin_password_configured().await {
         state.relay.admin_password_matches(&request.password).await
     } else {
         state.password.as_ref().is_some_and(|password| {
@@ -405,6 +411,7 @@ async fn change_password(
             &request.new,
             &request_source(&headers),
             state.password.as_deref().map(String::as_str),
+            &state.token,
         )
         .await;
     if !outcome.success {

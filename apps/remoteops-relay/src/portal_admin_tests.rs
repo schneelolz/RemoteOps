@@ -162,6 +162,23 @@ async fn actual_http_portal_admin_acl_transfer_and_idempotency() {
         .await;
     assert_eq!(status, 200, "{transfer_retry}");
     assert_eq!(transfer_retry, transfer_operation);
+    let claim_path = format!("/api/portal/v1/targets/{target}/transferred-enrollment");
+    assert_eq!(
+        fixture
+            .request("POST", &claim_path, Some(token_b), "")
+            .await
+            .0,
+        403
+    );
+    let (status, claimed) = fixture
+        .request("POST", &claim_path, Some(token_a), "")
+        .await;
+    assert_eq!(status, 200);
+    assert!(claimed["enrollment_token"].is_string());
+    assert_ne!(
+        claimed["enrollment_token"],
+        created_asset["enrollment_token"]
+    );
 
     // 原门户凭据继续有效，归属变化后只有目标主体能查询迁入资产。
     let portal_asset_path = "/api/portal/v1/assets/asset-l/remote-access";
@@ -207,6 +224,7 @@ async fn actual_http_portal_admin_acl_transfer_and_idempotency() {
         token_a,
         token_b,
         created_asset["enrollment_token"].as_str().unwrap(),
+        claimed["enrollment_token"].as_str().unwrap(),
     ] {
         assert!(!audit_json.contains(secret));
     }
