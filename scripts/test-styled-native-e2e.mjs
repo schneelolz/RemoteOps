@@ -932,16 +932,13 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=14 || a[0]!="--
       const english=await waitUi('actual_english_main',s=>text(s,307)==='Details');
       let preferences=JSON.parse(await fs.readFile(preferencesFile,'utf8'));
       check('language_menu_updates_ui_and_private_preferences',text(english,307)==='Details'&&preferences.language==='English');
-      const lightHandle=row(english,307)?.hwnd;
-      await ui('Command',5012);
-      const dark=await waitUi('actual_dark_page_rebuilt',s=>Boolean(row(s,307))&&row(s,307)?.hwnd!==lightHandle);
-      preferences=JSON.parse(await fs.readFile(preferencesFile,'utf8'));
-      check('dark_menu_rebuilds_ui_and_saves_preferences',row(dark,307)?.hwnd!==lightHandle&&preferences.appearance==='Dark');
-      const darkHandle=row(dark,307)?.hwnd;
-      await ui('Command',5011);
-      const light=await waitUi('actual_light_page_rebuilt',s=>Boolean(row(s,307))&&row(s,307)?.hwnd!==darkHandle);
-      preferences=JSON.parse(await fs.readFile(preferencesFile,'utf8'));
-      check('light_menu_rebuilds_ui_and_saves_preferences',row(light,307)?.hwnd!==darkHandle&&preferences.appearance==='Light');
+      const mainWindow = snapshot => snapshot.windows.find(w => w.class === 'RemoteOpsStylePreviewMain');
+      for (const [menu, appearance, dark] of [[5012,'Dark',true], [5011,'Light',false]]) {
+        await ui('Command',menu);
+        await waitUi('actual_'+appearance.toLowerCase()+'_title',s=>mainWindow(s)?.dark_title===dark);
+        preferences=JSON.parse(await fs.readFile(preferencesFile,'utf8'));
+        check(appearance.toLowerCase()+'_menu_updates_title_and_preferences',preferences.appearance===appearance);
+      }
       await ui('Command',5001);
       await waitUi('actual_chinese_restored',s=>text(s,307)==='连接详情');
       preferences=JSON.parse(await fs.readFile(preferencesFile,'utf8'));
