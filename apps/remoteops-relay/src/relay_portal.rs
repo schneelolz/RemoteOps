@@ -86,6 +86,23 @@ fn consumer(
     }
 }
 
+pub(super) fn portal_binding_allowed(
+    store: Option<&PortalStore>,
+    connection_id: Option<Uuid>,
+    agent: &AgentRecord,
+    controller_id: ControllerInstanceId,
+    controller: &ControllerRecord,
+) -> bool {
+    if agent.managed_target_id.is_none() {
+        return true;
+    }
+    store.zip(connection_id).is_some_and(|(store, id)| {
+        store
+            .connection_authorized(id, consumer(controller_id, controller), target(agent))
+            .is_ok()
+    })
+}
+
 fn check_expected_agent(
     request: &PairRequest,
     agent_id: remoteops_domain::AgentInstanceId,
@@ -516,28 +533,20 @@ impl Relay {
         else {
             return false;
         };
-        if agent.managed_target_id.is_none() {
-            return true;
-        }
         let Some(controller) = active_controller(state, controller_id, generation) else {
             return false;
         };
-        let Some(connection_id) = state
+        let connection_id = state
             .session_bindings
             .get(&session)
-            .and_then(|bindings| bindings.managed_connection_id)
-        else {
-            return false;
-        };
-        self.portal_store()
-            .and_then(|store| {
-                store.connection_authorized(
-                    connection_id,
-                    consumer(controller_id, controller),
-                    target(agent),
-                )
-            })
-            .is_ok()
+            .and_then(|bindings| bindings.managed_connection_id);
+        portal_binding_allowed(
+            self.portal_store.as_deref(),
+            connection_id,
+            agent,
+            controller_id,
+            controller,
+        )
     }
 
     pub(crate) async fn portal_create_principal(
@@ -553,6 +562,15 @@ impl Relay {
     ) -> PortalResult<CreatedAsset> {
         let _state = self.state.lock().await;
         self.portal_store()?.create_asset(request)
+    }
+    pub(crate) async fn portal_claim_transferred_enrollment(
+        &self,
+        bearer: &str,
+        target_id: &str,
+    ) -> PortalResult<CreatedAsset> {
+        let _state = self.state.lock().await;
+        self.portal_store()?
+            .claim_transferred_enrollment(bearer, target_id)
     }
     pub(crate) async fn portal_prepare_managed_enrollment(
         &self,

@@ -158,6 +158,49 @@ mod managed_portal_tests {
     }
 
     #[tokio::test]
+    async fn private_distribution_rechecks_durable_managed_authority() {
+        let fixture = ManagedFixture::new().await;
+        let relay = &fixture.relay;
+        let issued = fixture.issue().await;
+        let (controller, generation, _receiver) =
+            register_controller(relay, ControllerKind::Ai).await;
+        let paired = relay
+            .pair_controller(controller, generation, first_pair(&issued.code))
+            .await;
+        assert!(paired.error.is_none());
+        let store = relay.portal_store.as_deref().unwrap();
+        let connection = store
+            .status(fixture.principal_id, &fixture.asset_id, Utc::now())
+            .unwrap()
+            .connection
+            .unwrap();
+        assert_eq!(
+            relay.tool_sync_status().await["nodes"][0]["sync_status"],
+            "pending"
+        );
+        store
+            .close_connection(
+                fixture.principal_id,
+                connection.connection_id,
+                Some(connection.revision),
+                Utc::now(),
+            )
+            .unwrap();
+        assert!(
+            relay
+                .state
+                .lock()
+                .await
+                .session_bindings
+                .contains_key(&issued.invitation.target.session_id)
+        );
+        assert_eq!(
+            relay.tool_sync_status().await["nodes"][0]["sync_status"],
+            "unpaired"
+        );
+    }
+
+    #[tokio::test]
     async fn delegated_asset_registers_redeems_and_closes() {
         let fixture =
             ManagedFixture::with_asset(format!("opscenter-managed-{}", "a".repeat(64)), true).await;

@@ -152,6 +152,18 @@ function qualityApplicationReport() {
   return report;
 }
 
+test('接受原生页面帧计时并拒绝格式不符的样本', () => {
+  const frame = {kind:'main',initial:false,total_us:200,prepare_us:10,fonts_us:0,declare_us:90,
+    decorate_us:60,restore_us:8,prune_us:1,work:{created:0,reused:3,removed:0,text_writes:1,
+      font_changes:0,moves:0,create_us:0,text_us:9,font_us:0,move_us:0,readonly_us:0}};
+  const report = cleanApplicationReport();
+  report.metrics.page_slowest_frame = frame;
+  report.metrics.page_frame_samples = [frame];
+  assert.equal(classifyCleanQualityExit(report,0),'passed');
+  report.metrics.page_frame_samples = [{...frame,work:{...frame.work,moves:-1}}];
+  assert.equal(classifyCleanQualityExit(report,0),'critical');
+});
+
 test('正常退出和纯性能退出分别记录，性能门限仍为100ms', () => {
   const clean=cleanApplicationReport();
   assert.equal(classifyCleanQualityExit(clean,0),'passed');

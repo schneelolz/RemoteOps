@@ -351,8 +351,8 @@ fn publish_new(temporary: &Path, destination: &Path) -> std::io::Result<()> {
 fn private_new_file(path: &Path) -> Result<File, DeviceError> {
     #[cfg(windows)]
     {
-        let sid = crate::ssh_password_file::current_sid()?;
-        crate::ssh_password_file::create_private_file(path, &sid)
+        let sid = crate::private_files::current_sid()?;
+        crate::private_files::create_private_file(path, &sid)
             .map_err(|_| invalid("无法创建当前用户专属的内置工具文件"))
     }
     #[cfg(not(windows))]

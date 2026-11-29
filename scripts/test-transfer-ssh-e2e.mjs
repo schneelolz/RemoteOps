@@ -266,7 +266,7 @@ async function main(options) {
     const helperSource = path.join(directories['mcp-package'], 'FixturePrompt.cs');
     await fs.writeFile(helperSource, `using System; using System.IO; using System.Text; using System.Collections.Generic; using System.Web.Script.Serialization;
 class FixturePrompt { static int Main(string[] a) { try {
- if(a.Length!=10 || a[0]!="--host" || a[1]!="127.0.0.1" || a[2]!="--port" || a[3]!=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_SSH_PORT") || a[4]!="--username" || a[5]!="remoteops-fixture" || a[6]!="--command-sha256" || !System.Text.RegularExpressions.Regex.IsMatch(a[7],"^[0-9a-f]{64}$")||a[8]!="--language"||(a[9]!="zh-CN"&&a[9]!="en-US")) return 3;
+ if(a.Length!=14 || a[0]!="--purpose" || a[1]!="ssh" || a[2]!="--browser-target" || a[3]!="" || a[4]!="--host" || a[5]!="127.0.0.1" || a[6]!="--port" || a[7]!=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_SSH_PORT") || a[8]!="--username" || a[9]!="remoteops-fixture" || a[10]!="--command-sha256" || !System.Text.RegularExpressions.Regex.IsMatch(a[11],"^[0-9a-f]{64}$")||a[12]!="--language"||(a[13]!="zh-CN"&&a[13]!="en-US")) return 3;
  string p=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_PASSWORD_FILE"); string n=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_PROMPT_COUNT_FILE");
  string value=File.ReadAllText(p,new UTF8Encoding(false,true)); int count=File.Exists(n)?Int32.Parse(File.ReadAllText(n)):0; File.WriteAllText(n,(count+1).ToString());
  Console.OutputEncoding=new UTF8Encoding(false); Console.Write(new JavaScriptSerializer().Serialize(new Dictionary<string,object>{{"action","use_once"},{"password",value}})); return 0;
@@ -541,15 +541,9 @@ class FixturePrompt { static int Main(string[] a) { try {
     }, () => { cancelCompleted = true; cancelRpcFailed = true; return { isError: true }; });
     await until('cancellable_ssh_has_actual_first_frame', async () => (await readEvents()).some(event =>
       event.payload?.type === 'output_chunk' && event.payload.text.includes('FIXTURE-FIRST')));
-    const activeCredentials = (await fs.readdir(directories['agent-temp'])).filter(name => /^remoteops-ssh-.*\.pw$/i.test(name));
-    check('running_ssh_uses_owned_fixture_temp_credential', !cancelCompleted && activeCredentials.length === 1);
-    const credentialAcl = await command('pwsh.exe', ['-NoProfile', '-Command',
-      `$acl=Get-Acl -LiteralPath ${ps(path.join(directories['agent-temp'], activeCredentials[0]))}; `
-      + '$sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; '
-      + 'if(-not $acl.AreAccessRulesProtected -or @($acl.Access).Count -ne 1 -or '
-      + '$acl.Access[0].IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value -cne $sid.Value){exit 7}; '
-      + '[Console]::Out.Write("ACL_OK")']);
-    check('actual_agent_password_file_protected_user_only', credentialAcl.stdout === 'ACL_OK');
+    const credentialFiles = async () => (await Promise.all([agentRoot, directories['agent-temp']].map(directory =>
+      fs.readdir(directory, { recursive: true })))).flat().filter(name => /^remoteops-ssh-.*\.pw$/i.test(path.basename(name)));
+    check('running_ssh_has_no_transfer_or_temporary_password_file', !cancelCompleted && (await credentialFiles()).length === 0);
     const closed = await tool('close_connection');
     check('close_connection_closes_actual_ssh_session', succeeded(closed));
     sid = null;
@@ -564,11 +558,7 @@ class FixturePrompt { static int Main(string[] a) { try {
     numbers.ssh_auth_accepted = cancelledStats.auth_accepted;
     numbers.ssh_auth_rejected = cancelledStats.auth_rejected;
     numbers.ssh_exec_rejected = cancelledStats.exec_rejected;
-    const credentials = await until('fixture_credentials_removed_after_cancel', async () => {
-      const names = await fs.readdir(directories['agent-temp']);
-      return names.filter(name => /^remoteops-ssh-.*\.pw$/i.test(name)).length === 0;
-    }, 10000);
-    check('cancelled_runssh_removes_private_credentials', credentials === true);
+    check('cancelled_ssh_leaves_no_password_file', (await credentialFiles()).length === 0);
     check('no_synthetic_password_in_controller_or_agent_outputs', states.every(state =>
       syntheticSecrets.every(value => !state.stdout.includes(value) && !state.stderr.includes(value))));
     check('no_synthetic_password_in_events', syntheticSecrets.every(value => !JSON.stringify(streamedEvents).includes(value)));

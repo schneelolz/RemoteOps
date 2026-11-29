@@ -84,7 +84,17 @@ export function classifyCleanQualityExit(report, exitCode) {
   }
   const metrics = report.metrics;
   const nullable = new Set(['observer_text_matches_model_on_close', 'rendered_text_matches_model_on_close']);
+  const nonnegative = value => Number.isSafeInteger(value) && value >= 0;
+  const timings = ['total_us','prepare_us','fonts_us','declare_us','decorate_us','restore_us','prune_us'];
+  const counters = ['created','reused','removed','text_writes','font_changes','moves',
+    'create_us','text_us','font_us','move_us','readonly_us'];
+  const validFrame = frame => record(frame) && typeof frame.kind === 'string' && safeName.test(frame.kind)
+    && typeof frame.initial === 'boolean' && Object.keys(frame).length === timings.length + 3
+    && timings.every(key => nonnegative(frame[key])) && record(frame.work)
+    && Object.keys(frame.work).length === counters.length && counters.every(key => nonnegative(frame.work[key]));
   for (const [name, value] of Object.entries(metrics)) {
+    if (name === 'page_slowest_frame' && (value === null || validFrame(value))) continue;
+    if (name === 'page_frame_samples' && Array.isArray(value) && value.length <= 64 && value.every(validFrame)) continue;
     if (!safeName.test(name) || !(typeof value === 'boolean' ||
         typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ||
         value === null && nullable.has(name))) return 'critical';

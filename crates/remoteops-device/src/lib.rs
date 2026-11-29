@@ -16,9 +16,15 @@ pub use ssh_host_keys::{
 };
 #[cfg(any(windows, unix))]
 #[allow(unsafe_code)]
-mod ssh_password_file;
+mod private_files;
+#[allow(unsafe_code)]
+mod ssh_credential;
+use ssh_credential::PasswordChannel;
 #[cfg(windows)]
 mod ssh_plink;
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_program;
 pub use file_commit::FileCommitControl;
 
 use std::{
@@ -1412,7 +1418,7 @@ pub fn protect_instance_directory(path: &Path) -> Result<(), DeviceError> {
             }
         }
     }
-    ssh_password_file::protect_directory(path)
+    private_files::protect_directory(path)
 }
 
 impl SystemDevice {
@@ -1459,6 +1465,17 @@ impl SystemDevice {
     #[must_use]
     pub fn has_bundled_ssh(&self) -> bool {
         self.bundled_tools.is_some()
+    }
+
+    /// 返回探测版本与启动连接共用的系统 OpenSSH 路径。
+    ///
+    /// # Errors
+    /// Windows 无法解析系统目录时返回错误。
+    pub fn openssh_executable() -> Result<PathBuf, DeviceError> {
+        #[cfg(windows)]
+        return windows_program::system(r"OpenSSH\ssh.exe");
+        #[cfg(not(windows))]
+        Ok(PathBuf::from("/usr/bin/ssh"))
     }
 
     /// 返回主机密钥扫描能力；Windows 只承认内嵌组件或摘要核验的固定随包路径。
@@ -1520,9 +1537,10 @@ impl SystemDevice {
     fn apply_process_context(&self, command: &mut Command) {
         if let Some(directory) = &self.working_directory {
             let directory = path_for_child_process(directory);
-            command
-                .current_dir(&directory)
-                .env("REMOTEOPS_TRANSFER_ROOT", &directory);
+            if command.as_std().get_current_dir().is_none() {
+                command.current_dir(&directory);
+            }
+            command.env("REMOTEOPS_TRANSFER_ROOT", &directory);
         }
     }
 
@@ -1823,9 +1841,17 @@ impl SystemDevice {
     ) -> Result<(String, Vec<String>), DeviceError> {
         #[cfg(windows)]
         {
+            let query = match shell {
+                ShellKind::WindowsPowerShell | ShellKind::PowerShell => {
+                    remoteops_domain::PowerShellQuery::parse(command)
+                        .map(windows_program::powershell_query)
+                }
+                ShellKind::Cmd | ShellKind::System => None,
+            };
+            let command = query.as_deref().unwrap_or(command);
             match shell {
                 ShellKind::Cmd | ShellKind::System => Ok((
-                    "cmd.exe".to_owned(),
+                    path_for_child_process(&windows_program::system("cmd.exe")?),
                     vec![
                         "/D".to_owned(),
                         "/S".to_owned(),
@@ -1834,7 +1860,9 @@ impl SystemDevice {
                     ],
                 )),
                 ShellKind::WindowsPowerShell => Ok((
-                    "powershell.exe".to_owned(),
+                    path_for_child_process(&windows_program::system(
+                        r"WindowsPowerShell\v1.0\powershell.exe",
+                    )?),
                     vec![
                         "-NoLogo".to_owned(),
                         "-NoProfile".to_owned(),
@@ -1844,7 +1872,7 @@ impl SystemDevice {
                     ],
                 )),
                 ShellKind::PowerShell => Ok((
-                    "pwsh.exe".to_owned(),
+                    path_for_child_process(&windows_program::pwsh()?),
                     vec![
                         "-NoLogo".to_owned(),
                         "-NoProfile".to_owned(),
@@ -1901,11 +1929,14 @@ impl SystemDevice {
         #[cfg(windows)]
         {
             match shell {
-                ShellKind::Cmd | ShellKind::System => {
-                    Ok(("cmd.exe".to_owned(), vec!["/D".to_owned(), "/Q".to_owned()]))
-                }
+                ShellKind::Cmd | ShellKind::System => Ok((
+                    path_for_child_process(&windows_program::system("cmd.exe")?),
+                    vec!["/D".to_owned(), "/Q".to_owned()],
+                )),
                 ShellKind::WindowsPowerShell => Ok((
-                    "powershell.exe".to_owned(),
+                    path_for_child_process(&windows_program::system(
+                        r"WindowsPowerShell\v1.0\powershell.exe",
+                    )?),
                     vec![
                         "-NoLogo".to_owned(),
                         "-NoProfile".to_owned(),
@@ -1916,7 +1947,7 @@ impl SystemDevice {
                     ],
                 )),
                 ShellKind::PowerShell => Ok((
-                    "pwsh.exe".to_owned(),
+                    path_for_child_process(&windows_program::pwsh()?),
                     vec![
                         "-NoLogo".to_owned(),
                         "-NoProfile".to_owned(),
@@ -1962,6 +1993,33 @@ impl SystemDevice {
     }
 
     fn process_for_shell(&self, shell: ShellKind, text: &str) -> Result<Command, DeviceError> {
+        #[cfg(windows)]
+        if matches!(shell, ShellKind::Cmd | ShellKind::System)
+            && let Some(query) = remoteops_domain::CmdQuery::parse(text)
+        {
+            return match query {
+                remoteops_domain::CmdQuery::SystemTool {
+                    executable,
+                    arguments,
+                } => {
+                    let path = windows_program::system(executable)?;
+                    let mut command = Command::new(&path);
+                    command
+                        .args(arguments)
+                        .current_dir(path.parent().expect("系统工具位于系统目录"));
+                    Ok(command)
+                }
+                remoteops_domain::CmdQuery::Builtin(literal) => {
+                    let path = windows_program::system("cmd.exe")?;
+                    let mut command = Command::new(&path);
+                    command
+                        .args(["/D", "/V:OFF", "/C"])
+                        .raw_arg(literal)
+                        .current_dir(path.parent().expect("CMD 位于系统目录"));
+                    Ok(command)
+                }
+            };
+        }
         let (executable, arguments) = self.command_for_shell(shell, text)?;
         let mut command = Command::new(executable);
         #[cfg(windows)]
@@ -2043,6 +2101,7 @@ impl SystemDevice {
             output,
             output_encoding,
             environment,
+            None,
         )
         .await
     }
@@ -2054,16 +2113,17 @@ impl SystemDevice {
         output: mpsc::UnboundedSender<CommandOutputChunk>,
         output_encoding: ProcessOutputEncoding,
         mut environment: Vec<(String, String)>,
+        credential: Option<PasswordChannel>,
     ) -> Result<CommandResult, DeviceError> {
         command
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         self.apply_process_context(&mut command);
-        // 内部旧协议的口令环境绝不继承；安全文件路径只由本次调用显式设置。
         command
             .env_remove("REMOTEOPS_SSH_PASSWORD")
-            .env_remove("REMOTEOPS_SSH_PASSWORD_FILE");
+            .env_remove("REMOTEOPS_SSH_PASSWORD_FILE")
+            .env_remove("REMOTEOPS_SSH_CHANNEL");
         command.envs(environment.iter().cloned());
         let child_result = spawn_managed_process(command);
         for (_, value) in &mut environment {
@@ -2102,7 +2162,7 @@ impl SystemDevice {
         let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds.max(1)));
         tokio::pin!(deadline);
         let status = tokio::select! {
-            result = child.wait_for_parent() => {
+            result = child.wait_with_password(credential) => {
                 result.map_err(|error| DeviceError::Operation(error.to_string()))?
             }
             () = output_limit_notify.notified() => {
@@ -2158,7 +2218,7 @@ impl ShellProvider for SystemDevice {
         {
             shells.push(ShellKind::Cmd);
             shells.push(ShellKind::WindowsPowerShell);
-            if command_exists("pwsh.exe") {
+            if windows_program::pwsh().is_ok_and(|path| path.is_file()) {
                 shells.push(ShellKind::PowerShell);
             }
         }
@@ -2193,6 +2253,7 @@ impl ShellProvider for SystemDevice {
             output,
             output_encoding,
             Vec::new(),
+            None,
         )
         .await
     }
@@ -2215,6 +2276,7 @@ impl ShellProvider for SystemDevice {
             output,
             output_encoding,
             Vec::new(),
+            None,
         )
         .await
     }
@@ -2845,38 +2907,29 @@ impl SystemDevice {
                 && let Some(mut arguments) =
                     ssh_plink::arguments(&known_hosts_file, host, port, username, command)?
             {
-                let credential = password
-                    .as_ref()
-                    .map(|value| {
-                        ssh_password_file::PasswordFile::new_in(
-                            value,
-                            &self.transfer_root.join(".tmp"),
-                        )
-                    })
-                    .transpose()?;
-                if let Some(credential) = &credential {
-                    let index = arguments.len() - 2;
-                    arguments.splice(
-                        index..index,
-                        [
-                            "-pwfile".to_owned(),
-                            path_for_child_process(credential.path()),
-                        ],
-                    );
-                }
+                let credential = PasswordChannel::new(password.expect("密码模式已检查"))?;
+                let index = arguments.len() - 2;
+                arguments.splice(
+                    index..index,
+                    ["-pwfile".to_owned(), credential.plink_path()],
+                );
+                let mut process = Command::new(plink);
+                process
+                    .args(arguments)
+                    .current_dir(plink.parent().expect("Plink 位于组件目录"));
                 backend = "plink";
                 execution.backend = backend;
                 execution.selection_reason = "bundled_plink_exact_pinned_keys";
                 ssh_backend_preparing(&output, "Plink", "已找到随包组件与精确固定密钥");
                 let diagnostic_output = output.clone();
                 let result = self
-                    .run_process_streaming_with_environment(
-                        path_for_child_process(plink),
-                        arguments,
+                    .run_prepared_process_streaming(
+                        process,
                         timeout_seconds,
                         output,
                         ProcessOutputEncoding::Utf8,
                         Vec::new(),
+                        Some(credential),
                     )
                     .await;
                 let result = classify_ssh_result("plink", result)?;
@@ -2953,14 +3006,19 @@ impl SystemDevice {
                         std::env::current_exe()
                             .ok()
                             .and_then(|path| {
-                                path.parent()
-                                    .map(|parent| parent.join("remoteops-ssh-askpass.exe"))
+                                path.parent().map(|parent| {
+                                    parent.join(format!(
+                                        "remoteops-ssh-askpass{}",
+                                        env::consts::EXE_SUFFIX
+                                    ))
+                                })
                             })
                             .filter(|path| path.is_file())
                     })
                     .ok_or_else(|| {
                         DeviceError::InvalidInput(
-                            "密码 SSH 需要与 Agent 同目录的 remoteops-ssh-askpass.exe".to_owned(),
+                            "密码 SSH 需要与 Agent 同目录的 remoteops-ssh-askpass helper"
+                                .to_owned(),
                         )
                     })?;
                 let (probe_output, receiver) = mpsc::unbounded_channel();
@@ -2976,11 +3034,12 @@ impl SystemDevice {
                     )
                     .await
                     .is_ok_and(|result| {
-                        result.exit_code == Some(0) && result.stdout == "remoteops-askpass-file-v1"
+                        result.exit_code == Some(0)
+                            && result.stdout == "remoteops-askpass-channel-v2"
                     });
                 if !compatible {
                     return Err(DeviceError::InvalidInput(
-                        "SSH fallback 需要支持安全文件协议的新版 askpass helper".to_owned(),
+                        "SSH fallback 需要支持凭据通道的新版 askpass helper".to_owned(),
                     ));
                 }
                 arguments.extend([
@@ -2991,19 +3050,14 @@ impl SystemDevice {
                     "-o".to_owned(),
                     "PubkeyAuthentication=no".to_owned(),
                 ]);
-                credential = Some(ssh_password_file::PasswordFile::new_in(
-                    &password,
-                    &self.transfer_root.join(".tmp"),
-                )?);
+                let channel = PasswordChannel::new(password)?;
                 environment.extend([
                     ("SSH_ASKPASS".to_owned(), path_for_child_process(&askpass)),
                     ("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned()),
                     ("DISPLAY".to_owned(), "remoteops".to_owned()),
-                    (
-                        "REMOTEOPS_SSH_PASSWORD_FILE".to_owned(),
-                        path_for_child_process(credential.as_ref().expect("凭据已创建").path()),
-                    ),
+                    ("REMOTEOPS_SSH_CHANNEL".to_owned(), channel.name.clone()),
                 ]);
+                credential = Some(channel);
             }
             arguments.extend([
                 "-p".to_owned(),
@@ -3011,19 +3065,22 @@ impl SystemDevice {
                 format!("{username}@{host}"),
                 command.to_owned(),
             ]);
-            let executable = if cfg!(windows) { "ssh.exe" } else { "ssh" };
+            let executable = Self::openssh_executable()?;
+            let mut process = Command::new(&executable);
+            process
+                .args(arguments)
+                .current_dir(executable.parent().expect("OpenSSH 位于系统目录"));
             let diagnostic_output = output.clone();
             let result = self
-                .run_process_streaming_with_environment(
-                    executable.to_owned(),
-                    arguments,
+                .run_prepared_process_streaming(
+                    process,
                     timeout_seconds,
                     output,
                     ProcessOutputEncoding::Utf8,
                     environment,
+                    credential,
                 )
                 .await;
-            drop(credential);
             let result = classify_ssh_result("openssh", result)?;
             ssh_diagnostic_hint(&diagnostic_output, "openssh", &result);
             Ok(result)
@@ -3238,24 +3295,21 @@ mod ssh_streaming_tests {
 
     #[tokio::test]
     async fn ssh_spawn_failure_releases_credential() {
-        let credential = ssh_password_file::PasswordFile::new("fake-test-secret").unwrap();
-        let path = credential.path().to_owned();
+        let credential = PasswordChannel::new(Zeroizing::new("test-only".into())).unwrap();
+        let pipe = credential.plink_path();
         let (sender, _receiver) = mpsc::unbounded_channel();
         let result = SystemDevice::new()
-            .run_process_streaming_with_environment(
-                path.with_extension("missing-executable")
-                    .display()
-                    .to_string(),
-                Vec::new(),
+            .run_prepared_process_streaming(
+                Command::new(windows_program::system("remoteops-missing-fixture.exe").unwrap()),
                 1,
                 sender,
                 ProcessOutputEncoding::Utf8,
                 Vec::new(),
+                Some(credential),
             )
             .await;
         assert!(result.is_err());
-        drop(credential);
-        assert!(!path.exists());
+        assert!(std::fs::File::open(pipe).is_err());
     }
 }
 
@@ -3737,6 +3791,7 @@ fn validate_service_name(service_name: &str) -> Result<(), DeviceError> {
     Ok(())
 }
 
+#[cfg(any(not(windows), test))]
 fn command_exists(executable: &str) -> bool {
     let locator = if cfg!(windows) { "where" } else { "which" };
     let mut command = std::process::Command::new(locator);
@@ -4447,6 +4502,60 @@ mod tests {
 
         assert_eq!(result.exit_code, Some(0));
         assert!(result.stdout.contains("REMOTEOPS_CONCURRENT_ONESHOT"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cmd_queries_pin_executables_and_working_directory() {
+        let directory = TestDirectory::new("cmd-resolution");
+        std::fs::write(directory.0.join("whoami.exe"), b"inert fixture").unwrap();
+        let device = SystemDevice::with_transfer_root(&directory.0).unwrap();
+        for (text, exe, args) in [
+            ("whoami /all", "whoami.exe", vec!["/all"]),
+            (
+                "appcmd list site",
+                r"inetsrv\appcmd.exe",
+                vec!["list", "site"],
+            ),
+        ] {
+            let mut command = device.process_for_shell(ShellKind::Cmd, text).unwrap();
+            device.apply_process_context(&mut command);
+            let expected = windows_program::system(exe).unwrap();
+            assert_eq!(command.as_std().get_program(), expected.as_os_str());
+            assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), args);
+            assert_eq!(command.as_std().get_current_dir(), expected.parent());
+        }
+        let system = device
+            .process_for_shell(ShellKind::System, "whoami")
+            .unwrap();
+        assert_eq!(
+            system.as_std().get_program(),
+            windows_program::system("whoami.exe").unwrap()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn powershell_queries_pin_the_shell_and_module_command() {
+        let device = SystemDevice::new();
+        for (shell, expected) in [
+            (
+                ShellKind::WindowsPowerShell,
+                windows_program::system(r"WindowsPowerShell\v1.0\powershell.exe").unwrap(),
+            ),
+            (ShellKind::PowerShell, windows_program::pwsh().unwrap()),
+        ] {
+            let (program, arguments) = device
+                .command_for_shell(shell, "Get-Process -Name example")
+                .unwrap();
+            assert_eq!(program, path_for_child_process(&expected));
+            let invocation = arguments.last().unwrap();
+            assert!(invocation.contains(r"Microsoft.PowerShell.Management\Get-Process"));
+            assert!(
+                invocation.contains("[System.Management.Automation.CommandTypes]'Cmdlet,Function'")
+            );
+            assert!(invocation.ends_with(" -Name example"));
+        }
     }
 
     #[cfg(windows)]

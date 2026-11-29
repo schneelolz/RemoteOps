@@ -1,6 +1,6 @@
 //! 工具库管理、目录同步和有界托管包传输。
 use super::{
-    AgentInstanceId, Arc, BTreeMap, ControllerInstanceId, Mutex, Relay, RelayState,
+    AgentInstanceId, Arc, BTreeMap, ControllerInstanceId, Mutex, PortalStore, Relay, RelayState,
     RemoteOperation, RemoteRequest, RequestId, Sender, SessionId, StoreError, Uuid, WireMessage,
     anyhow, append_audit, bail, time,
 };
@@ -17,6 +17,45 @@ pub(super) struct ToolRelayState {
     applied: BTreeMap<AgentInstanceId, (u64, u64, Option<String>)>,
     starts: BTreeMap<RequestId, (SessionId, String, String, String)>,
     instances: BTreeMap<(SessionId, String), (String, String, String)>,
+}
+fn distribution_allowed(
+    state: &RelayState,
+    agent: &super::AgentRecord,
+    portal: Option<&PortalStore>,
+) -> bool {
+    agent.ready
+        && agent.hello.protocol_version >= 19
+        && agent.lease.is_valid_at(chrono::Utc::now())
+        && state
+            .session_bindings
+            .get(&agent.session_id)
+            .is_some_and(|bindings| {
+                bindings.all().any(|binding| {
+                    super::active_controller(
+                        state,
+                        binding.controller_id,
+                        binding.controller_generation,
+                    )
+                    .is_some_and(|controller| {
+                        controller.sessions.contains(&agent.session_id)
+                            && super::portal_access::portal_binding_allowed(
+                                portal,
+                                bindings.managed_connection_id,
+                                agent,
+                                binding.controller_id,
+                                controller,
+                            )
+                    })
+                })
+            })
+}
+
+fn hosted_package_enabled(center: &ToolCenter, sha: &str) -> bool {
+    let catalog = center.cached_catalog();
+    catalog.enabled
+        && catalog.tools.iter().any(|tool| {
+            tool.package.sha256 == sha && tool.package.url.starts_with("relay://packages/")
+        })
 }
 fn failure(request_id: String, code: &str, message: &str) -> ToolCenterResponse {
     ToolCenterResponse {
@@ -118,17 +157,18 @@ impl Relay {
         }
         let mut changes = center.subscribe();
         let state = self.state.clone();
+        let portal = self.portal_store.clone();
         tokio::spawn(async move {
             loop {
                 match changes.recv().await {
-                    Ok(catalog) => broadcast_catalog(&state, catalog).await,
+                    Ok(catalog) => broadcast_catalog(&state, portal.as_deref(), catalog).await,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         // 丢失过渡开关时断开旧连接，强制停止实例后重新取得权威目录。
                         let state = state.lock().await;
                         for agent in state
                             .agents
                             .values()
-                            .filter(|a| a.hello.protocol_version >= 19)
+                            .filter(|agent| distribution_allowed(&state, agent, portal.as_deref()))
                         {
                             if let Some(sender) = &agent.sender {
                                 sender.slow_consumer.notify_one();
@@ -140,9 +180,15 @@ impl Relay {
             }
         });
     }
-    pub(super) fn send_tool_catalog(&self, sender: &Sender) {
-        self.ensure_catalog_push();
-        if let Some(center) = &self.tool_center {
+    pub(super) fn send_tool_catalog(&self, state: &RelayState, id: AgentInstanceId) {
+        if let Some(center) = &self.tool_center
+            && let Some(agent) = state
+                .agents
+                .get(&id)
+                .filter(|agent| distribution_allowed(state, agent, self.portal_store.as_deref()))
+            && let Some(sender) = &agent.sender
+        {
+            self.ensure_catalog_push();
             let _ = sender.send(WireMessage::ToolCenterCapabilities { schema_version: 1 });
             if let Ok(catalog) = serde_json::to_value(center.cached_catalog()) {
                 let _ = sender.send(WireMessage::ToolCatalog { catalog });
@@ -157,11 +203,10 @@ impl Relay {
         error: Option<String>,
     ) {
         let mut state = self.state.lock().await;
-        if state
-            .agents
-            .get(&id)
-            .is_some_and(|agent| agent.connection_generation == generation)
-        {
+        if state.agents.get(&id).is_some_and(|agent| {
+            agent.connection_generation == generation
+                && distribution_allowed(&state, agent, self.portal_store.as_deref())
+        }) {
             // 不记录对端自由文本，避免把包地址或输出带入后台。
             state.tool_state.applied.insert(
                 id,
@@ -187,6 +232,8 @@ impl Relay {
                 "upgrade_required"
             } else if !agent.ready {
                 "offline"
+            } else if !distribution_allowed(&state, agent, self.portal_store.as_deref()) {
+                "unpaired"
             } else if applied.is_some_and(|(_, _, error)| error.is_some()) {
                 "apply_failed"
             } else if applied.is_some_and(|(_, rev, _)| *rev == revision) {
@@ -426,27 +473,23 @@ impl Relay {
             return;
         };
         let state = self.state.clone();
+        let portal = self.portal_store.clone();
         tokio::spawn(async move {
             let _permit = permit;
+            let authorized = |state: &RelayState| {
+                state.agents.get(&id).is_some_and(|agent| {
+                    agent.connection_generation == generation
+                        && distribution_allowed(state, agent, portal.as_deref())
+                }) && hosted_package_enabled(&center, &sha)
+            };
             let result = async {
                 let state = state.lock().await;
-                if !state
-                    .agents
-                    .get(&id)
-                    .is_some_and(|a| a.ready && a.connection_generation == generation)
-                {
-                    bail!("connection_revoked");
-                }
-                let catalog = center.cached_catalog();
-                if !catalog.enabled
-                    || !catalog.tools.iter().any(|tool| {
-                        tool.package.sha256 == sha
-                            && tool.package.url.starts_with("relay://packages/")
-                    })
-                {
-                    bail!("tool_disabled");
+                if !authorized(&state) {
+                    bail!("package_unavailable");
                 }
                 drop(state);
+                let center = center.clone();
+                let sha = sha.clone();
                 let path = tokio::task::spawn_blocking(move || center.package_path(&sha)).await??;
                 let mut file = tokio::fs::File::open(path).await?;
                 let size = file.metadata().await?.len();
@@ -459,9 +502,10 @@ impl Relay {
                 Ok::<_, anyhow::Error>((BASE64.encode(bytes), offset + count as u64 == size))
             }
             .await;
+            let state = state.lock().await;
             let (data_base64, eof, error) = match result {
-                Ok((data, eof)) => (data, eof, None),
-                Err(_) => (
+                Ok((data, eof)) if authorized(&state) => (data, eof, None),
+                _ => (
                     String::new(),
                     true,
                     Some("package_unavailable_or_disabled".into()),
@@ -477,7 +521,11 @@ impl Relay {
         });
     }
 }
-async fn broadcast_catalog(state: &Arc<Mutex<RelayState>>, catalog: ToolCatalog) {
+async fn broadcast_catalog(
+    state: &Arc<Mutex<RelayState>>,
+    portal: Option<&PortalStore>,
+    catalog: ToolCatalog,
+) {
     let Ok(catalog) = serde_json::to_value(catalog) else {
         return;
     };
@@ -485,7 +533,7 @@ async fn broadcast_catalog(state: &Arc<Mutex<RelayState>>, catalog: ToolCatalog)
     for agent in state
         .agents
         .values()
-        .filter(|a| a.ready && a.hello.protocol_version >= 19)
+        .filter(|agent| distribution_allowed(&state, agent, portal))
     {
         if let Some(sender) = &agent.sender {
             let _ = sender.send(WireMessage::ToolCatalog {

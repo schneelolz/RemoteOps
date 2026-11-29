@@ -36,7 +36,7 @@ if (-not [string]::IsNullOrWhiteSpace($AskpassPath)) {
             $process.WaitForExit()
             throw 'Askpass 协议核验超时。'
         }
-        if ($process.ExitCode -ne 0 -or $stdout.GetAwaiter().GetResult() -cne 'remoteops-askpass-file-v1' -or
+        if ($process.ExitCode -ne 0 -or $stdout.GetAwaiter().GetResult() -cne 'remoteops-askpass-channel-v2' -or
             -not [string]::IsNullOrEmpty($stderr.GetAwaiter().GetResult())) {
             throw 'Askpass 不支持当前安全文件协议，拒绝打包。'
         }
@@ -70,5 +70,5 @@ $target = Join-Path $destination 'tools/plink.exe'
 [pscustomobject]@{
     path = $target; version = '0.83'; sha256 = $expected; bytes = (Get-Item -LiteralPath $target).Length
     licence_sha256 = $licenceHash
-    askpass_protocol = if ($AskpassPath) { 'remoteops-askpass-file-v1' } else { $null }
+    askpass_protocol = if ($AskpassPath) { 'remoteops-askpass-channel-v2' } else { $null }
 }

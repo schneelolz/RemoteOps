@@ -533,7 +533,7 @@ fn acl_validates_overlap_limits_and_revision_and_allows_empty_after_remove() {
 }
 
 #[test]
-fn transfer_unenrolled_asset_preserves_original_enrollment_proof() {
+fn transfer_unenrolled_asset_rotates_proof_and_only_destination_can_claim_it() {
     let f = fixture();
     let unbound = f
         .store
@@ -548,17 +548,146 @@ fn transfer_unenrolled_asset_preserves_original_enrollment_proof() {
         .store
         .transfer_asset(&unbound.asset.target_id, request, "admin_token")
         .unwrap();
+    let target = &unbound.asset.target_id;
+    let agent = AgentInstanceId::new();
+    assert!(matches!(
+        f.store
+            .validate_agent_enrollment(target, &unbound.enrollment_token, agent),
+        Err(PortalError::Unauthorized)
+    ));
+    assert!(
+        f.store
+            .claim_transferred_enrollment(&f.destination.token, target)
+            .is_err()
+    );
+    f.store
+        .complete_admin_operation(operation.operation_id)
+        .unwrap();
+    assert!(matches!(
+        f.store
+            .claim_transferred_enrollment(&f.source.token, target),
+        Err(PortalError::Forbidden)
+    ));
+    let claimed = f
+        .store
+        .claim_transferred_enrollment(&f.destination.token, target)
+        .unwrap();
+    assert!(f.store.get_asset(target).unwrap().agent_id.is_none());
     let enrolled = f
         .store
-        .validate_agent_enrollment(
-            &unbound.asset.target_id,
-            &unbound.enrollment_token,
-            AgentInstanceId::new(),
-        )
+        .validate_agent_enrollment(target, &claimed.enrollment_token, agent)
         .unwrap();
+    assert!(
+        f.store
+            .claim_transferred_enrollment(&f.destination.token, target)
+            .is_err()
+    );
+    assert!(matches!(
+        f.store
+            .validate_agent_enrollment(target, &unbound.enrollment_token, agent),
+        Err(PortalError::Unauthorized)
+    ));
     assert_eq!(enrolled.principal_id, f.destination.principal.principal_id);
     assert_eq!(enrolled.revision, 3);
     assert!(operation.asset.unwrap().agent_id.is_none());
+}
+
+#[test]
+fn transferring_back_never_reactivates_a_previous_enrollment() {
+    let fixture = fixture();
+    let unbound = fixture
+        .store
+        .create_asset(CreateAssetRequest {
+            principal_id: fixture.source.principal.principal_id,
+            asset_id: "windows".into(),
+        })
+        .unwrap();
+    let target = &unbound.asset.target_id;
+    let mut previous = vec![unbound.enrollment_token];
+    for (revision, source, destination) in [
+        (1, &fixture.source, &fixture.destination),
+        (2, &fixture.destination, &fixture.source),
+        (3, &fixture.source, &fixture.destination),
+    ] {
+        let operation = fixture
+            .store
+            .transfer_asset(
+                target,
+                TransferAssetRequest {
+                    expected_principal_id: source.principal.principal_id,
+                    destination_principal_id: destination.principal.principal_id,
+                    expected_revision: revision,
+                    idempotency_key: Uuid::new_v4(),
+                },
+                "admin_token",
+            )
+            .unwrap();
+        fixture
+            .store
+            .complete_admin_operation(operation.operation_id)
+            .unwrap();
+        for token in &previous {
+            assert!(matches!(
+                fixture
+                    .store
+                    .validate_agent_enrollment(target, token, AgentInstanceId::new()),
+                Err(PortalError::Unauthorized)
+            ));
+        }
+        previous.push(
+            fixture
+                .store
+                .claim_transferred_enrollment(&destination.token, target)
+                .unwrap()
+                .enrollment_token,
+        );
+    }
+}
+
+#[test]
+fn schema_v2_invalidates_legacy_proof_for_previously_transferred_unbound_asset() {
+    let fixture = fixture();
+    let asset = fixture
+        .store
+        .create_asset(CreateAssetRequest {
+            principal_id: fixture.source.principal.principal_id,
+            asset_id: "windows".into(),
+        })
+        .unwrap();
+    let target = &asset.asset.target_id;
+    let db = fixture.store.connection.into_inner().unwrap();
+    db.execute(
+        "UPDATE portal_assets SET principal_id=?1,revision=2 WHERE target_id=?2",
+        params![
+            fixture.destination.principal.principal_id.to_string(),
+            target
+        ],
+    )
+    .unwrap();
+    db.pragma_update(None, "user_version", 2).unwrap();
+    let store = PortalStore::initialize(db, fixture.store.owner_id, false).unwrap();
+    let agent = AgentInstanceId::new();
+    assert!(matches!(
+        store.validate_agent_enrollment(target, &asset.enrollment_token, agent),
+        Err(PortalError::Unauthorized)
+    ));
+    let new_proof = store
+        .claim_transferred_enrollment(&fixture.destination.token, target)
+        .unwrap();
+    assert!(
+        store
+            .validate_agent_enrollment(target, &new_proof.enrollment_token, agent)
+            .is_ok()
+    );
+    assert!(
+        store
+            .validate_agent_enrollment(
+                &fixture.asset.asset.target_id,
+                &fixture.asset.enrollment_token,
+                fixture.target.agent_id
+            )
+            .is_ok()
+    );
 }
 
 #[test]

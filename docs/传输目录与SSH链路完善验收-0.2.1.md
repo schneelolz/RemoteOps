@@ -28,7 +28,7 @@ SSH 随包使用固定官方 x64 Plink 0.83，不内嵌源码，不自动下载�
 
 - 目录、回执与宿主：[Agent lib.rs](../apps/remoteops-agent/src/lib.rs)、[product.rs](../apps/remoteops-agent/src/product.rs)、[runtime.rs](../apps/remoteops-agent/src/runtime.rs)、[服务兼容分支](../apps/remoteops-agent-service/src/lib.rs)。
 - 运行事实与控制端：[TargetContext](../crates/remoteops-domain/src/target_context.rs)、[Application](../crates/remoteops-application/src/lib.rs)、[MCP](../apps/remoteops-controller-mcp/src/main.rs)。
-- SSH：[CLI](../apps/remoteops-agent/src/ssh_trust_cli.rs)、[Device](../crates/remoteops-device/src/lib.rs)、[信任库](../crates/remoteops-device/src/ssh_host_keys.rs)、[Windows 原子发布](../crates/remoteops-device/src/ssh_atomic_file.rs)、[凭据文件](../crates/remoteops-device/src/ssh_password_file.rs)、[原生入口](../apps/remoteops-agent-native-prototype/src/main.rs)。
+- SSH：[CLI](../apps/remoteops-agent/src/ssh_trust_cli.rs)、[Device](../crates/remoteops-device/src/lib.rs)、[信任库](../crates/remoteops-device/src/ssh_host_keys.rs)、[Windows 原子发布](../crates/remoteops-device/src/ssh_atomic_file.rs)、[现行凭据通道](../crates/remoteops-device/src/ssh_credential.rs)、[原生入口](../apps/remoteops-agent-native-prototype/src/main.rs)。
 - 打包：[Build-Windows.ps1](../scripts/Build-Windows.ps1)、[Build-Release.ps1](../scripts/Build-Release.ps1)、[组件复制](../scripts/Copy-BundledPlink.ps1)。常规发布携带组件，原生预览显式启用；拒绝覆盖非空旧交付目录，不再顺手删除旧产物。
 - 测试：[真实传输与 SSH 整链路](../scripts/test-transfer-ssh-e2e.mjs)、[本机 SSH 服务](../scripts/test-ssh-plink-e2e.py)、[原生真实命令环回](../scripts/test-native-ui-e2e.mjs)。
 
@@ -76,5 +76,5 @@ node scripts/test-transfer-ssh-e2e.mjs --self-test
 - RDP 断开重连及实际 100%→150%→200%→100% 高 DPI 往返继续暂缓。本轮没有断开现场 RDP 或改变任何屏幕缩放。
 - 原生界面样式按用户要求最后处理，正式迁移未决定；旧版未替换，现场与已安装 MCP 未自动升级。
 - 完整产品界面演示的复制反馈/UIA 超时尚未解决；普通命令真实环回 48 项通过不覆盖这一独立失败，后续界面阶段复查剪贴板竞争和复制行为。
-- 强制杀进程、断电或外部持续共享占用可能留下当前身份 ACL 保护的密码文件，清理不等于加密持久存储。
+- 本报告所验的 0.2.1 版本在强制终止时可能残留密码文件。现行 Agent 使用一次性本地通道，见[安全模型](安全模型.md)。
 - 按需下载资源站、资源内嵌释放、本机原生凭据库的两项既有忽略测试不在本轮验收范围。

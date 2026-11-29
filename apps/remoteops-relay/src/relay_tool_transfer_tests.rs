@@ -212,6 +212,19 @@ async fn tool_transfer_authenticated_megabyte_upload_download_heartbeat_disable_
     let agent = AgentInstanceId::new();
     let (registration, _agent_messages, _session) = ready_agent(&relay, agent, None).await;
     let generation = registration.connection_generation;
+    let download = || tool_transfer_download(&relay, agent, generation, &sha256, 0);
+    assert!(
+        matches!(download().await, WireMessage::ToolPackageChunk { error: Some(_), data_base64, .. } if data_base64.is_empty())
+    );
+    let (paired, paired_generation, _messages) = pair_for_distribution(&relay, &registration).await;
+    assert!(
+        matches!(download().await, WireMessage::ToolPackageChunk { error: None, data_base64, .. } if !data_base64.is_empty())
+    );
+    relay.remove_controller(paired, paired_generation).await;
+    assert!(
+        matches!(download().await, WireMessage::ToolPackageChunk { error: Some(_), data_base64, .. } if data_base64.is_empty())
+    );
+    let _current = pair_for_distribution(&relay, &registration).await;
     // 模拟旧 Agent 与新版 Agent 的能力声明；显式适配不能被旧端静默忽略。
     let center = relay.tool_center().unwrap();
     let mut definition = center.snapshot().unwrap().tools.into_iter().next().unwrap();

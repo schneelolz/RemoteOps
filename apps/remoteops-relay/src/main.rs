@@ -4,6 +4,7 @@
 //! 由 `relay` 模块统一维护，入口代码不自行决定权限。
 
 mod admin;
+mod admin_credentials;
 mod enrollment;
 mod portal;
 mod relay;
@@ -121,6 +122,13 @@ struct Args {
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
     validate_controller_tokens(&args.human_controller_token, &args.ai_controller_token)?;
+    admin_credentials::settings(
+        args.admin_token.as_deref(),
+        args.admin_password.as_deref(),
+        &args.human_controller_token,
+        &args.ai_controller_token,
+    )
+    .map_err(anyhow::Error::msg)?;
     if !args.ai_controller_token.is_empty() {
         eprintln!(
             "已配置旧 AI Token；接入由后台“允许旧 Token 客户端接入”开关控制，新安装请使用设置码或设置文件。"

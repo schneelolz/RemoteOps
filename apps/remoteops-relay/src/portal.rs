@@ -81,6 +81,10 @@ pub(crate) fn router() -> Router<AdminState> {
             "/api/portal/v1/assets/{asset_id}/managed-enrollment",
             post(prepare_managed_enrollment),
         )
+        .route(
+            "/api/portal/v1/targets/{target_id}/transferred-enrollment",
+            post(claim_transferred_enrollment),
+        )
         .route("/api/portal/v1/assets/{asset_id}/invitations", post(issue))
         .route(
             "/api/portal/v1/invitations/{invitation_id}",
@@ -379,6 +383,21 @@ async fn prepare_managed_enrollment(
     state
         .relay
         .portal_prepare_managed_enrollment(credential, delegated, &asset_id)
+        .await
+        .map(Json)
+        .map_err(error)
+}
+
+async fn claim_transferred_enrollment(
+    State(state): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Path(target_id): Path<String>,
+) -> ApiResult<CreatedAsset> {
+    rate_limit(peer.ip())?;
+    state
+        .relay
+        .portal_claim_transferred_enrollment(bearer(&headers)?, &target_id)
         .await
         .map(Json)
         .map_err(error)

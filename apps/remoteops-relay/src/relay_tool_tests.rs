@@ -109,15 +109,53 @@ async fn tool_management_requires_installation_grant_and_revocation_is_immediate
     .await;
     assert_eq!(denied.error.unwrap().code, "tool_management_denied");
 }
+async fn pair_for_distribution(
+    relay: &Relay,
+    registration: &AgentRegistration,
+) -> (ControllerInstanceId, u64, mpsc::Receiver<WireMessage>) {
+    let controller = register_controller(relay, ControllerKind::Ai).await;
+    let result = relay
+        .pair_controller(
+            controller.0,
+            controller.1,
+            PairRequest {
+                request_id: RequestId::new(),
+                pairing_code: registration.welcome.pairing_code.clone(),
+                permission_mode: PermissionMode::ReadOnly,
+                expected_agent_id: None,
+                connection_resume_token: None,
+                expected_session_id: None,
+            },
+        )
+        .await;
+    assert!(result.connection.is_some(), "{:?}", result.error);
+    controller
+}
+
 #[tokio::test]
-async fn tool_catalog_broadcast_skips_legacy_and_reports_applied_revision() {
+async fn tool_catalog_requires_current_pairing_for_initial_delivery_and_broadcast() {
     use remoteops_tool_center::{ToolCenterCommand, ToolCenterRequest};
     let directory = TestStateFile::new("tool-sync");
     let relay = persisted_relay(&directory.path, Duration::minutes(10)).unwrap();
     let current_id = AgentInstanceId::new();
     let (registration, mut current, _) = ready_agent(&relay, current_id, None).await;
+    let (_, mut unpaired, _) = ready_agent(&relay, AgentInstanceId::new(), None).await;
+    assert!(current.try_recv().is_err());
+    let _controller = pair_for_distribution(&relay, &registration).await;
+    assert!(matches!(
+        try_recv_legacy(&mut current),
+        Ok(WireMessage::ControllerBinding(_))
+    ));
+    assert!(matches!(
+        try_recv_legacy(&mut current),
+        Ok(WireMessage::ToolCenterCapabilities { .. })
+    ));
+    assert!(matches!(
+        try_recv_legacy(&mut current),
+        Ok(WireMessage::ToolCatalog { .. })
+    ));
     let legacy_id = AgentInstanceId::new();
-    let (_, mut legacy, _) = ready_agent(&relay, legacy_id, None).await;
+    let (legacy_registration, mut legacy, _) = ready_agent(&relay, legacy_id, None).await;
     relay
         .state
         .lock()
@@ -127,6 +165,12 @@ async fn tool_catalog_broadcast_skips_legacy_and_reports_applied_revision() {
         .unwrap()
         .hello
         .protocol_version = 18;
+    let _legacy_controller = pair_for_distribution(&relay, &legacy_registration).await;
+    assert!(matches!(
+        try_recv_legacy(&mut legacy),
+        Ok(WireMessage::ControllerBinding(_))
+    ));
+    assert!(legacy.try_recv().is_err());
     let response = relay
         .admin_tools_request(
             "admin:test",
@@ -168,6 +212,7 @@ async fn tool_catalog_broadcast_skips_legacy_and_reports_applied_revision() {
         other => panic!("unexpected {other:?}"),
     }
     assert!(legacy.try_recv().is_err());
+    assert!(unpaired.try_recv().is_err());
     relay
         .record_catalog_applied(
             current_id,
@@ -206,6 +251,12 @@ async fn catalog_sync_status_separates_failure_offline_and_connection_generation
             .unwrap()
             .clone()
     };
+    assert_eq!(status().await["sync_status"], "unpaired");
+    relay
+        .record_catalog_applied(id, registration.connection_generation, 0, None)
+        .await;
+    assert!(status().await["applied_revision"].is_null());
+    let _controller = pair_for_distribution(&relay, &registration).await;
     assert_eq!(status().await["sync_status"], "pending");
     relay
         .record_catalog_applied(id, registration.connection_generation, 0, None)

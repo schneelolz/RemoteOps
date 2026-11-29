@@ -11,7 +11,8 @@ out = pathlib.Path(sys.argv[1])
 meta = json.loads(subprocess.check_output(['cargo', 'metadata', '--locked', '--format-version', '1', '--filter-platform', 'x86_64-unknown-linux-gnu']))
 packages = {p['id']: p for p in meta['packages']}
 nodes = {p['id']: p for p in meta['resolve']['nodes']}
-roots = [p['id'] for p in meta['packages'] if p['name'] in ('remoteops-agent', 'remoteops-agent-service')]
+binaries = ('remoteops-agent', 'remoteops-agent-service', 'remoteops-ssh-askpass')
+roots = [p['id'] for p in meta['packages'] if p['name'] in binaries]
 seen, todo = set(), list(roots)
 while todo:
     key = todo.pop()
@@ -31,7 +32,7 @@ for p in sorted((packages[i] for i in seen if i not in meta['workspace_members']
 (out / 'DEPENDENCIES.json').write_text(json.dumps(deps, indent=2) + '\n')
 (out / 'THIRD_PARTY_LICENSES.txt').write_text('\n'.join(notices))
 manifest = []
-for name in ['remoteops-agent', 'remoteops-agent-service']:
+for name in binaries:
     p = out / name
     data = p.read_bytes()
     assert data[:4] == b'\x7fELF', 'Expected a Linux ELF binary'

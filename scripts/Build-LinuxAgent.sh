@@ -11,8 +11,8 @@ package=$(mktemp -d "$release_root/RemoteOps-Agent-linux-x64-$version.XXXXXX")
 chmod 0755 "$package"
 export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$root=/remoteops --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=$HOME=/user"
 export CFLAGS="${CFLAGS:-} -ffile-prefix-map=$root=/remoteops -fdebug-prefix-map=$root=/remoteops"
-cargo build --release --locked -p remoteops-agent -p remoteops-agent-service
-install -m 0755 target/release/remoteops-agent target/release/remoteops-agent-service "$package/"
+cargo build --release --locked -p remoteops-agent -p remoteops-agent-service -p remoteops-ssh-askpass
+install -m 0755 target/release/remoteops-agent target/release/remoteops-agent-service target/release/remoteops-ssh-askpass "$package/"
 install -m 0755 deploy/agent-service/linux/*.sh "$package/"
 install -m 0644 deploy/agent-service/linux/{remoteops-agent.service,agent-config.example.json,README.md} LICENSE "$package/"
 python3 scripts/linux-agent-package.py "$package"

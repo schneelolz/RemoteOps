@@ -3,7 +3,7 @@ set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'Run this installer as root.' >&2; exit 1; }
 package_dir=$(cd "$(dirname "$0")" && pwd)
 config_source=${1:-}
-for file in remoteops-agent remoteops-agent-service remoteops-agent.service; do
+for file in remoteops-agent remoteops-agent-service remoteops-ssh-askpass remoteops-agent.service; do
   [[ -f "$package_dir/$file" ]] || { echo "Missing package file: $file" >&2; exit 1; }
 done
 if [[ -n "$config_source" ]]; then
@@ -35,7 +35,7 @@ fi
 install -m 0755 "$package_dir/remoteops-agent-service" /usr/lib/remoteops/remoteops-agent-service.new
 runuser -u remoteops -- /usr/lib/remoteops/remoteops-agent-service.new --config /etc/remoteops/agent-config.json --check-config
 systemctl stop remoteops-agent.service 2>/dev/null || true
-for file in remoteops-agent remoteops-agent-service; do
+for file in remoteops-agent remoteops-agent-service remoteops-ssh-askpass; do
   install -m 0755 "$package_dir/$file" "/usr/lib/remoteops/$file.new"
   mv -f "/usr/lib/remoteops/$file.new" "/usr/lib/remoteops/$file"
 done

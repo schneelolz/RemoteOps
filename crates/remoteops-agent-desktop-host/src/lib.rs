@@ -193,6 +193,40 @@ pub struct TrustPrompt {
     pub error: Option<String>,
 }
 
+/// 打开授权提示时显示并提交的权限快照。
+#[derive(Clone, Debug)]
+pub struct ControlTarget {
+    #[cfg(feature = "agent-runtime")]
+    state: remoteops_protocol::SessionControlState,
+}
+
+impl ControlTarget {
+    #[must_use]
+    pub fn label(&self, language: NativeLanguage) -> String {
+        #[cfg(feature = "agent-runtime")]
+        {
+            let state = &self.state;
+            let (session, controller, revision) = match language {
+                NativeLanguage::English => ("Session", "Controller", "Revision"),
+                NativeLanguage::Chinese => ("会话", "控制端", "权限修订"),
+            };
+            format!(
+                "{session}  {}  (#{})\r\n{controller}  {}  (#{})\r\n{revision}  {}",
+                state.session_id,
+                state.agent_generation,
+                state.controller_id,
+                state.controller_generation,
+                state.revision
+            )
+        }
+        #[cfg(not(feature = "agent-runtime"))]
+        {
+            let _ = language;
+            String::new()
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 #[allow(clippy::struct_excessive_bools)] // 只读控件快照包含多个独立状态，授权决策仍在核心。
 /// 窗口只读快照，包含实际连接状态和有界显示历史。
@@ -265,6 +299,8 @@ pub struct ProductSnapshot {
     pub control_source: String,
     /// 当前是否允许发起控制模式变更。
     pub control_enabled: bool,
+    /// 只有当前可改权时才提供授权目标。
+    pub control_target: Option<ControlTarget>,
     /// 是否正在等待权限确认。
     pub control_pending: bool,
     /// 已成功保存的新连接默认权限。
@@ -324,6 +360,7 @@ impl Default for ProductSnapshot {
             control_summary: "等待 AI 工程师连接后，可切换本次权限".to_owned(),
             control_source: String::new(),
             control_enabled: false,
+            control_target: None,
             control_pending: false,
             default_full: false,
             control_error: None,
@@ -436,6 +473,7 @@ pub enum ProductAction {
         allowed_origins: Vec<String>,
     },
     RequestControl {
+        target: ControlTarget,
         full: bool,
     },
     SaveDefaultControl {
@@ -1036,7 +1074,7 @@ mod tests {
         #[cfg(feature = "agent-runtime")]
         assert!(host.runtime.is_none());
         assert!(
-            host.action(ProductAction::RequestControl { full: true })
+            host.action(ProductAction::SaveDefaultControl { full: true })
                 .is_err()
         );
         assert!(host.shutdown());

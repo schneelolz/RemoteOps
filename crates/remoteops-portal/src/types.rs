@@ -123,7 +123,7 @@ pub struct Asset {
 pub struct CreatedAsset {
     /// 当前资产登记与修订信息。
     pub asset: Asset,
-    /// 仅首次返回的部署登记证明，禁止写入日志或公开上下文。
+    /// 部署登记证明，禁止写入日志或公开上下文。
     pub enrollment_token: String,
 }
 

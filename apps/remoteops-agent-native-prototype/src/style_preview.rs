@@ -514,7 +514,7 @@ fn size(kind: Kind) -> (i32, i32) {
         Kind::Main => (MAIN_WIDTH, MAIN_HEIGHT),
         Kind::Details => (460, 294),
         Kind::Permissions => (440, 356),
-        Kind::Grant => (440, 252),
+        Kind::Grant => (560, 314),
         Kind::Exit => (440, 292),
         Kind::Setup => (620, 382),
         Kind::Tls => (560, 336),
@@ -1903,13 +1903,13 @@ fn build(panel: &Panel) {
                 ),
                 38,
                 78,
-                364,
-                84,
+                490,
+                168,
                 0,
                 false,
             );
-            button(panel, 442, t("取消", "Cancel"), 172, 200, 112, 34);
-            button(panel, 443, t("确认允许", "Allow"), 296, 200, 120, 34);
+            button(panel, 442, t("取消", "Cancel"), 292, 258, 112, 34);
+            button(panel, 443, t("确认允许", "Allow"), 416, 258, 120, 34);
         }
         Kind::Exit => {
             label(

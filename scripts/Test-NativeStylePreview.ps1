@@ -31,6 +31,12 @@ if($Action -ne 'Validate'){
     Add-Type -TypeDefinition @'
 using System;using System.Collections.Generic;using System.Runtime.InteropServices;using System.Text;
 public static class StyleProbe {
+ [DllImport("dwmapi.dll")]static extern int DwmGetWindowAttribute(IntPtr hwnd,int attribute,out int value,int size);
+ public static bool? DarkTitle(IntPtr hwnd){
+     int value;
+     if(DwmGetWindowAttribute(hwnd,20,out value,sizeof(int))==0 || DwmGetWindowAttribute(hwnd,19,out value,sizeof(int))==0)return value!=0;
+     return null;
+ }
  public delegate bool Callback(IntPtr hwnd,IntPtr param);
  [StructLayout(LayoutKind.Sequential)]public struct ScrollInfo{public uint cbSize,fMask;public int nMin,nMax;public uint nPage;public int nPos,nTrackPos;}
  [DllImport("user32.dll")]static extern bool GetScrollInfo(IntPtr w,int bar,ref ScrollInfo info);
@@ -114,7 +120,7 @@ public static class StyleProbe {
                     $bounds=$element.Current.BoundingRectangle
                     [pscustomobject]@{id=$id;hwnd=[long]$element.Current.NativeWindowHandle;horizontal_scroll=if($id -in @(202,311,524)){[StyleProbe]::Scroll([IntPtr]$element.Current.NativeWindowHandle,0)}else{$null};vertical_scroll=if($id -in @(202,311,524)){[StyleProbe]::Scroll([IntPtr]$element.Current.NativeWindowHandle,1)}else{$null};first_visible_line=if($id -in @(202,311,524)){[StyleProbe]::FirstLine([IntPtr]$element.Current.NativeWindowHandle)}else{$null};text_length=if($id -in @(202,311,524)){[StyleProbe]::TextLength([IntPtr]$element.Current.NativeWindowHandle)}else{$null};scroll_pattern=$patterns -contains [System.Windows.Automation.ScrollPattern]::Pattern.Id;text=$text;type=$element.Current.ControlType.ProgrammaticName;enabled=$element.Current.IsEnabled;invoke=$patterns -contains [System.Windows.Automation.InvokePattern]::Pattern.Id;toggle_state=if($patterns -contains [System.Windows.Automation.TogglePattern]::Pattern.Id){$element.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern).Current.ToggleState.ToString()}else{$null};read_only=$readonly;bounds=@($bounds.X,$bounds.Y,$bounds.Width,$bounds.Height);native_style=[StyleProbe]::GetWindowStyle([IntPtr]$element.Current.NativeWindowHandle,-16).ToInt64();text_width=if($id -in @(307,308,338,309)){[StyleProbe]::TextWidth([IntPtr]$element.Current.NativeWindowHandle,$text)}else{$null}}
                 })
-                [pscustomobject]@{handle=$window.ToInt64();class=[StyleProbe]::Class($window);title=$title.ToString();enabled=[StyleProbe]::IsWindowEnabled($window);dpi=[StyleProbe]::GetDpiForWindow($window);client_origin=@($origin.X,$origin.Y);width=$rect.Right-$rect.Left;height=$rect.Bottom-$rect.Top;controls=$controls}
+                [pscustomobject]@{handle=$window.ToInt64();class=[StyleProbe]::Class($window);title=$title.ToString();enabled=[StyleProbe]::IsWindowEnabled($window);dpi=[StyleProbe]::GetDpiForWindow($window);dark_title=[StyleProbe]::DarkTitle($window);client_origin=@($origin.X,$origin.Y);width=$rect.Right-$rect.Left;height=$rect.Bottom-$rect.Top;controls=$controls}
             });@{windows=$rows;foreground=[StyleProbe]::GetForegroundWindow().ToInt64();foreground_metadata=(Foreground-Metadata ([StyleProbe]::GetForegroundWindow()));menu_count=@([StyleProbe]::Menus($ProcessId)).Count}
         }
         'Invoke'{

@@ -13,10 +13,13 @@ import os
 import pty
 from pathlib import Path
 import queue
+import runpy
+import shutil
 import secrets
 import signal
 import socket
 import subprocess
+import tarfile
 import tempfile
 import threading
 import time
@@ -152,10 +155,33 @@ class RelayLink:
         self.sockets.clear()
 
 
+def configure_packaged_ssh_fixture(root, directory, metadata, password):
+    controller = directory/'remoteops-controller-mcp'
+    shutil.copy2(root/'target/debug/remoteops-controller-mcp', controller)
+    prompt = directory/'remoteops-credential-prompt'
+    prompt.write_text("""#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = dict(zip(sys.argv[1::2], sys.argv[2::2]))
+if (args.get('--purpose'), args.get('--host'), args.get('--username'), args.get('--port')) != (
+        'ssh', '127.0.0.1', 'remoteops-fixture', os.environ['FIXTURE_SSH_PORT']):
+    sys.exit(1)
+print(json.dumps({'action': 'use_once', 'password': os.environ['FIXTURE_SSH_PASSWORD']}))
+""")
+    prompt.chmod(0o700)
+    known_hosts = directory/'data/RemoteOps/ssh-known-hosts'
+    known_hosts.parent.mkdir(parents=True)
+    known_hosts.write_text(f"[127.0.0.1]:{metadata['port']} {metadata['algorithm']} {metadata['public_key']}\n")
+    return controller, {'FIXTURE_SSH_PORT': str(metadata['port']), 'FIXTURE_SSH_PASSWORD': password}
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--root', type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--package', type=Path, help='Run the Agent and password SSH acceptance from this release archive')
     args = parser.parse_args()
     if os.geteuid() == 0 or os.uname().sysname != 'Linux':
         raise SystemExit('Run as a non-root Linux user.')
@@ -182,7 +208,19 @@ def main():
               'state_file': str(fixture/'agent.json'), 'retry_seconds': 1}
     (fixture/'config.json').write_text(json.dumps(config))
     (fixture/'mcp-files').mkdir()
-    agent_args = [str(root/'target/release/remoteops-agent-service'), '--console',
+    (fixture/'agent-files').mkdir()
+    package_dir = root/'target/release'
+    controller = root/'target/debug/remoteops-controller-mcp'
+    prompt_env = {}
+    ssh_fixture = None
+    if args.package:
+        package_dir = fixture/'package'
+        package_dir.mkdir()
+        with tarfile.open(args.package, 'r:gz') as archive:
+            archive.extractall(package_dir, filter='data')
+        subprocess.run(['sha256sum', '--check', '--status', 'SHA256SUMS'], cwd=package_dir, check=True)
+        env['XDG_DATA_HOME'] = str(fixture/'data')
+    agent_args = [str(package_dir/'remoteops-agent-service'), '--console',
                   '--config', str(fixture/'config.json'), '--status-file', str(status)]
 
     def spawn(command, name):
@@ -207,6 +245,12 @@ def main():
         return data if data.get('pairing_code') else None
 
     try:
+        if args.package:
+            password = secrets.token_urlsafe(32)
+            fixture_server = runpy.run_path(str(root/'scripts/test-ssh-plink-e2e.py'))['FixtureServer']
+            ssh_fixture = fixture_server(password)
+            controller, prompt_env = configure_packaged_ssh_fixture(
+                root, fixture, ssh_fixture.metadata('ready'), password)
         relay = spawn(relay_args, 'relay')
         wait_for(lambda: (fixture/'cert.pem').is_file())
         link = RelayLink(relay_port)
@@ -216,10 +260,10 @@ def main():
         initial = wait_for(paired_status)
         check('private runtime status', status.stat().st_mode & 0o777 == 0o600)
         log = (fixture/'mcp.log').open('a'); logs.append(log)
-        mcp = Mcp([str(root/'target/debug/remoteops-controller-mcp'), '--relay', f'127.0.0.1:{relay_port}',
+        mcp = Mcp([str(controller), '--relay', f'127.0.0.1:{relay_port}',
                    '--server-name', 'localhost', '--ca-cert', str(fixture/'cert.pem'),
                    '--audit-log', str(fixture/'audit.jsonl'), '--transfer-root', str(fixture/'mcp-files'),
-                   '--reconnect-seconds', '1'], env, log)
+                   '--reconnect-seconds', '1'], {**env, **prompt_env}, log)
         processes.append(mcp.proc)
         paired = mcp.tool('pair_connection', pairing_code=initial['pairing_code'])
         sid = paired['session_id']
@@ -263,6 +307,16 @@ def main():
         check('step-by-step approval decline', denied.get('isError') and not (fixture/'must-not-exist').exists())
         check('approval actually requested', mcp.elicitations > 0)
         check('explicit full access', tool('set_control_mode', mode='full_access')['mode'] == 'full_access')
+        if ssh_fixture:
+            result = tool('run_ssh', host='127.0.0.1', port=ssh_fixture.port,
+                          username='remoteops-fixture', command='hostname', readonly=True, use_password=True)
+            check('packaged OpenSSH password authentication', succeeded(result)
+                  and ssh_fixture.metadata('stats')['stats']['auth_accepted'] == 1)
+            stdout = ''.join(event['payload']['text'] for event in tool('read_output', limit=500)['events']
+                             if event.get('request_id') == result['request_id']
+                             and event['payload']['type'] == 'output_chunk' and not event['payload']['stderr'])
+            check('packaged SSH returns fixture hostname', 'fixture-linux\n' in stdout)
+            check('SSH leaves transfer directory empty', not any((fixture/'agent-files').iterdir()))
         check('POSIX shell UTF-8 ANSI', succeeded(command("printf '\033[31m中文验收\033[0m\\n'")))
         check('UTF-8 output available', '中文验收' in output())
         chunks = [e['payload'].get('text', '') for e in tool('read_output', limit=500)['events'] if e['payload']['type'] == 'output_chunk']
@@ -385,6 +439,8 @@ def main():
                 stop(p)
             except subprocess.TimeoutExpired:
                 p.kill(); p.wait()
+        if ssh_fixture:
+            ssh_fixture.close()
         for f in logs:
             f.close()
         args.output.parent.mkdir(parents=True, exist_ok=True)
