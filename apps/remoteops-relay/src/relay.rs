@@ -2116,6 +2116,25 @@ impl Relay {
         Ok(connection_generation)
     }
 
+    fn normalize_session_operation(
+        &self,
+        state: &RelayState,
+        session: SessionId,
+        mut operation: RemoteOperation,
+    ) -> RemoteOperation {
+        if matches!(
+            operation,
+            RemoteOperation::RunCommand { .. }
+                | RemoteOperation::RunShellCommand { .. }
+                | RemoteOperation::OpenShell { .. }
+        ) && state.agents.values().any(|agent| {
+            agent.session_id == session && agent.hello.environment.os_family == "windows"
+        }) {
+            operation.resolve_windows_shell();
+        }
+        normalize_operation(&self.policy, operation)
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn request_approval(
         &self,
@@ -2167,7 +2186,8 @@ impl Relay {
                 "Controller 的角色绑定已经被替换",
             );
         }
-        let operation = normalize_operation(&self.policy, request.operation);
+        let operation =
+            self.normalize_session_operation(&state, request.session_id, request.operation);
         let permission_mode = state
             .session_bindings
             .get(&request.session_id)
@@ -2301,7 +2321,8 @@ impl Relay {
                 "人工 Controller 的角色绑定不存在或已经被替换",
             );
         }
-        let normalized_operation = normalize_operation(&self.policy, decision.operation);
+        let normalized_operation =
+            self.normalize_session_operation(&state, decision.session_id, decision.operation);
         let Some(record) = state.approvals.get_mut(&decision.approval_id) else {
             return approval_failure(
                 decision.request_id,
@@ -3686,7 +3707,8 @@ impl Relay {
         }
 
         request.source = controller_kind.event_source();
-        request.operation = normalize_operation(&self.policy, request.operation);
+        request.operation =
+            self.normalize_session_operation(&state, request.session_id, request.operation);
         if controller_kind == ControllerKind::Ai
             && matches!(
                 &request.operation,
@@ -7772,6 +7794,41 @@ mod tests {
             agent_receiver.recv().await,
             Some(WireMessage::ControllerBinding(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn system_shell_uses_the_target_platform_before_readonly_classification() {
+        let relay = relay(Duration::minutes(10));
+        let id = AgentInstanceId::new();
+        let (_, _receiver, session) = ready_agent(&relay, id, None).await;
+        let mut state = relay.state.lock().await;
+        for (family, command, shell, readonly) in [
+            ("windows", "ver", ShellKind::Cmd, true),
+            ("windows", "uname -a", ShellKind::Cmd, false),
+            ("linux", "uname -a", ShellKind::System, true),
+        ] {
+            state
+                .agents
+                .get_mut(&id)
+                .unwrap()
+                .hello
+                .environment
+                .os_family = family.into();
+            let command = command.to_owned();
+            let operation = RemoteOperation::RunCommand {
+                shell: ShellKind::System,
+                command: command.clone(),
+                readonly: !readonly,
+            };
+            assert_eq!(
+                relay.normalize_session_operation(&state, session, operation),
+                RemoteOperation::RunCommand {
+                    shell,
+                    command,
+                    readonly
+                }
+            );
+        }
     }
 
     #[tokio::test]

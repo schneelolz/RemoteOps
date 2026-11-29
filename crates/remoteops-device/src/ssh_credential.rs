@@ -7,7 +7,7 @@ pub(super) struct PasswordChannel {
     pub(super) name: String,
     password: Zeroizing<String>,
     #[cfg(windows)]
-    server: tokio::net::windows::named_pipe::NamedPipeServer,
+    server: std::os::windows::io::OwnedHandle,
     #[cfg(unix)]
     server: tokio::net::UnixListener,
 }
@@ -21,12 +21,7 @@ impl PasswordChannel {
         }
         let name = format!("remoteops-ssh-{}", remoteops_domain::RequestId::new());
         #[cfg(windows)]
-        let server = tokio::net::windows::named_pipe::ServerOptions::new()
-            .first_pipe_instance(true)
-            .max_instances(1)
-            .reject_remote_clients(true)
-            .access_inbound(false)
-            .create(format!(r"\\.\pipe\{name}"));
+        let server = create_windows_pipe(&name);
         #[cfg(target_os = "linux")]
         let server = tokio::net::UnixListener::bind(format!("\0{name}"));
         #[cfg(all(unix, not(target_os = "linux")))]
@@ -46,8 +41,8 @@ impl PasswordChannel {
     }
 
     #[cfg(windows)]
-    async fn deliver(mut self, job: &win32job::Job) -> io::Result<()> {
-        use std::os::windows::io::AsRawHandle as _;
+    async fn deliver(self, job: &win32job::Job) -> io::Result<()> {
+        use std::os::windows::io::{AsRawHandle as _, IntoRawHandle as _};
         use windows::Win32::{
             Foundation::{CloseHandle, HANDLE},
             System::{
@@ -56,9 +51,15 @@ impl PasswordChannel {
                 Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
             },
         };
-        self.server.connect().await?;
+        // 只在子进程启动成功后登记异步 I/O；未使用的管道随 OwnedHandle 同步关闭。
+        let mut server = unsafe {
+            tokio::net::windows::named_pipe::NamedPipeServer::from_raw_handle(
+                self.server.into_raw_handle(),
+            )
+        }?;
+        server.connect().await?;
         let mut peer = 0;
-        unsafe { GetNamedPipeClientProcessId(HANDLE(self.server.as_raw_handle()), &raw mut peer) }?;
+        unsafe { GetNamedPipeClientProcessId(HANDLE(server.as_raw_handle()), &raw mut peer) }?;
         let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, peer) }?;
         let mut member = windows::core::BOOL::default();
         let checked =
@@ -68,8 +69,8 @@ impl PasswordChannel {
         if !member.as_bool() {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.server.write_all(self.password.as_bytes()).await?;
-        self.server.write_all(b"\n").await
+        server.write_all(self.password.as_bytes()).await?;
+        server.write_all(b"\n").await
     }
 
     #[cfg(unix)]
@@ -110,6 +111,38 @@ impl Drop for PasswordChannel {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(std::path::Path::new("/tmp").join(&self.name));
     }
+}
+
+#[cfg(windows)]
+fn create_windows_pipe(name: &str) -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
+    use windows::{
+        Win32::{
+            Storage::FileSystem::{
+                FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, PIPE_ACCESS_OUTBOUND,
+            },
+            System::Pipes::{CreateNamedPipeW, PIPE_REJECT_REMOTE_CLIENTS},
+        },
+        core::HSTRING,
+    };
+    let name = HSTRING::from(format!(r"\\.\pipe\{name}"));
+    // 仅本机、单实例、只写。成功时由 OwnedHandle 独占新建的句柄。
+    let handle = unsafe {
+        CreateNamedPipeW(
+            &name,
+            PIPE_ACCESS_OUTBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            65_537,
+            0,
+            0,
+            None,
+        )
+    };
+    if handle.is_invalid() {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedHandle::from_raw_handle(handle.0) })
 }
 
 impl ManagedChild {

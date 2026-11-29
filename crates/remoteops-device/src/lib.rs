@@ -1467,6 +1467,17 @@ impl SystemDevice {
         self.bundled_tools.is_some()
     }
 
+    /// 返回探测版本与启动连接共用的系统 OpenSSH 路径。
+    ///
+    /// # Errors
+    /// Windows 无法解析系统目录时返回错误。
+    pub fn openssh_executable() -> Result<PathBuf, DeviceError> {
+        #[cfg(windows)]
+        return windows_program::system(r"OpenSSH\ssh.exe");
+        #[cfg(not(windows))]
+        Ok(PathBuf::from("/usr/bin/ssh"))
+    }
+
     /// 返回主机密钥扫描能力；Windows 只承认内嵌组件或摘要核验的固定随包路径。
     #[must_use]
     pub fn has_ssh_scanner(&self) -> bool {
@@ -1839,10 +1850,7 @@ impl SystemDevice {
             };
             let command = query.as_deref().unwrap_or(command);
             match shell {
-                ShellKind::System => Err(DeviceError::Unsupported(
-                    "Windows 请显式选择 cmd 或 PowerShell".into(),
-                )),
-                ShellKind::Cmd => Ok((
+                ShellKind::Cmd | ShellKind::System => Ok((
                     path_for_child_process(&windows_program::system("cmd.exe")?),
                     vec![
                         "/D".to_owned(),
@@ -1921,10 +1929,7 @@ impl SystemDevice {
         #[cfg(windows)]
         {
             match shell {
-                ShellKind::System => Err(DeviceError::Unsupported(
-                    "Windows 请显式选择 cmd 或 PowerShell".into(),
-                )),
-                ShellKind::Cmd => Ok((
+                ShellKind::Cmd | ShellKind::System => Ok((
                     path_for_child_process(&windows_program::system("cmd.exe")?),
                     vec!["/D".to_owned(), "/Q".to_owned()],
                 )),
@@ -1989,7 +1994,7 @@ impl SystemDevice {
 
     fn process_for_shell(&self, shell: ShellKind, text: &str) -> Result<Command, DeviceError> {
         #[cfg(windows)]
-        if shell == ShellKind::Cmd
+        if matches!(shell, ShellKind::Cmd | ShellKind::System)
             && let Some(query) = remoteops_domain::CmdQuery::parse(text)
         {
             return match query {
@@ -3060,10 +3065,7 @@ impl SystemDevice {
                 format!("{username}@{host}"),
                 command.to_owned(),
             ]);
-            #[cfg(windows)]
-            let executable = windows_program::system(r"OpenSSH\ssh.exe")?;
-            #[cfg(unix)]
-            let executable = PathBuf::from("/usr/bin/ssh");
+            let executable = Self::openssh_executable()?;
             let mut process = Command::new(&executable);
             process
                 .args(arguments)
@@ -4523,10 +4525,12 @@ mod tests {
             assert_eq!(command.as_std().get_args().collect::<Vec<_>>(), args);
             assert_eq!(command.as_std().get_current_dir(), expected.parent());
         }
-        assert!(
-            device
-                .process_for_shell(ShellKind::System, "whoami")
-                .is_err()
+        let system = device
+            .process_for_shell(ShellKind::System, "whoami")
+            .unwrap();
+        assert_eq!(
+            system.as_std().get_program(),
+            windows_program::system("whoami.exe").unwrap()
         );
     }
 

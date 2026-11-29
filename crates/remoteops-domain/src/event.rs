@@ -532,6 +532,20 @@ pub enum RemoteOperation {
 }
 
 impl RemoteOperation {
+    /// 在权限判断和执行前，将 Windows 目标的默认 Shell 解析为 CMD。
+    pub fn resolve_windows_shell(&mut self) {
+        match self {
+            Self::RunCommand { shell, .. }
+            | Self::OpenShell { shell }
+            | Self::RunShellCommand { shell, .. }
+                if *shell == ShellKind::System =>
+            {
+                *shell = ShellKind::Cmd;
+            }
+            _ => {}
+        }
+    }
+
     /// 判断是否属于需要资源协议门禁的扩展操作。
     #[must_use]
     pub const fn is_resource_tool(&self) -> bool {

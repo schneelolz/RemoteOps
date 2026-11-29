@@ -2853,7 +2853,10 @@ fn verify_authorized_request(
         bail!("Relay 授权声明与 Agent 当前 Controller 绑定不匹配");
     }
 
-    let request = authorized.request;
+    let mut request = authorized.request;
+    if cfg!(windows) {
+        request.operation.resolve_windows_shell();
+    }
     if request.source != binding.controller_kind.event_source() {
         bail!("请求来源与 Relay 已认证的 Controller 身份不匹配");
     }
@@ -5052,8 +5055,10 @@ async fn detect_environment_profile_inner(
         }
     })
     .collect();
-    let ssh_executable = if cfg!(windows) { "ssh.exe" } else { "ssh" };
-    let ssh_available = policy.allows("ssh") && command_exists(ssh_executable);
+    let ssh_executable = SystemDevice::openssh_executable()
+        .ok()
+        .filter(|path| path.is_file());
+    let ssh_available = policy.allows("ssh") && ssh_executable.is_some();
     let keyscan_available = policy.allows("ssh") && device.has_ssh_scanner();
 
     EnvironmentProfile {
@@ -5071,7 +5076,9 @@ async fn detect_environment_profile_inner(
             #[allow(unused_mut)]
             let mut tools = ssh_tool_profiles(
                 ssh_available,
-                (ssh_available && versions).then(ssh_version).flatten(),
+                (ssh_available && versions)
+                    .then(|| command_summary_line(ssh_executable.as_ref()?, &["-V"]))
+                    .flatten(),
                 cfg!(windows) && device.has_bundled_ssh(),
                 keyscan_available,
             );
@@ -5221,11 +5228,10 @@ fn windows_cmd_version() -> Option<String> {
     command_summary_line_utf16_le("cmd.exe", &["/d", "/u", "/c", "ver"])
 }
 
-fn ssh_version() -> Option<String> {
-    command_summary_line(if cfg!(windows) { "ssh.exe" } else { "ssh" }, &["-V"])
-}
-
-fn command_summary_line(executable: &str, arguments: &[&str]) -> Option<String> {
+fn command_summary_line(
+    executable: impl AsRef<std::ffi::OsStr>,
+    arguments: &[&str],
+) -> Option<String> {
     let output = background_command(executable)
         .args(arguments)
         .output()
@@ -5283,9 +5289,9 @@ fn detect_elevated() -> Option<bool> {
     }
 }
 
+#[cfg(target_os = "linux")]
 fn command_exists(executable: &str) -> bool {
-    let locator = if cfg!(windows) { "where" } else { "which" };
-    background_command(locator)
+    background_command("which")
         .arg(executable)
         .output()
         .is_ok_and(|output| output.status.success())

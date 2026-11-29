@@ -266,7 +266,7 @@ async function main(options) {
     const helperSource = path.join(directories['mcp-package'], 'FixturePrompt.cs');
     await fs.writeFile(helperSource, `using System; using System.IO; using System.Text; using System.Collections.Generic; using System.Web.Script.Serialization;
 class FixturePrompt { static int Main(string[] a) { try {
- if(a.Length!=10 || a[0]!="--host" || a[1]!="127.0.0.1" || a[2]!="--port" || a[3]!=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_SSH_PORT") || a[4]!="--username" || a[5]!="remoteops-fixture" || a[6]!="--command-sha256" || !System.Text.RegularExpressions.Regex.IsMatch(a[7],"^[0-9a-f]{64}$")||a[8]!="--language"||(a[9]!="zh-CN"&&a[9]!="en-US")) return 3;
+ if(a.Length!=14 || a[0]!="--purpose" || a[1]!="ssh" || a[2]!="--browser-target" || a[3]!="" || a[4]!="--host" || a[5]!="127.0.0.1" || a[6]!="--port" || a[7]!=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_SSH_PORT") || a[8]!="--username" || a[9]!="remoteops-fixture" || a[10]!="--command-sha256" || !System.Text.RegularExpressions.Regex.IsMatch(a[11],"^[0-9a-f]{64}$")||a[12]!="--language"||(a[13]!="zh-CN"&&a[13]!="en-US")) return 3;
  string p=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_PASSWORD_FILE"); string n=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_PROMPT_COUNT_FILE");
  string value=File.ReadAllText(p,new UTF8Encoding(false,true)); int count=File.Exists(n)?Int32.Parse(File.ReadAllText(n)):0; File.WriteAllText(n,(count+1).ToString());
  Console.OutputEncoding=new UTF8Encoding(false); Console.Write(new JavaScriptSerializer().Serialize(new Dictionary<string,object>{{"action","use_once"},{"password",value}})); return 0;

@@ -4,7 +4,12 @@ use std::io::{self, Read as _, Write as _};
 use zeroize::Zeroizing;
 
 fn main() -> std::process::ExitCode {
-    if std::env::args().nth(1).as_deref() == Some("--protocol-version") {
+    let argument = std::env::args().nth(1);
+    if argument.as_deref() == Some("--version") {
+        println!("remoteops-ssh-askpass {}", env!("CARGO_PKG_VERSION"));
+        return std::process::ExitCode::SUCCESS;
+    }
+    if argument.as_deref() == Some("--protocol-version") {
         print!("remoteops-askpass-channel-v2");
         return std::process::ExitCode::SUCCESS;
     }

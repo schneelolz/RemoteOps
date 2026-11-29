@@ -410,6 +410,19 @@ public static class StyledFixtureProbe{
     check('declined_permission_remains_step_by_step',(await tool('get_control_mode')).mode==='step_by_step');
     await ui('Invoke',423);
     await waitUi('grant_confirmation',s=>row(s,443)?.enabled);
+    if (options.scenario === 'ui' || options.scenario === 'all') {
+      const updated = await tool('set_control_mode', {mode:'step_by_step'});
+      check('open_dialog_permission_revision_changed',
+        updated.mode === 'step_by_step' && updated.revision > m.revision);
+      await ui('Invoke',443);
+      await waitUi('stale_grant_rejected', s => rows(s).some(
+        item => /会话权限已变化|session.*changed|重新打开确认框/i.test(item.text || '')));
+      const after = await tool('get_control_mode');
+      check('old_confirmation_cannot_grant_full_access',
+        after.mode === 'step_by_step' && after.revision === updated.revision);
+      await ui('Invoke',423);
+      await waitUi('fresh_grant_confirmation',s=>row(s,443)?.enabled);
+    }
     await ui('Invoke',443);
     await until(
       'local_full_control_synced',
@@ -584,7 +597,7 @@ public static class StyledFixtureProbe{
     await fs.writeFile(
       promptSource,
       `using System;using System.IO;using System.Text;using System.Collections.Generic;using System.Web.Script.Serialization;
-class FixturePrompt{static int Main(string[] a){try{if(a.Length!=10||a[0]!="--host"||a[1]!="127.0.0.1"||a[2]!="--port"||a[3]!=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_SSH_PORT")||a[4]!="--username"||a[5]!="remoteops-fixture"||a[6]!="--command-sha256"||!System.Text.RegularExpressions.Regex.IsMatch(a[7],"^[0-9a-f]{64}$")||a[8]!="--language"||(a[9]!="zh-CN"&&a[9]!="en-US"))return 3;Console.OutputEncoding=new UTF8Encoding(false);Console.Write(new JavaScriptSerializer().Serialize(new Dictionary<string,object>{{"action","use_once"},{"password",File.ReadAllText(Environment.GetEnvironmentVariable("REMOTEOPS_TEST_PASSWORD_FILE"),new UTF8Encoding(false,true))}}));return 0;}catch{return 2;}}}`
+class FixturePrompt{static int Main(string[] a){try{if(a.Length!=14 || a[0]!="--purpose" || a[1]!="ssh" || a[2]!="--browser-target" || a[3]!=""||a[4]!="--host"||a[5]!="127.0.0.1"||a[6]!="--port"||a[7]!=Environment.GetEnvironmentVariable("REMOTEOPS_TEST_SSH_PORT")||a[8]!="--username"||a[9]!="remoteops-fixture"||a[10]!="--command-sha256"||!System.Text.RegularExpressions.Regex.IsMatch(a[11],"^[0-9a-f]{64}$")||a[12]!="--language"||(a[13]!="zh-CN"&&a[13]!="en-US"))return 3;Console.OutputEncoding=new UTF8Encoding(false);Console.Write(new JavaScriptSerializer().Serialize(new Dictionary<string,object>{{"action","use_once"},{"password",File.ReadAllText(Environment.GetEnvironmentVariable("REMOTEOPS_TEST_PASSWORD_FILE"),new UTF8Encoding(false,true))}}));return 0;}catch{return 2;}}}`
     );
 
     await command(
@@ -805,7 +818,7 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=10||a[0]!="--ho
 
     check(
       'compact_business_main_layout',
-      ready.snapshot.windows.some(w=>w.class==='RemoteOpsStylePreviewMain'&&w.width===Math.round(500*w.dpi/96)&&w.height===Math.round(375*w.dpi/96))
+      ready.snapshot.windows.some(w=>w.class==='RemoteOpsStylePreviewMain'&&w.width===Math.round(480*w.dpi/96)&&w.height===Math.round(440*w.dpi/96))
     );
 
     const mcpConfig=path.join(dirs['mcp-local'],'mcp-config.json');
@@ -901,13 +914,13 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=10||a[0]!="--ho
       const activity=await waitUi('actual_activity_log_output',s=>row(s,311)?.read_only===true&&text(s,311).includes('STYLED_ACTIVITY_FRAME'));
       check('activity_page_shows_actual_output',text(activity,311).includes('STYLED_ACTIVITY_FRAME'));
       await ui('Invoke',328);
-      let filtered=await waitUi('actual_info_filter_selected',s=>text(s,328).startsWith('● ')&&text(s,311).includes('STYLED_ACTIVITY_FRAME'));
+      let filtered=await waitUi('actual_info_filter_selected',s=>text(s,311).includes('STYLED_ACTIVITY_FRAME')&&text(s,311)!==text(activity,311));
       check('activity_info_filter_preserves_actual_output',text(filtered,311).includes('STYLED_ACTIVITY_FRAME'));
       await ui('Invoke',326);
-      filtered=await waitUi('actual_success_filter_selected',s=>text(s,326).startsWith('● ')&&text(s,311).includes('Succeeded'));
+      filtered=await waitUi('actual_success_filter_selected',s=>Boolean(text(s,311))&&!text(s,311).includes('STYLED_ACTIVITY_FRAME'));
       check('activity_success_filter_excludes_info_output',!text(filtered,311).includes('STYLED_ACTIVITY_FRAME'));
       await ui('Invoke',324);
-      await waitUi('actual_all_log_filter_selected',s=>text(s,324).startsWith('● ')&&text(s,311).includes('STYLED_ACTIVITY_FRAME'));
+      await waitUi('actual_all_log_filter_selected',s=>text(s,311).includes('STYLED_ACTIVITY_FRAME')&&text(s,311).includes(text(filtered,311).trim().split(/\r?\n/).at(-1)));
       await ui('Invoke',329);
       const cleared=await waitUi('actual_activity_logs_cleared',s=>row(s,311)?.read_only===true&&text(s,311)==='');
       check('actual_activity_clear_empties_native_log',text(cleared,311)==='');
