@@ -967,7 +967,7 @@ fn record_page_frame(business: &mut Business, kind: Kind, frame: super::render_p
     *phase_maximum = (*phase_maximum).max(frame.total_us);
     business.page_frame_count = business.page_frame_count.saturating_add(1);
     // 仅固定窗口类别、耗时与计数进入报告，不采集正文、路径或控件标识。
-    let sample = serde_json::json!({
+    let mut sample = serde_json::json!({
         "kind": name,
         "initial": frame.initial,
         "total_us": frame.total_us,
@@ -979,6 +979,9 @@ fn record_page_frame(business: &mut Business, kind: Kind, frame: super::render_p
         "prune_us": frame.prune_us,
         "work": frame.work,
     });
+    if let Some(page) = frame.navigation {
+        sample["navigation"] = serde_json::json!(page);
+    }
     if business.page_slowest_frame.is_none() || frame.total_us > business.page_max_us {
         business.page_slowest_frame = Some(sample.clone());
     }

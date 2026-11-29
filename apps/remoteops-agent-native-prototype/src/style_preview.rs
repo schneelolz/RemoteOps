@@ -34,7 +34,7 @@ mod render_plan;
 mod theme_draw;
 use observer_data::ObserverData;
 use observer_demo::Category;
-use render_plan::{ControlSpec, ControlWork, PageFrame};
+use render_plan::{ControlSpec, ControlWork, MainPage, PageFrame};
 use theme_draw::{Palette, palette, rgb};
 mod scroll_geometry;
 
@@ -250,6 +250,14 @@ fn rebuild_if_resized(panel: &Panel) {
         build(panel);
     }
 }
+#[derive(Default)]
+struct MainPageCache {
+    // 隐藏页保持原生控件及其声明；只有当前页参与命令分发、绘制和业务刷新。
+    handles: RefCell<BTreeMap<i32, HWND>>,
+    specs: RefCell<BTreeMap<i32, ControlSpec>>,
+    active: Cell<MainPage>,
+}
+
 struct Panel {
     app: *const App,
     kind: Kind,
@@ -258,6 +266,7 @@ struct Panel {
     dpi: Cell<u32>,
     controls: RefCell<BTreeMap<i32, HWND>>,
     control_specs: RefCell<BTreeMap<i32, ControlSpec>>,
+    main_pages: MainPageCache,
     declared_controls: RefCell<BTreeSet<i32>>,
     building: Cell<bool>,
     build_pending: Cell<bool>,
@@ -285,6 +294,48 @@ impl Panel {
             .copied()
             .unwrap_or(null_mut())
     }
+    fn switch_main_page(&self, page: MainPage) -> Option<bool> {
+        if self.kind != Kind::Main || self.main_pages.active.replace(page) == page {
+            return None;
+        }
+        readonly_view::cancel_interaction(self);
+        self.hovered_control.set(null_mut());
+        self.controls.swap(&self.main_pages.handles);
+        self.control_specs.swap(&self.main_pages.specs);
+        // 显隐会同步触发原生回调，遍历快照时不持有映射借用。
+        let outgoing: Vec<_> = self.main_pages.handles.borrow().values().copied().collect();
+        unsafe {
+            let had_focus = outgoing.contains(&GetFocus());
+            for hwnd in outgoing {
+                ShowWindow(hwnd, SW_HIDE);
+            }
+            Some(had_focus)
+        }
+    }
+
+    fn reveal_main_page(&self, had_focus: bool) {
+        // 两个断开按钮的可见性由 decorate 按最新连接快照决定。
+        let controls: Vec<_> = self
+            .controls
+            .borrow()
+            .iter()
+            .filter_map(|(&id, &hwnd)| (!matches!(id, 341 | 345)).then_some(hwnd))
+            .collect();
+        unsafe {
+            for hwnd in controls {
+                ShowWindow(hwnd, SW_SHOWNA);
+            }
+            if had_focus && GetActiveWindow() == self.hwnd.get() {
+                let id = if self.main_pages.active.get() == MainPage::Logs {
+                    310
+                } else {
+                    308
+                };
+                SetFocus(self.control(id));
+            }
+        }
+    }
+
     fn text(&self, id: i32, text: &str) {
         let h = self.control(id);
         if !h.is_null() && value(h) != text {
@@ -603,6 +654,7 @@ fn create_panel(app: &App, kind: Kind, owner: HWND) -> HWND {
             dpi: Cell::new(dpi),
             controls: RefCell::new(BTreeMap::new()),
             control_specs: RefCell::new(BTreeMap::new()),
+            main_pages: MainPageCache::default(),
             declared_controls: RefCell::new(BTreeSet::new()),
             building: Cell::new(false),
             build_pending: Cell::new(false),
@@ -1400,6 +1452,12 @@ fn build(panel: &Panel) {
         panel.title_dark.set(Some(dark));
     }
     let state = app.snapshot();
+    let main_page = if state.logs {
+        MainPage::Logs
+    } else {
+        MainPage::Home
+    };
+    let switch_focus = panel.switch_main_page(main_page);
     let previous_view = if panel.kind == Kind::Observer {
         readonly_view::capture_view(panel.control(202))
     } else {
@@ -2287,6 +2345,24 @@ fn build(panel: &Panel) {
             panel.record_work(|work| work.removed += 1);
         }
     }
+    if !retired_fonts.is_empty() {
+        // DPI 改变时，隐藏页也须解除对旧字体的引用，显示前会重新应用新字体和布局。
+        let parked: Vec<_> = panel
+            .main_pages
+            .handles
+            .borrow()
+            .values()
+            .copied()
+            .collect();
+        for hwnd in parked {
+            unsafe {
+                SendMessageW(hwnd, WM_SETFONT, 0, 0);
+            }
+        }
+        for spec in panel.main_pages.specs.borrow_mut().values_mut() {
+            spec.font = 0;
+        }
+    }
     for font in retired_fonts {
         unsafe {
             DeleteObject(font);
@@ -2294,6 +2370,10 @@ fn build(panel: &Panel) {
     }
     let prune_elapsed = prune_started.elapsed();
     let decorate_started = Instant::now();
+    if let Some(had_focus) = switch_focus {
+        // 先填入本次快照的配对码、日志和翻译，再显示复用的控件。
+        panel.reveal_main_page(had_focus);
+    }
     business::decorate(panel);
     let decorate_elapsed = decorate_started.elapsed();
     let restore_started = Instant::now();
@@ -2319,6 +2399,7 @@ fn build(panel: &Panel) {
         app,
         panel.kind,
         PageFrame {
+            navigation: switch_focus.map(|_| main_page),
             initial,
             total_us: started.elapsed().as_micros(),
             prepare_us: prepare_elapsed.as_micros(),

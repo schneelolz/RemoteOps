@@ -160,6 +160,10 @@ test('接受原生页面帧计时并拒绝格式不符的样本', () => {
   report.metrics.page_slowest_frame = frame;
   report.metrics.page_frame_samples = [frame];
   assert.equal(classifyCleanQualityExit(report,0),'passed');
+  report.metrics.page_frame_samples = ['home','logs'].map(navigation=>({...frame,navigation}));
+  assert.equal(classifyCleanQualityExit(report,0),'passed');
+  report.metrics.page_frame_samples = [{...frame,navigation:'unexpected'}];
+  assert.equal(classifyCleanQualityExit(report,0),'critical');
   report.metrics.page_frame_samples = [{...frame,work:{...frame.work,moves:-1}}];
   assert.equal(classifyCleanQualityExit(report,0),'critical');
 });
