@@ -256,6 +256,8 @@ struct MainPageCache {
     handles: RefCell<BTreeMap<i32, HWND>>,
     specs: RefCell<BTreeMap<i32, ControlSpec>>,
     active: Cell<MainPage>,
+    // 切页中新建的控件在布局和正文准备好后统一显示。
+    switching: Cell<bool>,
 }
 
 struct Panel {
@@ -298,19 +300,16 @@ impl Panel {
         if self.kind != Kind::Main || self.main_pages.active.replace(page) == page {
             return None;
         }
+        self.main_pages.switching.set(true);
         readonly_view::cancel_interaction(self);
         self.hovered_control.set(null_mut());
         self.controls.swap(&self.main_pages.handles);
         self.control_specs.swap(&self.main_pages.specs);
         // 显隐会同步触发原生回调，遍历快照时不持有映射借用。
         let outgoing: Vec<_> = self.main_pages.handles.borrow().values().copied().collect();
-        unsafe {
-            let had_focus = outgoing.contains(&GetFocus());
-            for hwnd in outgoing {
-                ShowWindow(hwnd, SW_HIDE);
-            }
-            Some(had_focus)
-        }
+        let had_focus = outgoing.contains(&unsafe { GetFocus() });
+        set_page_controls_visible(&outgoing, false);
+        Some(had_focus)
     }
 
     fn reveal_main_page(&self, had_focus: bool) {
@@ -321,10 +320,9 @@ impl Panel {
             .iter()
             .filter_map(|(&id, &hwnd)| (!matches!(id, 341 | 345)).then_some(hwnd))
             .collect();
+        self.main_pages.switching.set(false);
+        set_page_controls_visible(&controls, true);
         unsafe {
-            for hwnd in controls {
-                ShowWindow(hwnd, SW_SHOWNA);
-            }
             if had_focus && GetActiveWindow() == self.hwnd.get() {
                 let id = if self.main_pages.active.get() == MainPage::Logs {
                     310
@@ -1101,6 +1099,51 @@ fn paint_custom_checkbox(panel: &Panel, hwnd: HWND, target_dc: HDC) {
         surface.blit(target_dc, 0, 0);
     }
 }
+fn set_page_controls_visible(controls: &[HWND], visible: bool) {
+    // build 在所有控件就位后统一重绘；普通兄弟窗口在同一批次改变可见性。
+    let command = if visible { SW_SHOWNA } else { SW_HIDE };
+    let flags = SWP_NOMOVE
+        | SWP_NOSIZE
+        | SWP_NOZORDER
+        | SWP_NOACTIVATE
+        | SWP_NOREDRAW
+        | if visible {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW
+        };
+    unsafe {
+        let mut siblings = Vec::with_capacity(controls.len());
+        for &hwnd in controls {
+            if (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible {
+                continue;
+            }
+            if readonly_view::contains(hwnd) {
+                // 日志正文通过 WM_SHOWWINDOW 同步滚动条装饰并结束拖动。
+                ShowWindow(hwnd, command);
+            } else {
+                siblings.push(hwnd);
+            }
+        }
+        if siblings.is_empty() {
+            return;
+        }
+        let mut batch = BeginDeferWindowPos(i32::try_from(siblings.len()).unwrap_or(0));
+        for &hwnd in &siblings {
+            if batch.is_null() {
+                break;
+            }
+            batch = DeferWindowPos(batch, hwnd, null_mut(), 0, 0, 0, 0, flags);
+        }
+        if batch.is_null() || EndDeferWindowPos(batch) == 0 {
+            // Windows 无法完成批次时仍要显示或隐藏整页。
+            for hwnd in siblings {
+                ShowWindow(hwnd, command);
+            }
+        }
+    }
+}
+
 struct AddedControl {
     hwnd: HWND,
     fresh: bool,
@@ -1161,7 +1204,13 @@ fn add(
                 0,
                 wide(class).as_ptr(),
                 wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
+                WS_CHILD
+                    | style
+                    | if panel.main_pages.switching.get() {
+                        0
+                    } else {
+                        WS_VISIBLE
+                    },
                 spec.bounds[0],
                 spec.bounds[1],
                 spec.bounds[2],
