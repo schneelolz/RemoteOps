@@ -34,7 +34,7 @@ mod render_plan;
 mod theme_draw;
 use observer_data::ObserverData;
 use observer_demo::Category;
-use render_plan::{ControlSpec, ControlWork, PageFrame};
+use render_plan::{ControlSpec, ControlWork, MainPage, PageFrame};
 use theme_draw::{Palette, palette, rgb};
 mod scroll_geometry;
 
@@ -47,6 +47,17 @@ const CODE_COPY_GAP: i32 = 16;
 const CODE_COPY_SIZE: i32 = 32;
 const MAIN_FOOTER_TOP: i32 = MAIN_HEIGHT - 48;
 const MAIN_FOOTER_BUTTON_Y: i32 = MAIN_FOOTER_TOP + 8;
+const GRANT_SIZE: (i32, i32) = (560, 332);
+const GRANT_MARGIN: i32 = 24;
+const GRANT_CARD_TOP: i32 = 66;
+const GRANT_FOOTER_TOP: i32 = GRANT_SIZE.1 - 62;
+// 控件布局和背景绘制共用逻辑坐标，正文留出两侧和上下内边距。
+const GRANT_CARD: [i32; 4] = [
+    GRANT_MARGIN,
+    GRANT_CARD_TOP,
+    GRANT_SIZE.0 - 2 * GRANT_MARGIN,
+    GRANT_FOOTER_TOP - 12 - GRANT_CARD_TOP,
+];
 const TIMER: usize = 71;
 const REBUILD_PAGE: u32 = WM_APP + 41;
 const BUTTON_SUBCLASS: usize = 0x524F_5042;
@@ -250,6 +261,16 @@ fn rebuild_if_resized(panel: &Panel) {
         build(panel);
     }
 }
+#[derive(Default)]
+struct MainPageCache {
+    // 隐藏页保持原生控件及其声明；只有当前页参与命令分发、绘制和业务刷新。
+    handles: RefCell<BTreeMap<i32, HWND>>,
+    specs: RefCell<BTreeMap<i32, ControlSpec>>,
+    active: Cell<MainPage>,
+    // 切页中新建的控件在布局和正文准备好后统一显示。
+    switching: Cell<bool>,
+}
+
 struct Panel {
     app: *const App,
     kind: Kind,
@@ -258,6 +279,7 @@ struct Panel {
     dpi: Cell<u32>,
     controls: RefCell<BTreeMap<i32, HWND>>,
     control_specs: RefCell<BTreeMap<i32, ControlSpec>>,
+    main_pages: MainPageCache,
     declared_controls: RefCell<BTreeSet<i32>>,
     building: Cell<bool>,
     build_pending: Cell<bool>,
@@ -285,6 +307,44 @@ impl Panel {
             .copied()
             .unwrap_or(null_mut())
     }
+    fn switch_main_page(&self, page: MainPage) -> Option<bool> {
+        if self.kind != Kind::Main || self.main_pages.active.replace(page) == page {
+            return None;
+        }
+        self.main_pages.switching.set(true);
+        readonly_view::cancel_interaction(self);
+        self.hovered_control.set(null_mut());
+        self.controls.swap(&self.main_pages.handles);
+        self.control_specs.swap(&self.main_pages.specs);
+        // 显隐会同步触发原生回调，遍历快照时不持有映射借用。
+        let outgoing: Vec<_> = self.main_pages.handles.borrow().values().copied().collect();
+        let had_focus = outgoing.contains(&unsafe { GetFocus() });
+        set_page_controls_visible(&outgoing, false);
+        Some(had_focus)
+    }
+
+    fn reveal_main_page(&self, had_focus: bool) {
+        // 两个断开按钮的可见性由 decorate 按最新连接快照决定。
+        let controls: Vec<_> = self
+            .controls
+            .borrow()
+            .iter()
+            .filter_map(|(&id, &hwnd)| (!matches!(id, 341 | 345)).then_some(hwnd))
+            .collect();
+        self.main_pages.switching.set(false);
+        set_page_controls_visible(&controls, true);
+        unsafe {
+            if had_focus && GetActiveWindow() == self.hwnd.get() {
+                let id = if self.main_pages.active.get() == MainPage::Logs {
+                    310
+                } else {
+                    308
+                };
+                SetFocus(self.control(id));
+            }
+        }
+    }
+
     fn text(&self, id: i32, text: &str) {
         let h = self.control(id);
         if !h.is_null() && value(h) != text {
@@ -514,7 +574,7 @@ fn size(kind: Kind) -> (i32, i32) {
         Kind::Main => (MAIN_WIDTH, MAIN_HEIGHT),
         Kind::Details => (460, 294),
         Kind::Permissions => (440, 356),
-        Kind::Grant => (560, 314),
+        Kind::Grant => GRANT_SIZE,
         Kind::Exit => (440, 292),
         Kind::Setup => (620, 382),
         Kind::Tls => (560, 336),
@@ -603,6 +663,7 @@ fn create_panel(app: &App, kind: Kind, owner: HWND) -> HWND {
             dpi: Cell::new(dpi),
             controls: RefCell::new(BTreeMap::new()),
             control_specs: RefCell::new(BTreeMap::new()),
+            main_pages: MainPageCache::default(),
             declared_controls: RefCell::new(BTreeSet::new()),
             building: Cell::new(false),
             build_pending: Cell::new(false),
@@ -1049,6 +1110,51 @@ fn paint_custom_checkbox(panel: &Panel, hwnd: HWND, target_dc: HDC) {
         surface.blit(target_dc, 0, 0);
     }
 }
+fn set_page_controls_visible(controls: &[HWND], visible: bool) {
+    // build 在所有控件就位后统一重绘；普通兄弟窗口在同一批次改变可见性。
+    let command = if visible { SW_SHOWNA } else { SW_HIDE };
+    let flags = SWP_NOMOVE
+        | SWP_NOSIZE
+        | SWP_NOZORDER
+        | SWP_NOACTIVATE
+        | SWP_NOREDRAW
+        | if visible {
+            SWP_SHOWWINDOW
+        } else {
+            SWP_HIDEWINDOW
+        };
+    unsafe {
+        let mut siblings = Vec::with_capacity(controls.len());
+        for &hwnd in controls {
+            if (GetWindowLongPtrW(hwnd, GWL_STYLE) as u32 & WS_VISIBLE != 0) == visible {
+                continue;
+            }
+            if readonly_view::contains(hwnd) {
+                // 日志正文通过 WM_SHOWWINDOW 同步滚动条装饰并结束拖动。
+                ShowWindow(hwnd, command);
+            } else {
+                siblings.push(hwnd);
+            }
+        }
+        if siblings.is_empty() {
+            return;
+        }
+        let mut batch = BeginDeferWindowPos(i32::try_from(siblings.len()).unwrap_or(0));
+        for &hwnd in &siblings {
+            if batch.is_null() {
+                break;
+            }
+            batch = DeferWindowPos(batch, hwnd, null_mut(), 0, 0, 0, 0, flags);
+        }
+        if batch.is_null() || EndDeferWindowPos(batch) == 0 {
+            // Windows 无法完成批次时仍要显示或隐藏整页。
+            for hwnd in siblings {
+                ShowWindow(hwnd, command);
+            }
+        }
+    }
+}
+
 struct AddedControl {
     hwnd: HWND,
     fresh: bool,
@@ -1109,7 +1215,13 @@ fn add(
                 0,
                 wide(class).as_ptr(),
                 wide(text).as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
+                WS_CHILD
+                    | style
+                    | if panel.main_pages.switching.get() {
+                        0
+                    } else {
+                        WS_VISIBLE
+                    },
                 spec.bounds[0],
                 spec.bounds[1],
                 spec.bounds[2],
@@ -1400,6 +1512,12 @@ fn build(panel: &Panel) {
         panel.title_dark.set(Some(dark));
     }
     let state = app.snapshot();
+    let main_page = if state.logs {
+        MainPage::Logs
+    } else {
+        MainPage::Home
+    };
+    let switch_focus = panel.switch_main_page(main_page);
     let previous_view = if panel.kind == Kind::Observer {
         readonly_view::capture_view(panel.control(202))
     } else {
@@ -1883,6 +2001,7 @@ fn build(panel: &Panel) {
             button(panel, 425, t("完成", "Done"), 306, 306, 110, 34);
         }
         Kind::Grant => {
+            let [left, top, width, height] = GRANT_CARD;
             label(
                 panel,
                 440,
@@ -1901,15 +2020,33 @@ fn build(panel: &Panel) {
                     "工程师将可以执行命令、SSH 和串口操作。\r\n此处仅演示确认过程，不会授予实际权限。",
                     "The engineer may run commands, SSH and console operations.\r\nThis preview does not grant real permissions.",
                 ),
-                38,
-                78,
-                490,
-                168,
+                left + 14,
+                top + 12,
+                width - 28,
+                height - 24,
                 0,
                 false,
             );
-            button(panel, 442, t("取消", "Cancel"), 292, 258, 112, 34);
-            button(panel, 443, t("确认允许", "Allow"), 416, 258, 120, 34);
+            let allow_x = left + width - 120;
+            let button_y = GRANT_FOOTER_TOP + 14;
+            button(
+                panel,
+                442,
+                t("取消", "Cancel"),
+                allow_x - 12 - 112,
+                button_y,
+                112,
+                34,
+            );
+            button(
+                panel,
+                443,
+                t("确认允许", "Allow"),
+                allow_x,
+                button_y,
+                120,
+                34,
+            );
         }
         Kind::Exit => {
             label(
@@ -2287,6 +2424,24 @@ fn build(panel: &Panel) {
             panel.record_work(|work| work.removed += 1);
         }
     }
+    if !retired_fonts.is_empty() {
+        // DPI 改变时，隐藏页也须解除对旧字体的引用，显示前会重新应用新字体和布局。
+        let parked: Vec<_> = panel
+            .main_pages
+            .handles
+            .borrow()
+            .values()
+            .copied()
+            .collect();
+        for hwnd in parked {
+            unsafe {
+                SendMessageW(hwnd, WM_SETFONT, 0, 0);
+            }
+        }
+        for spec in panel.main_pages.specs.borrow_mut().values_mut() {
+            spec.font = 0;
+        }
+    }
     for font in retired_fonts {
         unsafe {
             DeleteObject(font);
@@ -2294,6 +2449,10 @@ fn build(panel: &Panel) {
     }
     let prune_elapsed = prune_started.elapsed();
     let decorate_started = Instant::now();
+    if let Some(had_focus) = switch_focus {
+        // 先填入本次快照的配对码、日志和翻译，再显示复用的控件。
+        panel.reveal_main_page(had_focus);
+    }
     business::decorate(panel);
     let decorate_elapsed = decorate_started.elapsed();
     let restore_started = Instant::now();
@@ -2319,6 +2478,7 @@ fn build(panel: &Panel) {
         app,
         panel.kind,
         PageFrame {
+            navigation: switch_focus.map(|_| main_page),
             initial,
             total_us: started.elapsed().as_micros(),
             prepare_us: prepare_elapsed.as_micros(),
@@ -3548,11 +3708,12 @@ fn paint(panel: &Panel) {
                         panel.px(16),
                         c.warning,
                     );
+                    let [left, top, width, height] = GRANT_CARD;
                     surface.draw_rounded_rect(
-                        panel.px(24) as f32,
-                        panel.px(66) as f32,
-                        panel.px(392) as f32,
-                        panel.px(108) as f32,
+                        panel.px(left) as f32,
+                        panel.px(top) as f32,
+                        panel.px(width) as f32,
+                        panel.px(height) as f32,
                         panel.px(10) as f32,
                         c.warning_soft,
                         c.warning_border,
@@ -3560,7 +3721,7 @@ fn paint(panel: &Panel) {
                         0.0,
                         None,
                     );
-                    paint_footer_bar(&mut surface, w, h, panel.px(186), c);
+                    paint_footer_bar(&mut surface, w, h, panel.px(GRANT_FOOTER_TOP), c);
                 }
                 Kind::Exit => {
                     paint_header_badge(

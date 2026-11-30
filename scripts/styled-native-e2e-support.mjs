@@ -89,7 +89,8 @@ export function classifyCleanQualityExit(report, exitCode) {
   const counters = ['created','reused','removed','text_writes','font_changes','moves',
     'create_us','text_us','font_us','move_us','readonly_us'];
   const validFrame = frame => record(frame) && typeof frame.kind === 'string' && safeName.test(frame.kind)
-    && typeof frame.initial === 'boolean' && Object.keys(frame).length === timings.length + 3
+    && (!Object.hasOwn(frame,'navigation') || frame.kind === 'main' && ['home','logs'].includes(frame.navigation))
+    && typeof frame.initial === 'boolean' && Object.keys(frame).length === timings.length + 3 + Number(Object.hasOwn(frame,'navigation'))
     && timings.every(key => nonnegative(frame[key])) && record(frame.work)
     && Object.keys(frame.work).length === counters.length && counters.every(key => nonnegative(frame.work[key]));
   for (const [name, value] of Object.entries(metrics)) {

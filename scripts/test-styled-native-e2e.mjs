@@ -129,6 +129,7 @@ class Mcp{
 async function main(){
 
   const checks=[],states=[],pending=new Set(),uiFacts=[],reports=[],qualityFailures=[],hashes={};
+  let pageTransitions;
 
   let current='startup',fixture,outputApproved=false,failure=null,agent,stamp,agentReport,expectedHash,expectedVersion,envFor,mcp,sid,relay,nativeExe,dirs;
 
@@ -289,7 +290,7 @@ public static class StyledFixtureProbe{
     ];
     if(id)args.push('-ControlId',String(id));
     if(action==='Invoke'||action==='Toggle')args.push('-FocusBeforeInvoke');
-    if(value!==undefined)args.push('-Value',value);
+    if(value!==undefined)args.push(action==='Capture'?'-OutputPath':'-Value',value);
     const s=start('pwsh.exe',args,envFor('agent'));
     // PowerShell -File can wait for redirected stdin before entering the script.
     s.child.stdin.end();
@@ -406,6 +407,10 @@ public static class StyledFixtureProbe{
     await waitUi('permissions_ready',s=>row(s,423)?.enabled);
     await ui('Invoke',423);
     await waitUi('grant_confirmation',s=>row(s,443)?.enabled);
+    if(options.scenario==='ui'){
+      const capture=await ui('Capture',441,path.join(fixture,'grant-layout.png'));
+      check('grant_body_fits_warning_card_above_buttons',capture.grant_layout_ok===true);
+    }
     await ui('Invoke',442);
     check('declined_permission_remains_step_by_step',(await tool('get_control_mode')).mode==='step_by_step');
     await ui('Invoke',423);
@@ -626,7 +631,7 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=14 || a[0]!="--
     while(health===relayPort)health=await port();
     const address=`127.0.0.1:${relayPort}`,cert=path.join(fixture,'relay-cert.pem');
 
-    relay=start(
+    const startRelay = stateFile => start(
       options.relay,
       [
         '--bind',
@@ -640,7 +645,7 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=14 || a[0]!="--
         '--tls-sans',
         '127.0.0.1,localhost',
         '--state-file',
-        path.join(fixture,'relay-state.json'),
+        path.join(fixture,stateFile),
         '--heartbeat-seconds',
         '1',
         '--lease-seconds',
@@ -649,6 +654,7 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=14 || a[0]!="--
       {...envFor('relay'),...tokens}
     );
 
+    relay=startRelay('relay-state.json');
     await until(
       'local_relay_ready',
       async()=>{
@@ -913,6 +919,13 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=14 || a[0]!="--
       await ui('Invoke',308);
       const activity=await waitUi('actual_activity_log_output',s=>row(s,311)?.read_only===true&&text(s,311).includes('STYLED_ACTIVITY_FRAME'));
       check('activity_page_shows_actual_output',text(activity,311).includes('STYLED_ACTIVITY_FRAME'));
+      if (uiOnly) {
+        await ui('Invoke',310);
+        await waitUi('first_return_keeps_home',s=>row(s,303)?.hwnd===row(ready.snapshot,303)?.hwnd && !row(s,311));
+        await ui('Invoke',308);
+        await waitUi('cached_log_ready_for_filtering',s=>row(s,311)?.hwnd===row(activity,311)?.hwnd
+          && text(s,311).includes('STYLED_ACTIVITY_FRAME') && !row(s,303));
+      }
       await ui('Invoke',328);
       let filtered=await waitUi('actual_info_filter_selected',s=>text(s,311).includes('STYLED_ACTIVITY_FRAME')&&text(s,311)!==text(activity,311));
       check('activity_info_filter_preserves_actual_output',text(filtered,311).includes('STYLED_ACTIVITY_FRAME'));
@@ -925,7 +938,40 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=14 || a[0]!="--
       const cleared=await waitUi('actual_activity_logs_cleared',s=>row(s,311)?.read_only===true&&text(s,311)==='');
       check('actual_activity_clear_empties_native_log',text(cleared,311)==='');
       await ui('Invoke',310);
-      await waitUi('activity_returns_to_business_main',s=>Boolean(row(s,307))&&!row(s,311));
+      const home = await waitUi('activity_returns_to_business_main',s=>Boolean(row(s,307))&&!row(s,311));
+      if (uiOnly) {
+        const codeHandle = row(ready.snapshot,303).hwnd;
+        const logHandle = row(activity,311).hwnd;
+        check('cached_home_keeps_pairing_control',Boolean(codeHandle) && row(home,303)?.hwnd===codeHandle);
+        for (let round=3; round<=10; round++) {
+          await ui('Invoke',308);
+          await waitUi('cached_logs_visible',s=>row(s,311)?.hwnd===logHandle && !row(s,303));
+          if (round===9) {
+            relay.child.kill();
+            await relay.closed;
+          } else if (round===10) {
+            // 独立的回环登记文件会为同一 Agent 签发新码；原状态和 TLS 证书均保留。
+            relay=startRelay('fresh-relay-state.json');
+          }
+          await ui('Invoke',310);
+          const returned = await waitUi('cached_home_visible',s=>row(s,303)?.hwnd===codeHandle && !row(s,311));
+          if (round===9) {
+            await waitUi('disconnected_code_cleared',s=>row(s,303)?.hwnd===codeHandle
+              && text(s,303)==='--- --- ---' && row(s,304)?.enabled===false);
+            check('cached_home_clears_disconnected_code',true);
+          } else if (round===10) {
+            const refreshed = await waitUi('new_pairing_code_displayed',s=>{
+              const code=shortCode(text(s,303));
+              return row(s,303)?.hwnd===codeHandle && row(s,304)?.enabled && code && code!==ready.code;
+            },65000);
+            await pair(shortCode(text(refreshed,303)));
+            check('new_code_from_reused_control_pairs_same_agent',
+              samePath((await tool('get_target_info')).agent_transfer_root,dirs['agent-transfer 中文']));
+          } else {
+            check('paired_code_preserved_round_'+round,shortCode(text(returned,303))===ready.code);
+          }
+        }
+      }
 
       const preferencesFile=path.join(path.dirname(operational.file),'native-gui-preferences.json');
       await ui('Command',5002);
@@ -946,7 +992,18 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=14 || a[0]!="--
     }
 
     if(uiOnly){
-      await closeNative('ui_business_actions_exit');
+      const report=await closeNative('ui_business_actions_exit');
+      const samples=report.metrics.page_frame_samples.filter(frame=>frame.navigation);
+      pageTransitions=samples.map(frame=>({
+        to:frame.navigation, microseconds:frame.total_us,
+        created:frame.work.created, reused:frame.work.reused, removed:frame.work.removed
+      }));
+      check('ten_round_trips_including_first_log_open',samples.length===20 &&
+        samples.every((frame,i)=>frame.navigation===(i%2===0?'logs':'home')));
+      check('both_pages_reuse_controls_after_first_log_open',
+        samples.every((frame,i)=>frame.work.removed===0 && (i===0?frame.work.created>0:
+          frame.work.created===0 && frame.work.reused>0)));
+      check('every_page_transition_within_100ms',samples.every(frame=>frame.total_us<=100_000));
       return;
     }
 
@@ -1231,6 +1288,7 @@ class FixturePrompt{static int Main(string[] a){try{if(a.Length!=14 || a[0]!="--
               checks,
               failure,
               application_reports:reports,
+              page_transitions:pageTransitions,
               component_hashes:hashes,
               fixture_loopback_only:true,
               real_business_test:options.scenario!=='smoke',

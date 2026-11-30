@@ -53,8 +53,17 @@ pub(super) struct ControlWork {
     pub readonly_us: u128,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(super) enum MainPage {
+    #[default]
+    Home,
+    Logs,
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize)]
 pub(super) struct PageFrame {
+    pub navigation: Option<MainPage>,
     pub initial: bool,
     pub total_us: u128,
     pub prepare_us: u128,
