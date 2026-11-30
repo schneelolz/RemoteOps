@@ -47,6 +47,17 @@ const CODE_COPY_GAP: i32 = 16;
 const CODE_COPY_SIZE: i32 = 32;
 const MAIN_FOOTER_TOP: i32 = MAIN_HEIGHT - 48;
 const MAIN_FOOTER_BUTTON_Y: i32 = MAIN_FOOTER_TOP + 8;
+const GRANT_SIZE: (i32, i32) = (560, 332);
+const GRANT_MARGIN: i32 = 24;
+const GRANT_CARD_TOP: i32 = 66;
+const GRANT_FOOTER_TOP: i32 = GRANT_SIZE.1 - 62;
+// 控件布局和背景绘制共用逻辑坐标，正文留出两侧和上下内边距。
+const GRANT_CARD: [i32; 4] = [
+    GRANT_MARGIN,
+    GRANT_CARD_TOP,
+    GRANT_SIZE.0 - 2 * GRANT_MARGIN,
+    GRANT_FOOTER_TOP - 12 - GRANT_CARD_TOP,
+];
 const TIMER: usize = 71;
 const REBUILD_PAGE: u32 = WM_APP + 41;
 const BUTTON_SUBCLASS: usize = 0x524F_5042;
@@ -563,7 +574,7 @@ fn size(kind: Kind) -> (i32, i32) {
         Kind::Main => (MAIN_WIDTH, MAIN_HEIGHT),
         Kind::Details => (460, 294),
         Kind::Permissions => (440, 356),
-        Kind::Grant => (560, 314),
+        Kind::Grant => GRANT_SIZE,
         Kind::Exit => (440, 292),
         Kind::Setup => (620, 382),
         Kind::Tls => (560, 336),
@@ -1990,6 +2001,7 @@ fn build(panel: &Panel) {
             button(panel, 425, t("完成", "Done"), 306, 306, 110, 34);
         }
         Kind::Grant => {
+            let [left, top, width, height] = GRANT_CARD;
             label(
                 panel,
                 440,
@@ -2008,15 +2020,33 @@ fn build(panel: &Panel) {
                     "工程师将可以执行命令、SSH 和串口操作。\r\n此处仅演示确认过程，不会授予实际权限。",
                     "The engineer may run commands, SSH and console operations.\r\nThis preview does not grant real permissions.",
                 ),
-                38,
-                78,
-                490,
-                168,
+                left + 14,
+                top + 12,
+                width - 28,
+                height - 24,
                 0,
                 false,
             );
-            button(panel, 442, t("取消", "Cancel"), 292, 258, 112, 34);
-            button(panel, 443, t("确认允许", "Allow"), 416, 258, 120, 34);
+            let allow_x = left + width - 120;
+            let button_y = GRANT_FOOTER_TOP + 14;
+            button(
+                panel,
+                442,
+                t("取消", "Cancel"),
+                allow_x - 12 - 112,
+                button_y,
+                112,
+                34,
+            );
+            button(
+                panel,
+                443,
+                t("确认允许", "Allow"),
+                allow_x,
+                button_y,
+                120,
+                34,
+            );
         }
         Kind::Exit => {
             label(
@@ -3678,11 +3708,12 @@ fn paint(panel: &Panel) {
                         panel.px(16),
                         c.warning,
                     );
+                    let [left, top, width, height] = GRANT_CARD;
                     surface.draw_rounded_rect(
-                        panel.px(24) as f32,
-                        panel.px(66) as f32,
-                        panel.px(392) as f32,
-                        panel.px(108) as f32,
+                        panel.px(left) as f32,
+                        panel.px(top) as f32,
+                        panel.px(width) as f32,
+                        panel.px(height) as f32,
                         panel.px(10) as f32,
                         c.warning_soft,
                         c.warning_border,
@@ -3690,7 +3721,7 @@ fn paint(panel: &Panel) {
                         0.0,
                         None,
                     );
-                    paint_footer_bar(&mut surface, w, h, panel.px(186), c);
+                    paint_footer_bar(&mut surface, w, h, panel.px(GRANT_FOOTER_TOP), c);
                 }
                 Kind::Exit => {
                     paint_header_badge(

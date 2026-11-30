@@ -95,6 +95,27 @@ public static class StyleProbe {
         if($matches.Count -ne 1){throw ('Preview control not unique: '+$Id)}
         return $matches[0]
     }
+    function Test-GrantLayout($Bitmap, $Frame, [uint32]$Dpi){
+        $body=(Control 441).Current.BoundingRectangle
+        $cancel=(Control 442).Current.BoundingRectangle
+        $allow=(Control 443).Current.BoundingRectangle
+        $gap=[Math]::Max(1,[int][Math]::Round(4*$Dpi/96))
+        function Pixel([double]$X,[double]$Y){
+            return $Bitmap.GetPixel([int][Math]::Floor($X-$Frame.Left),[int][Math]::Floor($Y-$Frame.Top)).ToArgb()
+        }
+        # 在正文外侧取样能识别卡片过窄、过矮，以及底栏盖住卡片的问题。
+        $card=Pixel ($body.Left+$gap) ($body.Top-$gap)
+        $outside=Pixel ($Frame.Left+2*$gap) $body.Top
+        $buttonGapX=($cancel.Right+$allow.Left)/2
+        $footer=Pixel $buttonGapX ($allow.Top+$allow.Height/2)
+        return $body.Bottom+2*$gap -lt $cancel.Top -and $cancel.Right -lt $allow.Left -and
+            $card -ne $outside -and $card -ne $footer -and
+            (Pixel ($body.Right-1) $body.Top) -eq $card -and
+            (Pixel ($body.Right+$gap) ($body.Top+$gap)) -eq $card -and
+            (Pixel ($body.Left+$gap) ($body.Bottom+$gap)) -eq $card -and
+            (Pixel ($body.Right+$gap) ($body.Bottom+$gap)) -eq $card -and
+            (Pixel ($Frame.Left+2*$gap) $body.Bottom) -eq $outside
+    }
     function Focus-OwnWindow($Element){
         $root=[StyleProbe]::GetAncestor([IntPtr]$Element.Current.NativeWindowHandle,2)
         if($windows -notcontains $root){throw 'Own focus root unavailable'}
@@ -173,7 +194,16 @@ public static class StyleProbe {
             $window=if($ControlId -eq -1){$menus=@([StyleProbe]::Menus($ProcessId));if($menus.Count -ne 1){throw 'Own menu unavailable'};$menus[0]}elseif($ControlId){[StyleProbe]::GetAncestor([IntPtr](Control $ControlId).Current.NativeWindowHandle,2)}else{$main[0]}
             Add-Type -AssemblyName System.Drawing;$rect=[StyleProbe+Rect]::new();$null=[StyleProbe]::GetWindowRect($window,[ref]$rect)
             $bitmap=[Drawing.Bitmap]::new($rect.Right-$rect.Left,$rect.Bottom-$rect.Top);$g=[Drawing.Graphics]::FromImage($bitmap)
-            try{$dc=$g.GetHdc();try{if(-not [StyleProbe]::PrintWindow($window,$dc,2)){throw 'Own-window capture failed'}}finally{$g.ReleaseHdc($dc)};$bitmap.Save([IO.Path]::GetFullPath($OutputPath),[Drawing.Imaging.ImageFormat]::Png)}finally{$g.Dispose();$bitmap.Dispose()};$clientRect=[StyleProbe+Rect]::new();$null=[StyleProbe]::GetClientRect($window,[ref]$clientRect);@{captured=$true;handle=$window.ToInt64();class=[StyleProbe]::Class($window);dpi=[StyleProbe]::GetDpiForWindow($window);client_width=$clientRect.Right-$clientRect.Left;client_height=$clientRect.Bottom-$clientRect.Top;window_bounds=@($rect.Left,$rect.Top,$rect.Right,$rect.Bottom)}
+            $dpi=[StyleProbe]::GetDpiForWindow($window)
+            $clientRect=[StyleProbe+Rect]::new();$null=[StyleProbe]::GetClientRect($window,[ref]$clientRect)
+            $capture=@{captured=$true;handle=$window.ToInt64();class=[StyleProbe]::Class($window);dpi=$dpi;client_width=$clientRect.Right-$clientRect.Left;client_height=$clientRect.Bottom-$clientRect.Top;window_bounds=@($rect.Left,$rect.Top,$rect.Right,$rect.Bottom)}
+            try{
+                $dc=$g.GetHdc()
+                try{if(-not [StyleProbe]::PrintWindow($window,$dc,2)){throw 'Own-window capture failed'}}finally{$g.ReleaseHdc($dc)}
+                if($ControlId -eq 441){$capture.grant_layout_ok=Test-GrantLayout $bitmap $rect $dpi}
+                $bitmap.Save([IO.Path]::GetFullPath($OutputPath),[Drawing.Imaging.ImageFormat]::Png)
+            }finally{$g.Dispose();$bitmap.Dispose()}
+            $capture
         }
     }
     $result|ConvertTo-Json -Depth 7;exit 0

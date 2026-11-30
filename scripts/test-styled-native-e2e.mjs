@@ -290,7 +290,7 @@ public static class StyledFixtureProbe{
     ];
     if(id)args.push('-ControlId',String(id));
     if(action==='Invoke'||action==='Toggle')args.push('-FocusBeforeInvoke');
-    if(value!==undefined)args.push('-Value',value);
+    if(value!==undefined)args.push(action==='Capture'?'-OutputPath':'-Value',value);
     const s=start('pwsh.exe',args,envFor('agent'));
     // PowerShell -File can wait for redirected stdin before entering the script.
     s.child.stdin.end();
@@ -407,6 +407,10 @@ public static class StyledFixtureProbe{
     await waitUi('permissions_ready',s=>row(s,423)?.enabled);
     await ui('Invoke',423);
     await waitUi('grant_confirmation',s=>row(s,443)?.enabled);
+    if(options.scenario==='ui'){
+      const capture=await ui('Capture',441,path.join(fixture,'grant-layout.png'));
+      check('grant_body_fits_warning_card_above_buttons',capture.grant_layout_ok===true);
+    }
     await ui('Invoke',442);
     check('declined_permission_remains_step_by_step',(await tool('get_control_mode')).mode==='step_by_step');
     await ui('Invoke',423);
