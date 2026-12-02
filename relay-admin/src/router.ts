@@ -35,6 +35,11 @@ export const router = createRouter({
       name: "mcp",
       component: () => import("./views/McpView.vue"),
     },
+    {
+      path: "/human",
+      name: "human",
+      component: () => import("./views/HumanView.vue"),
+    },
     { path: "/tools", redirect: "/tools/settings" },
     {
       path: "/tools/:section(list|settings|sync)",

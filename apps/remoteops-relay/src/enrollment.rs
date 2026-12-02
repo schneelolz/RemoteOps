@@ -119,6 +119,20 @@ pub(crate) fn router() -> Router<AdminState> {
             "/api/admin/mcp/clients/{installation_id}/revoke",
             post(revoke_client),
         )
+        .route(
+            "/api/admin/human/setups",
+            get(human_setups).post(create_human_setup),
+        )
+        .route(
+            "/api/admin/human/setups/{id}/revoke",
+            post(revoke_human_setup),
+        )
+        .route("/api/admin/human/clients", get(human_clients))
+        .route("/api/admin/human/clients/{id}/expiry", put(human_expiry))
+        .route(
+            "/api/admin/human/clients/{id}/revoke",
+            post(revoke_human_client),
+        )
         .route("/api/mcp/enroll", post(enroll))
         .layer(DefaultBodyLimit::max(BODY_LIMIT))
         .layer(middleware::from_fn(no_store))
@@ -393,23 +407,189 @@ async fn revoke_client(
     ))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HumanGrant {
+    client_name: String,
+    expires_in_hours: u32,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    device_until: Option<chrono::DateTime<Utc>>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Expiry {
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    device_until: Option<chrono::DateTime<Utc>>,
+}
+
+async fn create_human_setup(
+    State(state): State<AdminState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    request: Result<Json<HumanGrant>, JsonRejection>,
+) -> ApiResult<CreateGrantResponse> {
+    authorize(&state, &headers).await?;
+    rate_limit(&state, peer.ip(), true).await?;
+    let Json(input) = request.map_err(invalid_json)?;
+    if input.client_name.trim().is_empty() {
+        return Err(error(StatusCode::BAD_REQUEST, "请填写设备名称"));
+    }
+    let endpoints = state
+        .relay
+        .enrollment_store()
+        .map_err(store_error)?
+        .settings()
+        .map_err(store_error)?
+        .ok_or_else(|| {
+            error(
+                StatusCode::CONFLICT,
+                "请先在 MCP 客户端接入页保存中继接入地址",
+            )
+        })?;
+    Ok(Json(
+        state
+            .relay
+            .human_store()
+            .map_err(store_error)?
+            .create_human_grant(
+                CreateGrantRequest {
+                    client_name: Some(input.client_name.trim().to_owned()),
+                    expires_in_hours: Some(input.expires_in_hours),
+                },
+                Utc::now(),
+                input.device_until,
+                endpoints,
+            )
+            .map_err(store_error)?,
+    ))
+}
+
+async fn human_setups(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<GrantSummary>> {
+    authorize(&state, &headers).await?;
+    Ok(Json(
+        state
+            .relay
+            .human_store()
+            .map_err(store_error)?
+            .list_grants(Utc::now())
+            .map_err(store_error)?,
+    ))
+}
+
+async fn revoke_human_setup(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<bool> {
+    authorize(&state, &headers).await?;
+    Ok(Json(
+        state
+            .relay
+            .human_store()
+            .map_err(store_error)?
+            .revoke_grant(id)
+            .map_err(store_error)?,
+    ))
+}
+
+#[derive(Serialize)]
+struct HumanClient {
+    #[serde(flatten)]
+    client: ClientSummary,
+    device_until: Option<chrono::DateTime<Utc>>,
+}
+
+async fn human_clients(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> ApiResult<Vec<HumanClient>> {
+    authorize(&state, &headers).await?;
+    let store = state.relay.human_store().map_err(store_error)?;
+    let clients = store
+        .list_clients()
+        .map_err(store_error)?
+        .into_iter()
+        .map(|client| {
+            let device_until = if client.revoked {
+                None
+            } else {
+                store.device_until(client.installation_id)?
+            };
+            Ok(HumanClient {
+                client,
+                device_until,
+            })
+        })
+        .collect::<Result<_, StoreError>>()
+        .map_err(store_error)?;
+    Ok(Json(clients))
+}
+
+async fn human_expiry(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+    request: Result<Json<Expiry>, JsonRejection>,
+) -> ApiResult<bool> {
+    authorize(&state, &headers).await?;
+    let Json(input) = request.map_err(invalid_json)?;
+    state
+        .relay
+        .human_store()
+        .map_err(store_error)?
+        .set_device_until(id, input.device_until)
+        .map_err(store_error)?;
+    state.relay.human_authorization_changed();
+    Ok(Json(true))
+}
+
+async fn revoke_human_client(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    Path(id): Path<Uuid>,
+) -> ApiResult<bool> {
+    authorize(&state, &headers).await?;
+    let changed = state
+        .relay
+        .human_store()
+        .map_err(store_error)?
+        .revoke_client(id)
+        .map_err(store_error)?;
+    state.relay.human_authorization_changed();
+    Ok(Json(changed))
+}
+
 async fn enroll(
     State(state): State<AdminState>,
     ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     request: Result<Json<RedeemRequest>, JsonRejection>,
 ) -> ApiResult<RedeemResponse> {
     // Use the actual peer, never attacker-controlled forwarded headers. Deployments behind a
     // proxy share its budget; configure additional public-facing limits at that trusted proxy.
     rate_limit(&state, peer.ip(), false).await?;
     let Json(request) = request.map_err(invalid_json)?;
-    Ok(Json(
-        state
+    let now = Utc::now();
+    let response = match headers.get("x-remoteops-client-kind") {
+        None => state
             .relay
             .enrollment_store()
-            .map_err(store_error)?
-            .redeem(request, Utc::now())
-            .map_err(store_error)?,
-    ))
+            .and_then(|s| s.redeem(request, now)),
+        Some(kind) if kind == "human" => state
+            .relay
+            .human_store()
+            .and_then(|s| s.redeem_human(request, now)),
+        Some(kind) if kind == "human-recover" => state
+            .relay
+            .human_store()
+            .and_then(|s| s.recover_human(request, now)),
+        _ => return Err(error(StatusCode::BAD_REQUEST, "Unknown client kind")),
+    };
+    Ok(Json(response.map_err(store_error)?))
 }
 
 async fn rate_limit(

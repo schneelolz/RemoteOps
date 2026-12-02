@@ -8,6 +8,7 @@ import {
   Radio,
   Monitor,
   Plug,
+  MonitorCheck,
   Boxes,
   FileText,
   Network,
@@ -31,6 +32,7 @@ const menus = [
   ["sessions", "会话管理"],
   ["agents", "Agent 节点"],
   ["mcp", "MCP 客户端接入"],
+  ["human", "人工运维端接入"],
   ["tools", "工具中心"],
   ["global-guide", "全局指引"],
   ["tcp-forward", "TCP 转发策略"],
@@ -42,7 +44,7 @@ const menus = [
 const sectionHeaders: Record<number, string> = {
   0: "运维监控",
   3: "能力与策略",
-  7: "系统与安全",
+  8: "系统与安全",
 };
 
 const icons = [
@@ -50,6 +52,7 @@ const icons = [
   Radio,
   Monitor,
   Plug,
+  MonitorCheck,
   Boxes,
   FileText,
   Network,

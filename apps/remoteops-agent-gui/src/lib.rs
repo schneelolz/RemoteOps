@@ -2973,7 +2973,7 @@ fn spawn_live(
 /// 演示使用与真实连接相同的绑定状态驱动权限展示。
 fn demo_controller_binding() -> AgentControllerBinding {
     AgentControllerBinding {
-        installation_authorized: false,
+        installation_grant: None,
         disconnect_target: None,
         owner_id: remoteops_domain::ControllerOwnerId::new(),
         controller_kind: ControllerKind::Ai,

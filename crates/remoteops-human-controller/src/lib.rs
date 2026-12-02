@@ -1,5 +1,6 @@
 //! 人工控制端本地 ABI。调用者持有句柄至停止，单次调用期间缓冲区必须有效。
 mod desktop;
+mod enrollment;
 mod session;
 mod tools;
 use remoteops_domain::{RequestId, SessionId};
@@ -72,7 +73,11 @@ pub unsafe extern "C" fn ro_start_config(config: *const c_char) -> *mut std::ffi
         let result = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build()
             .map_err(anyhow::Error::from).and_then(|rt| rt.block_on(session::run(config,rx,out.clone(),buffers,shutdown,overflow)));
         if let Err(error) = result {
-            let _ = out.try_send(serde_json::json!({"kind":"connection","online":false,"retry":true,"text":error.to_string()}));
+            let code = match error.downcast_ref::<remoteops_application::ApplicationError>() {
+                Some(remoteops_application::ApplicationError::Remote { code, .. }) => Some(code.as_str()),
+                _ => None,
+            };
+            let _ = out.try_send(serde_json::json!({"kind":"connection","online":false,"retry":true,"code":code,"text":error.to_string()}));
         }
     });
     let Ok(worker) = worker else {

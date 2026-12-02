@@ -31,6 +31,7 @@ pub(super) async fn open(client: RelayClient, session: SessionId, title: String)
                     .map_err(anyhow::Error::msg)?;
                 viewer.status("正在请求现场允许观看", false);
                 let command = |action| DesktopEvent {
+                    close_reason: None,
                     session,
                     stream,
                     action,
@@ -133,6 +134,7 @@ fn run(
             tokio::time::timeout(
                 Duration::from_secs(1),
                 client.desktop_command(DesktopEvent {
+                    close_reason: None,
                     session,
                     stream,
                     action,

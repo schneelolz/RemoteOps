@@ -41,6 +41,10 @@ internal static class Program
 
         var appearancePath = Path.Combine(Path.GetTempPath(), $"RemoteOps.Desktop.Smoke-{Guid.NewGuid():N}.json");
         AppContext.SetData("RemoteOps.Desktop.AppearancePath", appearancePath);
+        var profileDir = Path.ChangeExtension(appearancePath, ".profile");
+        Directory.CreateDirectory(profileDir);
+        Environment.SetEnvironmentVariable("REMOTEOPS_HUMAN_PROFILE_DIR", profileDir);
+        Environment.SetEnvironmentVariable("REMOTEOPS_HUMAN_CONTROLLER_TOKEN", null);
         // 在打开任何产品窗口前将两个产品 ABI 重定向到进程内测试数据。
         var fixture = NativeLibrary.Load(Path.Combine(AppContext.BaseDirectory, "window_fixture.dll"));
         NativeLibrary.SetDllImportResolver(typeof(App).Assembly, (name, _, _) =>
@@ -50,7 +54,11 @@ internal static class Program
         int result = 0;
         Dispatcher.UIThread.Post(async () =>
         {
-            try { await Check(args, appearancePath); }
+            try {
+                await CheckFirstImport();
+                File.WriteAllText(Path.Combine(profileDir, "human-desktop.json"), """{"registration_key":"smoke-fixture"}""");
+                await Check(args, appearancePath);
+            }
             catch (Exception e) { Console.Error.WriteLine(e.Message); result = 1; }
             finally { done.Cancel(); }
         });
@@ -62,6 +70,8 @@ internal static class Program
         finally
         {
             File.Delete(appearancePath);
+            File.Delete(Path.Combine(profileDir, "human-desktop.json"));
+            Directory.Delete(profileDir);
         }
     }
 
@@ -78,6 +88,35 @@ internal static class Program
     private static void Require(bool value, string failure)
     {
         if (!value) throw new InvalidOperationException(failure);
+    }
+
+    private static async Task CheckFirstImport()
+    {
+        var main = new MainWindow();
+        Window? dialog = null;
+        using var opened = Window.WindowOpenedEvent.AddClassHandler<Window>((w, _) => {
+            if (w.Title == "导入人工运维授权串") dialog = w;
+        });
+        try {
+            main.Show();
+            await Until(() => main.FindControl<Border>("SetupPanel")!.IsVisible, "首次启动缺少配置提示");
+            main.FindControl<Button>("FirstImport")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await Until(() => dialog is { IsVisible: true } && dialog.ClientSize.Height > 0, "未打开导入窗口");
+            var body = (Control)dialog!.Content!;
+            var input = body.GetVisualDescendants().OfType<TextBox>().Single();
+            var reveal = body.GetVisualDescendants().OfType<CheckBox>().Single();
+            var next = body.GetVisualDescendants().OfType<Button>().Single(b => Equals(b.Content, "查看接入地址"));
+            await Until(() => next.Bounds.Height > 0, "导入窗口未完成布局");
+            double BottomGap() => body.Bounds.Height - next.TranslatePoint(new Point(0, next.Bounds.Height), body)!.Value.Y;
+            await Until(() => Math.Abs(BottomGap()-16)<=2, "导入窗口未按内容收紧底边距");
+            Require(input.AcceptsReturn && input.TextWrapping == Avalonia.Media.TextWrapping.Wrap &&
+                input.PasswordChar != '\0' && !input.RevealPassword, "授权串应自动换行并默认隐藏");
+            input.Text = new string('a', 3000);
+            reveal.IsChecked = true;
+            Require(input.RevealPassword && input.Text.Length == 3000, "显示授权串时丢失内容");
+            reveal.IsChecked = false;
+            Require(!input.RevealPassword, "未重新隐藏授权串");
+        } finally { dialog?.Close(); main.Close(); }
     }
 
     private static async Task Check(string[] args, string appearancePath)
@@ -101,7 +140,7 @@ internal static class Program
             Require(!pair.IsEnabled, "服务连接前允许配对");
             window_inject("""{"kind":"connection","online":false,"retry":true,"text":"身份未配置"}""");
             await Until(() => main.FindControl<Button>("RetryRelay")!.IsVisible, "连接失败没有重试入口");
-            Require(!pair.IsEnabled && service.Text == "服务未连接" &&
+            Require(!pair.IsEnabled && service.Text == "已配置 · 服务未连接" &&
                 main.FindControl<TextBlock>("Status")!.Text == "身份未配置", "连接失败提示或配对状态不正确");
             window_inject("""{"kind":"connection","online":true,"text":"Relay 已连接"}""");
             await Until(() => pair.IsEnabled && open.IsEnabled, "连接就绪后未允许配对");

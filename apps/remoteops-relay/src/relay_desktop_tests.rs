@@ -60,6 +60,7 @@ async fn verify_paired_desktop(native: bool) {
     while ie.try_recv().is_ok() {}
     let stream = RequestId::new();
     let event = |action| DesktopEvent {
+        close_reason: None,
         session,
         stream,
         action,
@@ -149,7 +150,7 @@ async fn verify_paired_desktop(native: bool) {
     assert!(ae.try_recv().is_err(), "AI 绑定不能领取运维端的观看票据");
     relay.desktop_controller(human, hg, event(Action::CrossDeskRequest), &hs).await;
     let read_grant = |message| match message {
-        WireMessage::Desktop(DesktopEvent { session: parent, stream: id, action: Action::CrossDeskGrant(ticket) })
+        WireMessage::Desktop(DesktopEvent { session: parent, stream: id, action: Action::CrossDeskGrant(ticket), .. })
             if parent == session && id == stream => ticket,
         _ => panic!("缺少本流 CrossDesk 观看票据"),
     };
@@ -403,6 +404,7 @@ async fn verify_paired_desktop(native: bool) {
             human,
             hg,
             DesktopEvent {
+                close_reason: None,
                 session,
                 stream: fresh,
                 action: Action::Open,
@@ -413,6 +415,30 @@ async fn verify_paired_desktop(native: bool) {
     relay
         .desktop_controller(human, hg, event(Action::Closed), &hs)
         .await;
+    assert!(relay.state.lock().await.desktops.contains_key(&session));
+    // 模拟视频套接字 EOF 先于现场的精确错误到达中继。
+    let fresh_ticket = std::iter::from_fn(|| ae.try_recv().ok()).find_map(|m| match m {
+        WireMessage::Desktop(DesktopEvent { stream, action: Action::Attach(ticket), .. }) if stream == fresh => Some(ticket),
+        _ => None,
+    }).unwrap();
+    let (peer, wire) = tokio::io::duplex(32);
+    drop(peer);
+    let (reader, writer) = tokio::io::split(wire);
+    let mut early_eof = std::pin::pin!(relay.attach_desktop_media(fresh_ticket, reader, writer));
+    tokio::select! { biased;
+        _ = &mut early_eof => panic!("启动阶段的媒体 EOF 覆盖了现场关闭原因"),
+        () = std::future::ready(()) => {}
+    }
+    let reason = remoteops_domain::DesktopCloseReason::CaptureFailed;
+    relay.desktop_agent(aid, ag, DesktopEvent {
+        session, stream: fresh, action: Action::Closed, close_reason: Some(reason),
+    }).await;
+    assert!(std::iter::from_fn(|| he.try_recv().ok()).any(|m| matches!(m,
+        WireMessage::Desktop(DesktopEvent { stream: s, action: Action::Closed, close_reason: Some(r), .. })
+            if s == fresh && r == reason)));
+    early_eof.await.unwrap();
+    assert!(!relay.state.lock().await.desktops.contains_key(&session));
+    relay.desktop_controller(human, hg, event(Action::Open), &hs).await;
     assert!(relay.state.lock().await.desktops.contains_key(&session));
     tokio::time::sleep(remoteops_protocol::desktop::LEASE).await;
     let mut state = relay.state.lock().await;

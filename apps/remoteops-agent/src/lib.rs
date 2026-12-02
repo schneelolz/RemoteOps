@@ -651,8 +651,8 @@ pub struct AgentOperationLog {
 /// Agent 向本地表现层公开的 Controller 绑定摘要。
 #[derive(Clone, Debug)]
 pub struct AgentControllerBinding {
-    /// 当前产品与 Relay 已核准此安装及设备的授权。
-    pub installation_authorized: bool,
+    /// 中继对当前安装的设备授权；未启用该策略或旧中继未报告时为空。
+    pub installation_grant: Option<bool>,
     /// 现场可撤销的当前 AI 绑定。旧中继和人工绑定为空。
     pub disconnect_target: Option<BindingDisconnectTarget>,
     /// Relay 确认的有效会话授权，缺失时不能视为已授权。
@@ -1055,6 +1055,8 @@ struct FileUploadRuntime {
 
 #[derive(Clone)]
 struct RequestRuntimeState {
+    // 当前配对的最近一次已知桌面结束原因。
+    desktop_close: Option<remoteops_domain::DesktopCloseReport>,
     // 此请求经 Relay 认证的绑定，资源按此归属独立释放。
     binding_token: String,
     // 本地观察器不参与协议和授权。
@@ -2579,6 +2581,10 @@ where
                 )
                 .then(FileCommitControl::default);
                 let runtime_state = RequestRuntimeState {
+                    #[cfg(all(windows, feature = "desktop-pilot"))]
+                    desktop_close: desktop.last_close(request.session_id),
+                    #[cfg(not(all(windows, feature = "desktop-pilot")))]
+                    desktop_close: None,
                     binding_token: task_binding_token.clone(),
                     log_observer: Some(log_observer.clone()),
                     file_commit: file_commit.clone().unwrap_or_default(),
@@ -2933,8 +2939,11 @@ fn emit_controller_bindings(
     let bindings = bindings
         .values()
         .map(|binding| AgentControllerBinding {
-            installation_authorized: cfg!(feature = "managed-install-grant")
-                && binding.installation_grant == Some(true),
+            installation_grant: if cfg!(feature = "managed-install-grant") {
+                binding.installation_grant
+            } else {
+                None
+            },
             disconnect_target: match binding.controller_kind {
                 remoteops_protocol::ControllerKind::Ai => {
                     &local_permission_policy
@@ -3506,7 +3515,10 @@ async fn execute_operation(
             "资源工具实例已停止".clone_into(&mut response.summary);
         }
         RemoteOperation::GetTargetContext => {
-            let context = runtime_target_context(runtime_state.boundary.as_ref(), device);
+            let mut context = runtime_target_context(runtime_state.boundary.as_ref(), device);
+            context
+                .last_desktop_close
+                .clone_from(&runtime_state.desktop_close);
             response.summary = runtime_state.boundary.visual_diagnostic().map_or_else(
                 || "目标产品与运行上下文".to_owned(),
                 |diagnostic| format!("图形探测：{diagnostic}"),
@@ -5885,6 +5897,7 @@ mod tests {
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
         let runtime_state = RequestRuntimeState {
+            desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
             file_commit: FileCommitControl::default(),
@@ -6701,6 +6714,7 @@ mod tests {
         };
 
         let runtime_state = RequestRuntimeState {
+            desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
             file_commit: FileCommitControl::default(),
@@ -7789,6 +7803,7 @@ mod tests {
         shell_sessions: Arc<Mutex<BTreeMap<ShellId, ShellRuntime>>>,
     ) -> RequestRuntimeState {
         RequestRuntimeState {
+            desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
             file_commit: FileCommitControl::default(),
@@ -8539,6 +8554,7 @@ mod tests {
         let device = SystemDevice::with_transfer_root(&transfer_root).expect("应创建交换目录");
         let ssh_provider = RecordingSshProvider::default();
         let runtime_state = RequestRuntimeState {
+            desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
             file_commit: FileCommitControl::default(),
@@ -8649,6 +8665,7 @@ mod tests {
             ),
         };
         let runtime_state = RequestRuntimeState {
+            desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
             file_commit: FileCommitControl::default(),
@@ -8824,6 +8841,7 @@ mod tests {
                 .await
                 .insert(serial_id, runtime.clone());
             let state = RequestRuntimeState {
+                desktop_close: None,
                 binding_token: String::new(),
                 log_observer: Some(observer),
                 file_commit: FileCommitControl::default(),

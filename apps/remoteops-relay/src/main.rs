@@ -83,7 +83,12 @@ struct Args {
     )]
     tls_handshake_timeout_seconds: u64,
     /// 人工 Controller 使用的独立认证令牌。
-    #[arg(long, env = "REMOTEOPS_HUMAN_CONTROLLER_TOKEN", hide_env_values = true)]
+    #[arg(
+        long,
+        env = "REMOTEOPS_HUMAN_CONTROLLER_TOKEN",
+        default_value = "",
+        hide_env_values = true
+    )]
     human_controller_token: String,
     /// 旧 MCP 共享认证令牌；是否允许接入由后台开关控制，新安装请使用设置码或文件。
     #[arg(
@@ -317,13 +322,13 @@ async fn wait_for_shutdown_signal() {
 
 fn validate_controller_tokens(human: &str, legacy_ai: &str) -> anyhow::Result<()> {
     const MINIMUM_TOKEN_BYTES: usize = 32;
-    if human.len() < MINIMUM_TOKEN_BYTES {
+    if !human.is_empty() && human.len() < MINIMUM_TOKEN_BYTES {
         anyhow::bail!("人工 Controller 认证令牌必须至少包含 {MINIMUM_TOKEN_BYTES} 个字节");
     }
     if !legacy_ai.is_empty() && legacy_ai.len() < MINIMUM_TOKEN_BYTES {
         anyhow::bail!("旧 AI Token 必须至少包含 {MINIMUM_TOKEN_BYTES} 个字节，或留空禁用该凭据");
     }
-    if human == legacy_ai {
+    if !human.is_empty() && human == legacy_ai {
         anyhow::bail!("人工 Controller 令牌不得与旧 AI Token 相同，请轮换人工令牌");
     }
     Ok(())
@@ -389,6 +394,7 @@ mod tests {
 
     #[test]
     fn human_controller_token_must_remain_strong() {
+        assert!(validate_controller_tokens("", "").is_ok());
         assert!(validate_controller_tokens("short", "").is_err());
         let human = "human-controller-token-at-least-32-bytes";
         assert!(validate_controller_tokens(human, human).is_err());

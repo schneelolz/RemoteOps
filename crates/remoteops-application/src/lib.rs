@@ -383,6 +383,7 @@ impl Drop for PendingRegistration {
 }
 
 struct ClientInner {
+    human_denial: watch::Sender<Option<(String, String)>>,
     test_pairing_supported: std::sync::atomic::AtomicBool,
     bridge_protocol_version: AtomicU64,
     guide_supported: std::sync::atomic::AtomicBool,
@@ -494,6 +495,7 @@ impl RelayClient {
             .map(JsonlAuditStore::new)
             .map(Arc::new);
         let inner = Arc::new(ClientInner {
+            human_denial: watch::channel(None).0,
             guide_supported: std::sync::atomic::AtomicBool::new(false),
             test_pairing_supported: std::sync::atomic::AtomicBool::new(false),
             bridge_protocol_version: AtomicU64::new(0),
@@ -537,6 +539,12 @@ impl RelayClient {
             .map_err(|_| ApplicationError::Transport("Controller 连接任务意外退出".to_owned()))??;
 
         Ok(Self { inner })
+    }
+
+    /// 返回后台确认的人工设备授权拒绝原因。
+    #[must_use]
+    pub fn human_denial(&self) -> Option<(String, String)> {
+        self.inner.human_denial.borrow().clone()
     }
 
     /// 返回 Controller 当前是否已经连接 Relay。
@@ -1692,6 +1700,14 @@ async fn connection_supervisor(
             Err(error) => {
                 if let Some(sender) = initial_sender.take() {
                     let _ = sender.send(Err(error));
+                    return;
+                }
+                if let ApplicationError::Remote { code, message } = &error
+                    && matches!(code.as_str(), "human_expired" | "human_revoked")
+                {
+                    inner
+                        .human_denial
+                        .send_replace(Some((code.clone(), message.clone())));
                     return;
                 }
                 sleep(
@@ -2933,6 +2949,7 @@ mod tests {
         let (connected, _) = watch::channel(false);
         let (events, _) = broadcast::channel(16);
         Arc::new(ClientInner {
+            human_denial: watch::channel(None).0,
             guide_supported: std::sync::atomic::AtomicBool::new(false),
             test_pairing_supported: std::sync::atomic::AtomicBool::new(false),
             bridge_protocol_version: AtomicU64::new(0),

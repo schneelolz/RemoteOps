@@ -43,6 +43,19 @@ using Microsoft::WRL::ComPtr;
 constexpr ULONG_PTR kInputTag = 0x524F5049u;
 constexpr ULONGLONG kDuplicationRetryMs = 1000;
 
+// 只在首次可见画面之前为暂时读不到的设备保留短暂重试时间。
+struct FirstFrameWait {
+    static constexpr ULONGLONG budgetMs = 1000;
+    ULONGLONG deadline = 0;
+    bool ready = false;
+
+    bool MayRetry(bool screenUnavailable, ULONGLONG now) noexcept {
+        if (ready || !screenUnavailable) return false;
+        if (!deadline) deadline = now + budgetMs;
+        return now < deadline;
+    }
+};
+
 class DpiScope {
 public:
     DpiScope() noexcept
@@ -262,7 +275,8 @@ public:
         retryAt_ = 0;
     }
 
-    bool Read(const Layout& layout) noexcept {
+    bool Read(const Layout& layout, bool& screenUnavailable) noexcept {
+        screenUnavailable = false;
         if (!duplication_ && GetTickCount64() >= retryAt_ && !InitDuplication(layout)) {
             PauseDuplication();
         }
@@ -282,7 +296,7 @@ public:
                 break;
             }
         }
-        return ReadGdi(layout);
+        return ReadGdi(layout, screenUnavailable);
     }
 
     const BYTE* Pixels() const noexcept { return pixels_.data(); }
@@ -406,7 +420,7 @@ private:
                    : ReadResult::Failed;
     }
 
-    bool ReadGdi(const Layout& layout) noexcept {
+    bool ReadGdi(const Layout& layout, bool& screenUnavailable) noexcept {
         std::size_t bytes = 0;
         if (!ImageSize(layout.Width(), layout.Height(), bytes) ||
             bytes > MAXDWORD) {
@@ -416,6 +430,7 @@ private:
         GdiCapture gdi;
         gdi.screen = GetDC(nullptr);
         if (!gdi.screen) {
+            screenUnavailable = true;
             return false;
         }
         gdi.memory = CreateCompatibleDC(gdi.screen);
@@ -436,11 +451,12 @@ private:
             return false;
         }
         gdi.previous = SelectObject(gdi.memory, gdi.bitmap);
-        if (!gdi.previous || gdi.previous == HGDI_ERROR ||
-            !BitBlt(gdi.memory, 0, 0, layout.Width(), layout.Height(),
+        if (!gdi.previous || gdi.previous == HGDI_ERROR) return false;
+        if (!BitBlt(gdi.memory, 0, 0, layout.Width(), layout.Height(),
                     gdi.screen, layout.primary.left, layout.primary.top,
                     SRCCOPY | CAPTUREBLT) ||
             !GdiFlush()) {
+            screenUnavailable = true;
             return false;
         }
         return CopyPixels(static_cast<const BYTE*>(bits), bytes / layout.Height(), layout);
@@ -785,8 +801,10 @@ public:
             const int result = crossdesk_.Read(output, capacity, sourceW, sourceH, outW, outH);
             if (result <= 0) return result;
         } else {
-            if (!capture_.Read(layout_)) {
-                return Service() && viewing_ && generation == generation_ ? -1 : 0;
+            bool screenUnavailable = false;
+            if (!capture_.Read(layout_, screenUnavailable)) {
+                if (!Service() || !viewing_ || generation != generation_) return 0;
+                return firstFrame_.MayRetry(screenUnavailable, GetTickCount64()) ? 0 : -1;
             }
             if (!Service() || !viewing_ || generation != generation_) return 0;
             ScaleBgra(capture_.Pixels(), sourceW, sourceH, output, outW, outH);
@@ -796,6 +814,7 @@ public:
             return 0;
         }
 
+        firstFrame_.ready = true;
         *width = outW;
         *height = outH;
         *physicalW = sourceW;
@@ -1434,6 +1453,8 @@ private:
     HFONT font_ = nullptr;
     UINT fontDpi_ = 0;
     Layout layout_;
+    // 首帧前读屏设备可以短暂未就绪；会话和停止按钮仍逐帧核验。
+    FirstFrameWait firstFrame_;
     Capture capture_;
     CrossDeskCapture crossdesk_;
     std::array<INPUT, 256> keyUp_{};

@@ -38,6 +38,8 @@ pub(super) struct Stream {
     // 交还期间两端均不得写入，等现场释放按键并回报新的代次。
     releasing_input: bool,
     geometry_epoch: Option<u64>,
+    // 首帧前媒体先断开时，仅等待控制通道报告结束原因。
+    awaiting_close: bool,
     lan_capable: bool,
     rtc_capable: bool,
     rtc_requested: bool,
@@ -75,6 +77,7 @@ impl Stream {
 
 fn reply(sender: &Sender, session: SessionId, stream: RequestId, action: Action) {
     let _ = sender.send(WireMessage::Desktop(DesktopEvent {
+        close_reason: None,
         session,
         stream,
         action,
@@ -137,6 +140,14 @@ pub(super) fn release_input(state: &mut RelayState, session: SessionId) {
 }
 
 pub(super) fn close(state: &mut RelayState, session: SessionId) {
+    close_with_reason(state, session, None);
+}
+
+fn close_with_reason(
+    state: &mut RelayState,
+    session: SessionId,
+    reason: Option<remoteops_domain::DesktopCloseReason>,
+) {
     set_takeover(state, session, false);
     if let Some(s) = state.desktops.remove(&session) {
         super::append_audit(
@@ -145,11 +156,20 @@ pub(super) fn close(state: &mut RelayState, session: SessionId) {
             None,
             true,
             "desktop",
-            "桌面流已关闭",
+            reason.map_or(
+                "桌面流已关闭",
+                remoteops_domain::DesktopCloseReason::message,
+            ),
         );
         s.cancel.send_replace(true);
-        reply(&s.agent_sender, session, s.id, Action::Closed);
-        reply(&s.controller_sender, session, s.id, Action::Closed);
+        for sender in [&s.agent_sender, &s.controller_sender] {
+            let _ = sender.send(WireMessage::Desktop(DesktopEvent {
+                session,
+                stream: s.id,
+                action: Action::Closed,
+                close_reason: reason,
+            }));
+        }
     }
 }
 
@@ -251,7 +271,12 @@ impl Relay {
                 ))
             })();
             let Some((owner, binding_token, agent, agent_generation, agent_sender)) = grant else {
-                reply(sender, session, event.stream, Action::Closed);
+                let _ = sender.send(WireMessage::Desktop(DesktopEvent {
+                    session,
+                    stream: event.stream,
+                    action: Action::Closed,
+                    close_reason: Some(remoteops_domain::DesktopCloseReason::OpenDenied),
+                }));
                 return;
             };
             super::append_audit(
@@ -286,6 +311,7 @@ impl Relay {
                     input_epoch: None,
                     releasing_input: false,
                     geometry_epoch: None,
+                    awaiting_close: false,
                     lan_capable: false,
                     rtc_capable: false,
                     rtc_requested: false,
@@ -322,6 +348,9 @@ impl Relay {
         }
         if !self.desktop_valid(&state, session, s) || event.action == Action::Closed {
             close(&mut state, session);
+            return;
+        }
+        if s.awaiting_close {
             return;
         }
         if event.action == Action::CrossDeskRequest {
@@ -476,8 +505,15 @@ impl Relay {
         if s.id != event.stream || s.agent != id || s.agent_generation != generation {
             return;
         }
-        if !self.desktop_valid(&state, session, s) || event.action == Action::Closed {
+        if !self.desktop_valid(&state, session, s) {
             close(&mut state, session);
+            return;
+        }
+        if event.action == Action::Closed {
+            close_with_reason(&mut state, session, event.close_reason);
+            return;
+        }
+        if s.awaiting_close {
             return;
         }
         if let Action::Geometry { epoch, .. }
@@ -648,10 +684,37 @@ impl Relay {
             }
             Ok::<(), std::io::Error>(())
         };
-        tokio::select! {biased; _=cancel.changed()=>{}, _=transfer=>{}}
-        let mut state = self.state.lock().await;
-        if state.desktops.get(&session).is_some_and(|s| s.id == stream) {
-            close(&mut state, session);
+        // 停止信号来自控制通道时已经记录原因；仅处理本媒体连接先退出的情况。
+        tokio::select! { biased; _ = cancel.changed() => return Ok(()), _ = transfer => {} }
+
+        {
+            let mut state = self.state.lock().await;
+            let Some(s) = state.desktops.get_mut(&session).filter(|s| s.id == stream) else {
+                return Ok(());
+            };
+            if s.geometry_epoch.is_some() {
+                close_with_reason(
+                    &mut state,
+                    session,
+                    Some(remoteops_domain::DesktopCloseReason::MediaDisconnected),
+                );
+                return Ok(());
+            }
+            s.awaiting_close = true;
+        }
+        // 启动失败时两条 TCP 连接的报文可能乱序。此时禁止打开输入或传递新的桌面动作。
+        if tokio::time::timeout(Duration::from_millis(250), cancel.changed())
+            .await
+            .is_err()
+        {
+            let mut state = self.state.lock().await;
+            if state.desktops.get(&session).is_some_and(|s| s.id == stream) {
+                close_with_reason(
+                    &mut state,
+                    session,
+                    Some(remoteops_domain::DesktopCloseReason::MediaDisconnected),
+                );
+            }
         }
         Ok(())
     }

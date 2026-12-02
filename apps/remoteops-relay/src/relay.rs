@@ -470,6 +470,8 @@ pub struct Relay {
     tool_catalog_started: std::sync::atomic::AtomicBool,
     tool_management_leases: tools::ManagementLeases,
     enrollment_store: Option<Arc<EnrollmentStore>>,
+    human_store: Option<Arc<EnrollmentStore>>,
+    human_changes: tokio::sync::watch::Sender<()>,
     portal_store: Option<Arc<PortalStore>>,
     /// Serializes credential validation + registration against durable revoke + disconnect.
     enrollment_gate: Mutex<()>,
@@ -563,6 +565,8 @@ impl Relay {
             tool_catalog_started: std::sync::atomic::AtomicBool::new(false),
             tool_management_leases: Arc::default(),
             enrollment_store: None,
+            human_store: None,
+            human_changes: tokio::sync::watch::channel(()).0,
             portal_store: None,
             enrollment_gate: Mutex::new(()),
             lease_lifetime: if lease_lifetime <= Duration::zero() {
@@ -1288,6 +1292,12 @@ impl Relay {
             enrollment_database_path(&state_path),
             controller_owner_id,
         )?));
+        let mut human_path = state_path.as_os_str().to_owned();
+        human_path.push(".human.sqlite3");
+        relay.human_store = Some(Arc::new(EnrollmentStore::open_human(
+            PathBuf::from(human_path),
+            controller_owner_id,
+        )?));
         relay.portal_store = Some(Arc::new(PortalStore::open(
             portal_access::portal_database_path(&state_path),
             controller_owner_id,
@@ -1461,7 +1471,7 @@ impl Relay {
         }
         let (sender, mut receiver, connection_closed) = outbound_channel();
         let writer_closed = connection_closed.clone();
-        let writer_task = tokio::spawn(async move {
+        let mut writer_task = tokio::spawn(async move {
             while let Some(message) = receiver.recv().await {
                 if write_frame(&mut writer, &message).await.is_err() {
                     break;
@@ -1481,6 +1491,17 @@ impl Relay {
             }
             _ => Err(anyhow!("第一条消息必须是 Agent 或 Controller Hello")),
         };
+        // 身份拒绝只有一帧。给写任务交付该帧的机会，再关闭连接。
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|e| e.downcast_ref::<StoreError>().is_some())
+            && time::timeout(time::Duration::from_secs(1), &mut writer_task)
+                .await
+                .is_ok()
+        {
+            return result;
+        }
         writer_task.abort();
         let _ = writer_task.await;
         result
@@ -1722,9 +1743,45 @@ impl Relay {
         let controller_id = hello.controller_instance_id;
         let owner_id = hello.owner_id;
         let controller_kind = hello.kind;
-        let connection_generation = self
+        let changes = self.human_changes.subscribe();
+        let connection_generation = match self
             .authenticate_and_register_controller(&hello, sender.clone())
-            .await?;
+            .await
+        {
+            Ok(generation) => generation,
+            Err(error) => {
+                if let Some(failure) = error.downcast_ref::<StoreError>()
+                    && hello.kind == ControllerKind::Human
+                {
+                    let (code, message) = match failure {
+                        StoreError::Expired => (
+                            "human_expired",
+                            "设备授权已到期，请联系管理员续期后重新连接",
+                        ),
+                        StoreError::Revoked => {
+                            ("human_revoked", "设备授权已撤销，请导入新的授权串")
+                        }
+                        _ => (
+                            "human_auth_failed",
+                            "无法验证设备授权，请检查配置或联系管理员",
+                        ),
+                    };
+                    let _ = sender.send(WireMessage::Error {
+                        code: code.into(),
+                        message: message.into(),
+                        request_id: None,
+                    });
+                }
+                return Err(error);
+            }
+        };
+        let human_id = (hello.kind == ControllerKind::Human)
+            .then(|| hello.auth_token.strip_prefix("roh1."))
+            .flatten()
+            .and_then(|value| value.split_once('.'))
+            .and_then(|(id, _)| id.parse().ok());
+        let expiry = self.wait_human_expiry(human_id, changes);
+        tokio::pin!(expiry);
         if let Some(controller) = self.state.lock().await.controllers.get_mut(&controller_id) {
             controller.peer_ip = peer;
         }
@@ -1758,6 +1815,7 @@ impl Relay {
         loop {
             let message = tokio::select! {
                 biased;
+                () = &mut expiry => break,
                 () = connection_closed.notified() => {
                     warn!(controller_instance_id = %controller_id, "Controller 写连接已关闭或消费过慢");
                     break;
@@ -1908,6 +1966,11 @@ impl Relay {
             bail!("Controller Owner 身份不匹配");
         }
         if hello.kind == ControllerKind::Human {
+            if hello.auth_token.starts_with("roh1.") {
+                self.human_store()?
+                    .authenticate_human(&hello.auth_token, Utc::now())?;
+                return Ok(None);
+            }
             // 人工控制端的凭据与旧 MCP 接入策略相互独立。
             if !self.human_controller_token.is_empty()
                 && constant_time_eq(
@@ -1940,6 +2003,41 @@ impl Relay {
             return Ok(Some(identity.installation_id));
         }
         bail!("Controller 认证失败");
+    }
+
+    pub(crate) fn human_store(&self) -> Result<&EnrollmentStore, StoreError> {
+        self.human_store.as_deref().ok_or(StoreError::NotConfigured)
+    }
+
+    pub(crate) fn human_authorization_changed(&self) {
+        self.human_changes.send_replace(());
+    }
+
+    async fn wait_human_expiry(
+        &self,
+        id: Option<Uuid>,
+        mut changes: tokio::sync::watch::Receiver<()>,
+    ) {
+        let Some(id) = id else {
+            return std::future::pending::<()>().await;
+        };
+        loop {
+            changes.borrow_and_update();
+            match self.human_store().and_then(|store| store.device_until(id)) {
+                Err(_) => return,
+                Ok(Some(end)) => {
+                    let Ok(delay) = (end - Utc::now()).to_std() else {
+                        return;
+                    };
+                    tokio::select! { () = time::sleep(delay.min(time::Duration::from_hours(1))) => {}, _ = changes.changed() => {} }
+                }
+                Ok(None) => {
+                    if changes.changed().await.is_err() {
+                        return;
+                    }
+                }
+            }
+        }
     }
 
     pub(crate) fn enrollment_store(&self) -> Result<&EnrollmentStore, StoreError> {

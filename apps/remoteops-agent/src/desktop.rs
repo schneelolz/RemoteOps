@@ -1,6 +1,8 @@
 //! 现场桌面流绑定于已配对的 Human Controller；离开连接作用域即停止。
 use remoteops_desktop_media::{Encoder, Host};
-use remoteops_domain::{PermissionMode, RequestId, SessionId};
+use remoteops_domain::{
+    DesktopCloseReason, DesktopCloseReport, PermissionMode, RequestId, SessionId,
+};
 use remoteops_protocol::{
     ControllerBinding, WireMessage, connect_tls,
     desktop::{Action, DesktopEvent, Input, LEASE, MAX_VIDEO_BYTES, Quality},
@@ -66,7 +68,65 @@ impl Drop for Active {
         self.transport.abort();
     }
 }
+#[derive(Default)]
+struct CloseHistory {
+    current: Option<RequestId>,
+    last: Option<(SessionId, DesktopCloseReport)>,
+}
+
+impl CloseHistory {
+    fn record(&mut self, session: SessionId, stream: RequestId, reason: DesktopCloseReason) {
+        if self.current == Some(stream) {
+            self.current = None;
+            self.last = Some((
+                session,
+                DesktopCloseReport {
+                    at: chrono::Utc::now(),
+                    reason,
+                },
+            ));
+        }
+    }
+}
+
+fn capture_close_reason(reason: &str) -> DesktopCloseReason {
+    use DesktopCloseReason as R;
+    match reason {
+        "现场人员已停止共享" => R::StoppedLocally,
+        "H.264 编码失败" | "桌面编码器初始化失败" | "编码尺寸无效" | "编码缓冲过大" => {
+            R::EncoderFailed
+        }
+        "主屏采集失效" | "采集缓冲过大" => R::CaptureFailed,
+        "桌面视频连接已关闭" | "控制通道已关闭" | "控制链心跳超时，已停止共享" => {
+            R::MediaDisconnected
+        }
+        "Windows 会话状态未报告为已解锁" => R::SessionLocked,
+        "Agent 所在的 RDP 连接已断开，桌面共享已停止" => R::RdpDisconnected,
+        "共享期间收到显示器变更或检测到主屏布局改变" => R::DisplayChanged,
+        "Windows 会话已锁定、切换或注销"
+        | "Windows 会话未激活或没有登录用户"
+        | "Agent 会话与当前活动控制台会话不一致"
+        | "Agent 所在窗口站不是可见的 WinSta0"
+        | "采集线程不在 Default 桌面或无法读取桌面名称"
+        | "无法读取当前 Windows 会话的扩展状态"
+        | "无法确认 Agent 与本会话桌面外壳属于同一用户"
+        | "无法读取 Agent 的 Windows 会话或进程令牌"
+        | "无法读取 Agent 当前 Windows 会话的连接协议"
+        | "Agent 所在会话既非活动控制台，也未报告 RDP 协议"
+        | "当前输入桌面不可访问或不是 Default 桌面"
+        | "Windows 服务会话没有可共享的交互桌面" => R::SessionUnavailable,
+        "现场共享窗口不可见或已最小化"
+        | "无法创建现场共享窗口或控件"
+        | "无法按当前工作区和 DPI 定位共享窗口"
+        | "现场停止按钮不可用或超出窗口范围"
+        | "无法确认现场共享窗口可见、置顶且位于主屏"
+        | "现场停止按钮被其他窗口遮挡" => R::PanelUnavailable,
+        _ => R::Unknown,
+    }
+}
+
 pub(super) struct Manager {
+    history: Arc<std::sync::Mutex<CloseHistory>>,
     endpoint: Option<Endpoint>,
     out: mpsc::UnboundedSender<WireMessage>,
     active: Option<Active>,
@@ -79,11 +139,20 @@ impl Manager {
         log: Option<super::AgentEventSink>,
     ) -> Self {
         Self {
+            history: Arc::default(),
             endpoint,
             out,
             active: None,
             log,
         }
+    }
+    pub fn last_close(&self, session: SessionId) -> Option<DesktopCloseReport> {
+        let history = self.history.lock().ok()?;
+        history
+            .last
+            .as_ref()
+            .filter(|(id, _)| *id == session)
+            .map(|(_, report)| report.clone())
     }
     pub fn stop(&mut self, reason: &str) {
         if self.active.take().is_some() {
@@ -92,7 +161,7 @@ impl Manager {
     }
     pub fn revoke(&mut self, token: &str) {
         if self.active.as_ref().is_some_and(|s| s.binding == token) {
-            self.stop("人工绑定被撤销或权限改变")
+            self.stop("人工绑定被撤销或权限改变");
         }
     }
     pub fn handle(
@@ -139,6 +208,12 @@ impl Manager {
             let route = Arc::new(std::sync::atomic::AtomicU64::new(0));
             #[cfg(feature = "paired-human-desktop")]
             let route_changed = route.clone();
+            self.history
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .current = Some(stream);
+            let transport_history = self.history.clone();
+            let capture_history = self.history.clone();
             let transport = tokio::spawn(async move {
                 let result = async {
                     let mut conn = tokio::time::timeout(
@@ -158,6 +233,7 @@ impl Manager {
                         &route_changed,
                         |action| {
                             let _ = notify.send(WireMessage::Desktop(DesktopEvent {
+                                close_reason: None,
                                 session,
                                 stream,
                                 action,
@@ -182,22 +258,29 @@ impl Manager {
                     Ok::<(), anyhow::Error>(())
                 }
                 .await;
-                if let Err(error) = result {
-                    if !closing.load(Ordering::Acquire) {
-                        log_desktop(transport_log.as_ref(), &format!("媒体传输结束 · {error}"));
-                    }
+                if let Err(error) = result
+                    && !closing.swap(true, Ordering::AcqRel)
+                {
+                    log_desktop(transport_log.as_ref(), &format!("媒体传输结束 · {error}"));
+                    let reason = DesktopCloseReason::MediaDisconnected;
+                    transport_history
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .record(session, stream, reason);
+                    let _ = notify.send(WireMessage::Desktop(DesktopEvent {
+                        close_reason: Some(reason),
+                        session,
+                        stream,
+                        action: Action::Closed,
+                    }));
                 }
-                closing.store(true, Ordering::Release);
-                let _ = notify.send(WireMessage::Desktop(DesktopEvent {
-                    session,
-                    stream,
-                    action: Action::Closed,
-                }));
             });
             let signal = stop.clone();
             let out = self.out.clone();
             tokio::task::spawn_blocking(move || {
-                if let Err(reason) = capture(
+                // 在控制通道排入关闭原因后才释放视频发送端。
+                let keep_channel = frames.clone();
+                let result = capture(
                     session,
                     stream,
                     &signal,
@@ -208,16 +291,26 @@ impl Manager {
                     capture_log.as_ref(),
                     #[cfg(feature = "paired-human-desktop")]
                     &mut direct_input,
-                ) {
-                    log_desktop(capture_log.as_ref(), reason);
-                    tracing::warn!(%reason,"人工桌面采集已停止");
+                );
+                if !signal.swap(true, Ordering::AcqRel) {
+                    let close_reason = result.err().map(|reason| {
+                        log_desktop(capture_log.as_ref(), reason);
+                        tracing::warn!(%reason, "人工桌面采集已停止");
+                        let code = capture_close_reason(reason);
+                        capture_history
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .record(session, stream, code);
+                        code
+                    });
+                    let _ = out.send(WireMessage::Desktop(DesktopEvent {
+                        close_reason,
+                        session,
+                        stream,
+                        action: Action::Closed,
+                    }));
                 }
-                signal.store(true, Ordering::Release);
-                let _ = out.send(WireMessage::Desktop(DesktopEvent {
-                    session,
-                    stream,
-                    action: Action::Closed,
-                }));
+                drop(keep_channel);
             });
             self.active = Some(Active {
                 session,
@@ -266,7 +359,17 @@ impl Manager {
         if s.binding != b.binding_token {
             self.stop("人工绑定已变更");
         } else if matches!(action, Action::Closed) {
-            self.stop("收到 Relay 的桌面关闭通知");
+            if let Some(reason) = event.close_reason {
+                self.history
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .record(event.session, event.stream, reason);
+            }
+            self.stop(
+                event
+                    .close_reason
+                    .map_or("收到 Relay 的桌面关闭通知", DesktopCloseReason::message),
+            );
         } else {
             s.input.push(action);
         }
@@ -340,6 +443,50 @@ mod recovery_tests;
 mod adaptive_tests {
     use super::*;
     #[test]
+    fn capture_reports_distinguish_session_and_media_failures() {
+        for (message, expected) in [
+            (
+                "Windows 会话状态未报告为已解锁",
+                DesktopCloseReason::SessionLocked,
+            ),
+            (
+                "Agent 所在的 RDP 连接已断开，桌面共享已停止",
+                DesktopCloseReason::RdpDisconnected,
+            ),
+            (
+                "共享期间收到显示器变更或检测到主屏布局改变",
+                DesktopCloseReason::DisplayChanged,
+            ),
+            ("桌面编码器初始化失败", DesktopCloseReason::EncoderFailed),
+            (
+                "现场停止按钮被其他窗口遮挡",
+                DesktopCloseReason::PanelUnavailable,
+            ),
+            ("", DesktopCloseReason::Unknown),
+        ] {
+            assert_eq!(capture_close_reason(message), expected);
+        }
+    }
+
+    #[test]
+    fn only_the_current_stream_records_its_first_cause() {
+        let session = SessionId::new();
+        let stream = RequestId::new();
+        let mut history = CloseHistory {
+            current: Some(stream),
+            last: None,
+        };
+        history.record(session, RequestId::new(), DesktopCloseReason::Unknown);
+        assert!(history.last.is_none());
+        let native = capture_close_reason("主屏采集失效");
+        history.record(session, stream, native);
+        history.record(session, stream, DesktopCloseReason::MediaDisconnected);
+        let (recorded_session, report) = history.last.unwrap();
+        assert_eq!(recorded_session, session);
+        assert_eq!(report.reason, DesktopCloseReason::CaptureFailed);
+    }
+
+    #[test]
     fn backpressure_lowers_framerate_before_resolution_and_recovers_slowly() {
         let mut r = AdaptiveRate::default();
         for expected in [
@@ -383,6 +530,7 @@ fn capture(
     }
     let notify = |action| {
         out.send(WireMessage::Desktop(DesktopEvent {
+            close_reason: None,
             session,
             stream,
             action,
@@ -725,7 +873,8 @@ fn capture(
                 if encoder.as_ref().is_none_or(|(s, _)| *s != settings) {
                     encoder = Some((
                         settings,
-                        Encoder::new(w, h, i32::from(fps), bitrate as i32)?,
+                        Encoder::new(w, h, i32::from(fps), bitrate as i32)
+                            .map_err(|_| "桌面编码器初始化失败")?,
                     ));
                 }
                 let n = encoder

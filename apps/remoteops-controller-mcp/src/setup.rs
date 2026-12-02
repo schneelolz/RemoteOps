@@ -13,7 +13,7 @@ use clap::Args;
 use rand::RngCore as _;
 use remoteops_domain::ControllerInstanceId;
 use remoteops_enrollment::{
-    MAX_SETUP_BYTES, RedeemRequest, RedeemResponse, SetupDocument, validate_secret,
+    MAX_SETUP_BYTES, RedeemResponse, SetupDocument, client::validate_response, validate_secret,
 };
 use remoteops_protocol::{
     ClientHello, ControllerHello, ControllerKind, PROTOCOL_VERSION, WireMessage, connect_tls,
@@ -366,74 +366,8 @@ fn prepare_installation(
     Ok((installation_id, secret))
 }
 
-fn enrollment_client(setup: &SetupDocument) -> anyhow::Result<reqwest::Client> {
-    setup.validate()?;
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let mut builder = reqwest::Client::builder()
-        .https_only(true)
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(10));
-    if let Some(pem) = &setup.enrollment_ca_pem {
-        builder = builder.tls_built_in_root_certs(false);
-        for certificate in
-            reqwest::Certificate::from_pem_bundle(pem.as_bytes()).context("登记服务公开 CA 无效")?
-        {
-            builder = builder.add_root_certificate(certificate);
-        }
-    }
-    builder.build().context("无法配置 HTTPS 登记连接")
-}
 async fn redeem(setup: &SetupDocument, id: Uuid, secret: &str) -> anyhow::Result<RedeemResponse> {
-    let request = RedeemRequest {
-        grant_id: setup.grant_id,
-        grant_secret: setup.grant_secret.clone(),
-        installation_id: id,
-        installation_secret: secret.to_owned(),
-    };
-    let mut response = enrollment_client(setup)?
-        .post(&setup.enrollment_url)
-        .json(&request)
-        .send()
-        .await
-        .map_err(|_| {
-            anyhow::anyhow!("HTTPS 登记连接失败；请检查地址、网络和证书，保留恢复状态后重试")
-        })?;
-    if !response.status().is_success() {
-        // Never echo server bodies: they may contain attacker-controlled reflected credentials.
-        bail!(
-            "登记失败（HTTP {}）；请检查安装码状态，已领取安装请保留恢复状态重试",
-            response.status().as_u16()
-        );
-    }
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .context("登记响应中断；保留恢复状态后重试")?
-    {
-        if body.len() + chunk.len() > MAX_SETUP_BYTES {
-            bail!("登记响应过大");
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body)
-        .map_err(|_| anyhow::anyhow!("登记响应格式无效；保留恢复状态后重试"))
-}
-fn validate_response(
-    setup: &SetupDocument,
-    id: Uuid,
-    response: &RedeemResponse,
-) -> anyhow::Result<()> {
-    if response.installation_id != id
-        || response.owner_id.as_uuid().is_nil()
-        || response.relay != setup.relay
-        || response.server_name != setup.server_name
-        || response.relay_ca_pem != setup.relay_ca_pem
-    {
-        bail!("登记响应与预览的安装目标不一致，拒绝使用");
-    }
-    Ok(())
+    remoteops_enrollment::client::redeem(setup, id, secret, false).await
 }
 async fn publish_verified_config(
     response: &RedeemResponse,
@@ -542,6 +476,7 @@ mod native_e2e;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use remoteops_enrollment::{RedeemRequest, client::enrollment_client};
     use std::sync::Mutex;
     #[derive(Default)]
     struct MemoryStore(Mutex<BTreeMap<Uuid, String>>);

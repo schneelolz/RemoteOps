@@ -1,6 +1,6 @@
 [package]
 name = "remoteops-controller-mcp"
-version = "0.2.0-preview.36"
+version = "0.2.0-preview.38"
 publish = false
 edition.workspace = true
 license.workspace = true
@@ -27,7 +27,7 @@ rand.workspace = true
 reqwest.workspace = true
 rustls.workspace = true
 uuid.workspace = true
-remoteops-enrollment = { path = "../../crates/remoteops-enrollment" }
+remoteops-enrollment = { path = "../../crates/remoteops-enrollment", features = ["reqwest"] }
 hex.workspace = true
 remoteops-application = { path = "../../crates/remoteops-application" }
 remoteops-audit = { path = "../../crates/remoteops-audit" }

@@ -16,6 +16,20 @@ internal sealed class DesktopCore : IDisposable
         if (handle == IntPtr.Zero) throw new InvalidOperationException("人工会话组件无法启动");
     }
 
+    internal static JsonElement Enroll(string code, bool import)
+    {
+        var ptr = ro_human_enroll(code, import);
+        if (ptr == IntPtr.Zero) throw new InvalidOperationException("无法读取登记结果");
+        try {
+            using var doc = JsonDocument.Parse(Marshal.PtrToStringUTF8(ptr)!);
+            if (doc.RootElement.TryGetProperty("error", out var error)) throw new InvalidOperationException(error.GetString());
+            return doc.RootElement.Clone();
+        } finally { ro_free_string(ptr); }
+    }
+
+    [DllImport(Library, CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr ro_human_enroll([MarshalAs(UnmanagedType.LPUTF8Str)] string code, [MarshalAs(UnmanagedType.I1)] bool import);
+
     public void Post(object command)
     {
         lock (gate)

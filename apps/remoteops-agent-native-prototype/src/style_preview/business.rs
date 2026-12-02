@@ -811,7 +811,9 @@ pub(super) fn text_for(panel: &Panel, id: i32, original: &str) -> String {
         424 => t("以后默认允许完全控制", "Allow full control by default").into(),
         426 => {
             let mut text = format!("{} · {}", t("本次连接", "This session"), snapshot.control_summary);
-            if !snapshot.control_pending && !snapshot.control_enabled && snapshot.ai_connected {
+            if !snapshot.control_hint.is_empty() {
+                text.push_str("\r\n"); text.push_str(&snapshot.control_hint);
+            } else if !snapshot.control_pending && !snapshot.control_enabled && snapshot.ai_connected {
                 text.push_str(t("\r\n人工接管或连接策略限制了权限切换。", "\r\nTakeover or connection policy restricts mode changes."));
             }
             if snapshot.control_pending { text.push_str(t("\r\n正在等待权限确认", "\r\nWaiting for permission confirmation")); }

@@ -90,6 +90,9 @@ pub struct DesktopEvent {
     pub stream: RequestId,
     /// 消息内容。
     pub action: Action,
+    /// 仅对关闭事件有效；旧组件忽略此字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub close_reason: Option<remoteops_domain::DesktopCloseReason>,
 }
 
 /// 桌面控制命令与回执。Relay 按消息来源和当前绑定逐项校验。
@@ -215,6 +218,32 @@ pub async fn write_video<W: AsyncWrite + Unpin>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_close_reason_is_optional_on_the_wire() {
+        let mut event = DesktopEvent {
+            session: SessionId::new(),
+            stream: RequestId::new(),
+            action: Action::Closed,
+            close_reason: None,
+        };
+        let old = serde_json::to_value(&event).unwrap();
+        assert!(old.get("close_reason").is_none());
+        assert_eq!(serde_json::from_value::<DesktopEvent>(old).unwrap(), event);
+        event.close_reason = Some(remoteops_domain::DesktopCloseReason::CaptureFailed);
+        let mut newer = serde_json::to_value(&event).unwrap();
+        assert_eq!(
+            serde_json::from_value::<DesktopEvent>(newer.clone()).unwrap(),
+            event
+        );
+        newer["close_reason"] = "future_reason".into();
+        assert_eq!(
+            serde_json::from_value::<DesktopEvent>(newer)
+                .unwrap()
+                .close_reason,
+            Some(remoteops_domain::DesktopCloseReason::Unknown)
+        );
+    }
 
     #[tokio::test]
     async fn rejects_invalid_sizes_before_allocation() {

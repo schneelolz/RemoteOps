@@ -9,12 +9,18 @@ use std::{env, path::PathBuf, time::Duration};
 use tokio::sync::{mpsc, oneshot};
 
 fn config(v: &Value) -> Result<RelayClientConfig> {
+    let registered = v["registration_key"].is_string();
     let field = |key: &str, env_name: &str| {
         v[key]
             .as_str()
             .filter(|s| !s.is_empty())
             .map(str::to_owned)
-            .or_else(|| env::var(env_name).ok().filter(|s| !s.is_empty()))
+            .or_else(|| {
+                (!registered)
+                    .then(|| env::var(env_name).ok())
+                    .flatten()
+                    .filter(|s| !s.is_empty())
+            })
     };
     Ok(RelayClientConfig {
         relay_address: field("relay", "REMOTEOPS_RELAY").context("请设置 Relay 地址")?,
@@ -28,8 +34,11 @@ fn config(v: &Value) -> Result<RelayClientConfig> {
             .parse()
             .context("Owner 格式不正确")?,
         permission_mode: PermissionMode::ApprovalRequired,
-        authentication_token: field("token", "REMOTEOPS_HUMAN_CONTROLLER_TOKEN")
-            .context("请配置人工控制端凭据")?,
+        authentication_token: match v["registration_key"].as_str() {
+            Some(key) => super::enrollment::token(key)?,
+            None => field("token", "REMOTEOPS_HUMAN_CONTROLLER_TOKEN")
+                .context("请配置人工控制端凭据")?,
+        },
         reconnect_delay: Duration::from_secs(2),
     })
 }
@@ -111,11 +120,15 @@ pub(super) async fn run(
         tokio::select! {
             _=&mut stop=>break,
             _=timer.tick()=>{
+                if let Some((code, reason)) = client.human_denial() {
+                    let _ = out.try_send(json!({"kind":"connection","online":false,"retry":true,"code":code,"text":reason}));
+                    break;
+                }
                 let current=client.is_connected();
                 if online!=Some(current){
                     let text=if current{"Relay 已连接"}else{"Relay 已断开，正在重新连接"};
                     let release = options["version"].as_str().and_then(|v| client.published_version(
-                        if options["managed"].as_bool() == Some(true) { "jlai-human-desktop" } else { "remoteops-human-desktop" }, v));
+                        "remoteops-human-desktop", v));
                     let update = release.filter(|(_,status)| *status == "update_available").map(|(v,_)| v);
                     if out.try_send(json!({"kind":"connection","online":current,"text":text,"update":update})).is_ok(){
                         online=Some(current);
