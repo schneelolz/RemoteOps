@@ -2445,7 +2445,7 @@ impl RemoteOpsMcp {
     /// 读取单个连接的主机、系统、能力和状态。
     #[tool(
         name = "get_target_info",
-        description = "按精确 session_id 获取目标详情。别名只用于展示，不能代替 session_id。transfer_root/local_transfer_root 是 MCP 本机目录；agent_transfer_root 来自当前 Agent 实时事实，旧组件缺失时明确 unknown。",
+        description = "按精确 session_id 获取目标详情。别名只用于展示，不能代替 session_id。transfer_root/local_transfer_root 是 MCP 本机目录；agent_transfer_root 来自当前 Agent 实时事实，旧组件缺失时明确 unknown。target_context.last_desktop_close 如有值，提供本会话最近记录的实时桌面结束原因和时间。",
         annotations(
             title = "读取目标信息",
             read_only_hint = true,
@@ -2480,6 +2480,7 @@ impl RemoteOpsMcp {
                         remoteops_domain::CapabilityAvailability::Unknown;
                     context.transfer_root = None;
                     context.ssh_trust_cli = None;
+                    context.last_desktop_close = None;
                 }
             }
         }
@@ -5882,12 +5883,21 @@ mod tests {
         let mut service = graphics_test_connection("service");
         service.target_context = Some(remoteops_domain::TargetContext {
             product_id: "opscenter-agent".into(),
+            last_desktop_close: Some(remoteops_domain::DesktopCloseReport {
+                at: chrono::Utc::now(),
+                reason: remoteops_domain::DesktopCloseReason::SessionLocked,
+            }),
             run_mode: remoteops_domain::AgentRunMode::WindowsService,
             ..remoteops_domain::TargetContext::default()
         });
         let service = super::connection_output(service);
         let legacy = super::connection_output(graphics_test_connection("legacy-gui"));
         assert_ne!(service.session_id, legacy.session_id);
+        assert_eq!(
+            service.target_context["last_desktop_close"]["reason"],
+            "session_locked"
+        );
+        assert!(legacy.target_context.get("last_desktop_close").is_none());
         assert_eq!(service.target_context["product_id"], "opscenter-agent");
         assert_eq!(legacy.target_context["product_id"], "unknown");
         assert_eq!(legacy.target_context_status, "unknown");

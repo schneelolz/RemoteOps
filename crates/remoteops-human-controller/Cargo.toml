@@ -6,12 +6,21 @@ license.workspace = true
 publish = false
 
 [target.'cfg(windows)'.dependencies]
+keyring-core = "1.0"
 remoteops-desktop-media = { path = "../remoteops-desktop-media" }
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+keyring = "4.1"
+
 [dependencies]
+remoteops-enrollment = { path = "../remoteops-enrollment", features = ["reqwest"] }
+uuid.workspace = true
+rand.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
 anyhow.workspace = true
 base64.workspace = true
 serde.workspace = true

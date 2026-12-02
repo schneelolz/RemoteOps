@@ -430,7 +430,7 @@ mod tests {
         confirmed.source = Some(ControlSource::Local);
         state.observe(&AgentEvent::ControllerBindingsChanged {
             bindings: vec![AgentControllerBinding {
-                installation_authorized: false,
+                installation_grant: None,
                 disconnect_target: None,
                 control_state: Some(confirmed.clone()),
                 owner_id: ControllerOwnerId::new(),
@@ -521,7 +521,7 @@ mod tests {
         };
         state.command("full", &control);
         let replacement = AgentControllerBinding {
-            installation_authorized: false,
+            installation_grant: None,
             disconnect_target: None,
             control_state: Some(binding()),
             owner_id: ControllerOwnerId::new(),

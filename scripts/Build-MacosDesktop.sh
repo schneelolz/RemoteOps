@@ -11,10 +11,6 @@ output="${1:-$root/artifacts/release/$version/desktop}"
 mkdir -p "$output"
 output="$(cd "$output" && pwd -P)"
 product_name="RemoteOps Desktop"
-if [[ -n "${DesktopProductProfile:-}" ]]; then
-    product_name="$(plutil -extract productName raw "$DesktopProductProfile")"
-    [[ -n "$product_name" && "$product_name" != *[/:]* && "$product_name" != *$'\n'* ]] || { echo '产品名称无效' >&2; exit 1; }
-fi
 name="$product_name.app"
 archive="RemoteOps-Desktop-macOS-arm64-$version.zip"
 [[ ! -e "$output/$name" && ! -e "$output/$archive" ]] || { echo '请使用新的输出目录' >&2; exit 1; }

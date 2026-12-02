@@ -88,6 +88,7 @@ impl Desktop {
         let work = tokio::spawn(async move {
             let stream = RequestId::new();
             let event = |action| DesktopEvent {
+                close_reason: None,
                 session,
                 stream,
                 action,
@@ -273,7 +274,7 @@ impl Desktop {
                             let ev=msg.context("桌面状态已中断")?;
                             if ev.session!=session || ev.stream!=stream {continue}
                             match ev.action {
-                                Action::Closed=>break "收到 Relay 的桌面关闭通知，可在 Agent 实时日志核对现场原因",
+                                Action::Closed=>break ev.close_reason.map_or("收到中继的桌面关闭通知，可在 Agent 实时日志核对原因", remoteops_domain::DesktopCloseReason::message),
                                 Action::Heartbeat=>{
                                     last=Instant::now();
                                     #[cfg(windows)]

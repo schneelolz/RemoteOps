@@ -1158,3 +1158,73 @@ fn device_grants_migrate_persist_and_match_only_the_enrolled_pair() {
             .is_err()
     );
 }
+
+#[test]
+fn human_grant_and_device_have_independent_lifetimes() {
+    let db = TestDatabase::new();
+    let owner = ControllerOwnerId::new();
+    let store = EnrollmentStore::open_human(db.path(), owner).unwrap();
+    assert!(EnrollmentStore::open(db.path(), owner).is_err());
+    let now = Utc::now();
+    let end = now + chrono::Duration::hours(2);
+    let grant = store
+        .create_human_grant(
+            CreateGrantRequest {
+                client_name: Some("值班室".into()),
+                expires_in_hours: Some(1),
+            },
+            now,
+            Some(end),
+            endpoints(),
+        )
+        .unwrap();
+    assert!(grant.setup_code.starts_with("remoteops-human-setup-v1."));
+    assert!(SetupDocument::decode(&grant.setup_code).is_err());
+    let first = request(&grant);
+    assert!(matches!(
+        store.redeem_human(first.clone(), now + chrono::Duration::minutes(61)),
+        Err(StoreError::Expired)
+    ));
+    store.redeem_human(first.clone(), now).unwrap();
+    assert!(matches!(
+        store.redeem_human(request(&grant), now),
+        Err(StoreError::AlreadyRedeemed)
+    ));
+    assert!(matches!(
+        store.redeem_human(first.clone(), now),
+        Err(StoreError::AlreadyRedeemed)
+    ));
+    assert!(
+        store
+            .recover_human(first.clone(), now + chrono::Duration::minutes(62))
+            .is_ok()
+    );
+    assert!(store.recover_human(request(&grant), now).is_err());
+    let id = first.installation_id;
+    let token = token(&first).replacen("roc1.", "roh1.", 1);
+    assert!(store.authenticate_token(&token, now).is_err());
+    assert!(
+        store
+            .authenticate_human(&token, end - chrono::Duration::seconds(1))
+            .is_ok()
+    );
+    assert!(matches!(
+        store.authenticate_human(&token, end),
+        Err(StoreError::Expired)
+    ));
+    store.set_device_until(id, None).unwrap();
+    assert!(
+        store
+            .authenticate_human(&token, end + chrono::Duration::days(365))
+            .is_ok()
+    );
+    store.revoke_client(id).unwrap();
+    assert!(matches!(
+        store.set_device_until(id, None),
+        Err(StoreError::Revoked)
+    ));
+    assert!(matches!(
+        store.authenticate_human(&token, now),
+        Err(StoreError::Revoked)
+    ));
+}

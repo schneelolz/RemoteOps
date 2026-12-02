@@ -4239,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-controller-mcp"
-version = "0.2.0-preview.36"
+version = "0.2.0-preview.38"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4344,6 +4344,7 @@ dependencies = [
  "chrono",
  "rcgen",
  "remoteops-domain",
+ "reqwest",
  "rustls",
  "rustls-pemfile",
  "serde",
@@ -4384,14 +4385,21 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "keyring",
+ "keyring-core",
+ "rand",
  "remoteops-application",
  "remoteops-audit",
  "remoteops-desktop-media",
  "remoteops-domain",
+ "remoteops-enrollment",
  "remoteops-protocol",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
+ "uuid",
+ "zeroize",
 ]
 
 [[package]]
@@ -4492,7 +4500,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-relay"
-version = "0.2.0-preview.34"
+version = "0.2.0-preview.35"
 dependencies = [
  "anyhow",
  "argon2",

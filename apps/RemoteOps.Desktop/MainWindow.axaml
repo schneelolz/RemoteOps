@@ -73,7 +73,7 @@
             <TextBlock Name="ServiceStatus" Text="正在连接服务" FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"/>
           </StackPanel>
         </Border>
-        <Button Grid.Column="2" Name="SettingsButton" Content="连接设置" Classes="tool" VerticalAlignment="Center"/>
+        <Button Grid.Column="2" Name="SettingsButton" Content="导入授权串" Classes="tool" VerticalAlignment="Center"/>
         <Border Grid.Column="3" Name="AppearancePicker" Classes="segment-group" VerticalAlignment="Center">
           <StackPanel Orientation="Horizontal" Spacing="2">
             <RadioButton Name="AppearanceAuto" Theme="{StaticResource AppearanceOption}" GroupName="DesktopAppearance"
@@ -102,7 +102,14 @@
 
     <ScrollViewer Grid.Row="1" HorizontalScrollBarVisibility="Disabled">
       <StackPanel Margin="28,24" Spacing="20">
-        <Border Background="{DynamicResource DeskConnectSurface}" BorderBrush="{DynamicResource DeskConnectBorder}"
+        <Border Name="SetupPanel" IsVisible="False" Background="{DynamicResource DeskConnectSurface}" BorderBrush="{DynamicResource DeskConnectBorder}" BorderThickness="1" CornerRadius="12" Padding="26">
+          <StackPanel Spacing="10">
+            <TextBlock Text="尚未配置人工运维端" FontSize="26" FontWeight="Bold"/>
+            <TextBlock Text="首次使用，请向管理员获取这台电脑的授权串。导入后即可输入现场控制码。" TextWrapping="Wrap"/>
+            <Button Name="FirstImport" Content="导入授权串" Classes="primary" HorizontalAlignment="Left" MinHeight="42"/>
+          </StackPanel>
+        </Border>
+        <Border Name="PairPanel" Background="{DynamicResource DeskConnectSurface}" BorderBrush="{DynamicResource DeskConnectBorder}"
                 BorderThickness="1" CornerRadius="12" Padding="26" MinHeight="184">
           <Grid ColumnDefinitions="*,1.08*" ColumnSpacing="20">
             <StackPanel Spacing="7" VerticalAlignment="Center">
@@ -129,7 +136,7 @@
                     </StackPanel>
                   </Button>
                 </Grid>
-                <TextBlock Name="Status" Classes="muted" FontSize="13" IsVisible="False"/>
+                <TextBlock Name="Status" TextWrapping="Wrap" Classes="muted" FontSize="13" IsVisible="False"/>
                 <Button Name="RetryRelay" Content="重试连接" HorizontalAlignment="Left" IsVisible="False"/>
               </StackPanel>
             </Border>

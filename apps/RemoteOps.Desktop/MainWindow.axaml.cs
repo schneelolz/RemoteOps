@@ -18,7 +18,6 @@ public partial class MainWindow : Window
     private DesktopCore? core;
     private ViewerWindow? viewer;
     private Profile profile = new();
-    private string? credential;
     private readonly DispatcherTimer pump = new() { Interval=TimeSpan.FromMilliseconds(45) };
     private readonly Dictionary<string,string> logs = new(), serials = new();
     private readonly Dictionary<string,Approval> approvals = new();
@@ -37,8 +36,6 @@ public partial class MainWindow : Window
         Title=$"RemoteOps · 远程运维 v{Program.DisplayVersion}";
         ConfigureAppearance();
         Devices.SelectionChanged+=(_,_)=>{if(!updating){preferred=Selected?.Id; Update();}};
-        SettingsButton.IsVisible=!Profile.IsManaged || OperatingSystem.IsMacOS();
-        if (Profile.IsManaged && OperatingSystem.IsMacOS()) SettingsButton.Content="人工运维凭据";
         RetryRelay.Click+=(_,_)=>Start();
         Pair.Click+=(_,_)=>PairDevice();
         Code.TextChanged+=(_,_)=>UpdatePairAvailability();
@@ -62,26 +59,11 @@ public partial class MainWindow : Window
             if(Selected is {} d && await Confirm("断开本次人工运维",$"结束对 {d.Name} 的人工桌面和工具连接？AI 工程师可以继续工作。"))
                 Post(new {op="disconnect",session=d.Id});
         };
-        SettingsButton.Click+=async (_,_)=>{
-            if(viewer!=null){SetStatus("请先结束桌面共享，再更改连接设置");return;}
-            var result=await Profile.Edit(this,profile);
-            if(result is not {} choice)return;
-            try {
-                if (!Profile.IsManaged) choice.Item1.Save();
-                profile=choice.Item1;
-                credential=choice.Item2;
-                Start();
-            }
-            catch(Exception ex){SetStatus(ex.Message);}
-        };
+        SettingsButton.Click+=async (_,_)=>await Import();
+        FirstImport.Click+=async (_,_)=>await Import();
         Opened+=(_,_)=>{
             try {
                 profile=Profile.Load();
-                if(Profile.IsManaged){
-                    ProductName.Text=profile.productName;
-                    Title=$"{profile.productName} · 远程运维 v{Program.DisplayVersion}";
-                }
-                Code.Focus();
                 Start();
             } catch(Exception e){
                 SetServiceStatus("服务未连接");
@@ -91,6 +73,12 @@ public partial class MainWindow : Window
         pump.Tick+=(_,_)=>Drain();
         Closing+=(_,_)=>{closing=true;viewer?.Close();pump.Stop();core?.Dispose();core=null;};
         Update();
+    }
+
+    private async Task Import()
+    {
+        if(viewer!=null){SetStatus("请先结束桌面共享，再更改连接设置");return;}
+        if(await Profile.Edit(this) is {} imported){profile=imported;Start();}
     }
 
     private void ConfigureAppearance()
@@ -144,9 +132,15 @@ public partial class MainWindow : Window
         pump.Stop();core?.Dispose();core=null;
         approvals.Clear();serials.Clear();logs.Clear();pairingCodes.Clear();SetDevices([]);Update();
         relayReady=false; pairing=false; UpdatePairAvailability(); Refresh.IsEnabled=false; RetryRelay.IsVisible=false;
+        SetupPanel.IsVisible=!profile.IsConfigured;
+        PairPanel.IsVisible=profile.IsConfigured;
+        if(!profile.IsConfigured){
+            SetServiceStatus("尚未配置"); FirstImport.Focus(); return;
+        }
+        Code.Focus();
         SetServiceStatus("正在连接服务");
         SetStatus(null);
-        try {core=new DesktopCore(new {profile.relay,profile.server,profile.ca,profile.owner,token=credential,version=Program.DisplayVersion,managed=Profile.IsManaged});pump.Start();}
+        try {core=new DesktopCore(new {profile.relay,profile.server,profile.ca,profile.owner,profile.registration_key,version=Program.DisplayVersion});pump.Start();}
         catch(Exception e){
             RetryRelay.IsVisible=true;
             SetServiceStatus("服务未连接");
@@ -284,7 +278,15 @@ public partial class MainWindow : Window
                     var canRetry=!relayReady && e.TryGetProperty("retry",out var retry) && retry.GetBoolean();
                     RetryRelay.IsVisible=canRetry;
                     var update=S(e,"update");
-                    SetServiceStatus(relayReady && update.Length>0 ? $"可更新至 v{update}" : relayReady?"服务已连接":canRetry?"服务未连接":"正在重新连接服务",relayReady);
+                    var label = (relayReady, S(e,"code")) switch {
+                        (true, _) when update.Length>0 => $"可更新至 v{update}",
+                        (true, _) => "服务已连接",
+                        (_, "human_expired") => "设备授权已到期",
+                        (_, "human_revoked") => "设备授权已撤销",
+                        _ when canRetry => "已配置 · 服务未连接",
+                        _ => "正在重新连接服务"
+                    };
+                    SetServiceStatus(label, relayReady);
                     SetStatus(canRetry?text:null);
                     break;
                 case "devices": SetDevices(e.GetProperty("items").EnumerateArray().Select(ReadDevice).ToArray()); break;

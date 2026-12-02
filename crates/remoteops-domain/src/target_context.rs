@@ -3,6 +3,64 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// 可跨端展示的桌面结束原因，不承载系统路径、标识或原始错误文本。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopCloseReason {
+    /// 现场人员主动结束。
+    StoppedLocally,
+    /// 现场 Windows 会话无法继续共享。
+    SessionUnavailable,
+    /// 现场系统未确认会话已解锁。
+    SessionLocked,
+    /// Windows 远程桌面连接已断。
+    RdpDisconnected,
+    /// 现场显示器布局发生变化。
+    DisplayChanged,
+    /// 无法确认现场共享提示窗口。
+    PanelUnavailable,
+    /// 无法从有效的主显示器采集图像。
+    CaptureFailed,
+    /// H.264 编码失败。
+    EncoderFailed,
+    /// 桌面媒体通道中断。
+    MediaDisconnected,
+    /// 首次请求未获得有效桌面绑定。
+    OpenDenied,
+    /// 新版对端返回了无法识别的原因。
+    #[serde(other)]
+    Unknown,
+}
+
+impl DesktopCloseReason {
+    /// 返回用于日志与工程师界面的固定说明。
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::StoppedLocally => "现场人员已结束共享",
+            Self::SessionUnavailable => "现场 Windows 会话无法共享，请确认桌面已登录并解锁",
+            Self::SessionLocked => "现场 Windows 会话未确认已解锁，请解锁后重新打开",
+            Self::RdpDisconnected => "现场 RDP 会话已断开，请恢复该会话后重新打开",
+            Self::DisplayChanged => "现场显示器布局已变更，请重新打开共享",
+            Self::PanelUnavailable => "现场共享提示窗口不可用，请查看 Agent 窗口",
+            Self::CaptureFailed => "现场主屏采集失败，请检查显示器状态后重新打开",
+            Self::EncoderFailed => "现场桌面视频编码失败",
+            Self::MediaDisconnected => "桌面视频连接已中断",
+            Self::OpenDenied => "中继未能打开本次桌面，请核对人工运维配对和共享状态",
+            Self::Unknown => "桌面已关闭，对端未提供可识别的原因",
+        }
+    }
+}
+
+/// 本次设备会话最近一次已知桌面结束原因。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct DesktopCloseReport {
+    /// 现场记录原因的时间。
+    pub at: DateTime<Utc>,
+    /// 仅传递固定枚举。
+    pub reason: DesktopCloseReason,
+}
+
 /// 当前目标上下文结构版本。
 pub const TARGET_CONTEXT_SCHEMA_VERSION: u16 = 1;
 /// 目标上下文编码后的最大长度。
@@ -157,6 +215,9 @@ pub struct TargetContext {
     /// 目标当前选择的界面语言；旧 Agent 未报告时由控制端回退。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui_language: Option<TargetUiLanguage>,
+    /// 仅在当前已配对会话的实时查询中返回。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_desktop_close: Option<DesktopCloseReport>,
 }
 
 fn unknown_schema_version() -> u16 {
@@ -177,6 +238,7 @@ impl Default for TargetContext {
             transfer_root: None,
             ssh_trust_cli: None,
             ui_language: None,
+            last_desktop_close: None,
         }
     }
 }

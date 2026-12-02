@@ -1199,14 +1199,10 @@ impl RuntimeHost {
             })
     }
 
-    fn update_control(&mut self, state: &mut ProductSnapshot) {
-        let ai = self
-            .bindings
-            .iter()
-            .find(|b| b.controller_kind == ControllerKind::Ai);
-        if state.ai_connected != ai.is_some() {
+    fn update_control_connections(&self, state: &mut ProductSnapshot, ai_connected: bool) {
+        if state.ai_connected != ai_connected {
             state.record_lifecycle(
-                if ai.is_some() {
+                if ai_connected {
                     LifecycleKind::Connected
                 } else {
                     LifecycleKind::Disconnected
@@ -1214,7 +1210,7 @@ impl RuntimeHost {
                 None,
             );
         }
-        state.ai_connected = ai.is_some();
+        state.ai_connected = ai_connected;
         let human_connected = self
             .bindings
             .iter()
@@ -1230,6 +1226,14 @@ impl RuntimeHost {
             );
         }
         state.human_connected = human_connected;
+    }
+
+    fn update_control(&mut self, state: &mut ProductSnapshot) {
+        let ai = self
+            .bindings
+            .iter()
+            .find(|b| b.controller_kind == ControllerKind::Ai);
+        self.update_control_connections(state, ai.is_some());
         if self.pending_disconnect.as_ref().is_some_and(|(target, _)| {
             !self
                 .bindings
@@ -1275,8 +1279,22 @@ impl RuntimeHost {
                 .to_owned()
             },
         );
+        state.control_hint = if state.default_full
+            && ai.is_some_and(|b| b.installation_grant == Some(false))
+            && current.as_ref().is_some_and(|s| {
+                s.mode == ControllerControlMode::StepByStep && !s.initialization_pending
+            }) {
+            state.t(
+                "中继未授予本次连接默认完全控制。可在「MCP 客户端接入」中核对设备授权。",
+                "The relay did not grant default full control for this connection. Check the device grant under MCP client access.",
+            ).to_owned()
+        } else {
+            String::new()
+        };
         state.control_source = match current.and_then(|s| s.source) {
-            Some(ControlSource::LocalDefault) if ai.is_some_and(|b| b.installation_authorized) => {
+            Some(ControlSource::LocalDefault)
+                if ai.is_some_and(|b| b.installation_grant == Some(true)) =>
+            {
                 state.t(
                     "管理员已授权此安装",
                     "Administrator authorized this installation",
@@ -2197,7 +2215,7 @@ mod tests {
 
     fn binding() -> AgentControllerBinding {
         AgentControllerBinding {
-            installation_authorized: false,
+            installation_grant: None,
             disconnect_target: None,
             control_state: Some(SessionControlState {
                 initialization_pending: false,
@@ -2262,6 +2280,25 @@ mod tests {
         assert!(host.config.tls_fingerprint.is_none());
         assert!(state.tls.unwrap().error.is_some());
         assert!(host.pending_trust.is_some());
+    }
+
+    #[test]
+    fn device_grant_hint_only_for_confirmed_missing_grant() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut host, mut state) = isolated_host(dir.path());
+        state.default_full = true;
+        let mut ai = binding();
+        for (grant, show) in [(Some(false), true), (Some(true), false), (None, false)] {
+            ai.installation_grant = grant;
+            host.bindings = vec![ai.clone()];
+            host.update_control(&mut state);
+            assert_eq!(!state.control_hint.is_empty(), show);
+        }
+        ai.installation_grant = Some(false);
+        ai.control_state.as_mut().unwrap().initialization_pending = true;
+        host.bindings = vec![ai];
+        host.update_control(&mut state);
+        assert_eq!(state.control_hint, "");
     }
 
     #[test]

@@ -295,6 +295,8 @@ pub struct ProductSnapshot {
     pub last_result: String,
     /// Relay 权限快照对应的本地化状态。
     pub control_summary: String,
+    /// 当前默认偏好受安装授权限制时的提示。
+    pub control_hint: String,
     /// 已确认授权的来源。
     pub control_source: String,
     /// 当前是否允许发起控制模式变更。
@@ -359,6 +361,7 @@ impl Default for ProductSnapshot {
             last_result: String::new(),
             control_summary: "等待 AI 工程师连接后，可切换本次权限".to_owned(),
             control_source: String::new(),
+            control_hint: String::new(),
             control_enabled: false,
             control_target: None,
             control_pending: false,

@@ -1,4 +1,7 @@
 //! Strict, versioned MCP onboarding wire format. Grants are secrets, never log them.
+/// HTTPS 一次性登记客户端。
+#[cfg(feature = "reqwest")]
+pub mod client;
 use std::{fmt, io::Cursor, net::IpAddr};
 
 use anyhow::{Context, bail};
@@ -164,9 +167,20 @@ impl SetupDocument {
     /// # Errors
     /// Returns an error if this document is invalid or cannot be encoded.
     pub fn encode_code(&self) -> anyhow::Result<String> {
+        self.encode_with_prefix(SETUP_CODE_PREFIX)
+    }
+
+    /// 将人工运维登记信息编码为公版桌面端使用的授权串。
+    /// # Errors
+    /// 拒绝无效的登记文档。
+    pub fn encode_human_code(&self) -> anyhow::Result<String> {
+        self.encode_with_prefix("remoteops-human-setup-v1.")
+    }
+
+    fn encode_with_prefix(&self, prefix: &str) -> anyhow::Result<String> {
         self.validate()?;
         Ok(format!(
-            "{SETUP_CODE_PREFIX}{}",
+            "{prefix}{}",
             URL_SAFE_NO_PAD.encode(serde_json::to_vec(self)?)
         ))
     }

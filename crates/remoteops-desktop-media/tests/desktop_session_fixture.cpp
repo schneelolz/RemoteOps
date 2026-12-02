@@ -2,6 +2,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <wtsapi32.h>
+#include <dxgi1_2.h>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +15,13 @@ DWORD session;
 DWORD console;
 USHORT protocol = WTS_PROTOCOL_TYPE_RDP;
 LONGLONG connectedAt = 1000;
+bool screenUnavailable = false;
+HRESULT Factory(REFIID id, void** out) {
+    return screenUnavailable ? E_FAIL : CreateDXGIFactory1(id, out);
+}
+HDC ScreenDc(HWND window) {
+    return screenUnavailable && !window ? nullptr : GetDC(window);
+}
 bool locked = false;
 bool disconnected = false;
 bool protocolUnavailable = false;
@@ -54,7 +62,11 @@ BOOL Query(HANDLE server, DWORD id, WTS_INFO_CLASS kind, LPWSTR* data, DWORD* by
 #define GetForegroundWindow fixture::Foreground
 #define GetAsyncKeyState fixture::KeyState
 #define SendInput fixture::Send
+#define GetDC fixture::ScreenDc
+#define CreateDXGIFactory1 fixture::Factory
 #include "../native/host.cpp"
+#undef CreateDXGIFactory1
+#undef GetDC
 #undef SendInput
 #undef GetAsyncKeyState
 #undef GetForegroundWindow
@@ -149,11 +161,51 @@ void ObserveAndControl(void* host) {
 }
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--startup-policy") == 0) {
+        FirstFrameWait wait;
+        Check(!wait.MayRetry(false, 100), "permanent failure is not retried");
+        Check(wait.MayRetry(true, 100), "temporary first read is retried");
+        Check(wait.MayRetry(true, 1099), "still within startup budget");
+        Check(!wait.MayRetry(true, 1100), "deadline is not extended by retries");
+        FirstFrameWait delivered;
+        Check(delivered.MayRetry(true, 100), "new stream gets its own budget");
+        delivered.ready = true;
+        Check(!delivered.MayRetry(true, 110), "normal capture errors remain immediate");
+        return 0;
+    }
     using namespace fixture;
     Check(ProcessIdToSessionId(GetCurrentProcessId(), &session) && session != 0, "interactive test session");
     const DWORD other = session + 1;
     console = session;
+    std::vector<BYTE> pixels(640 * 360 * 4);
+    auto frame = [&](void* host) {
+        int w = 0, h = 0, pw = 0, ph = 0;
+        return ro_host_frame(host, pixels.data(), static_cast<int>(pixels.size()), 640, 360, &w, &h, &pw, &ph);
+    };
+    for (int attempt = 0; attempt != 10; ++attempt) {
+        auto host = Open(false);
+        screenUnavailable = true;
+        Check(frame(host.get()) == 0, "transient first frame waits");
+        screenUnavailable = false;
+        Check(frame(host.get()) == 1, "next frame succeeds in the same stream");
+    }
+    {
+        auto host = Open(false);
+        screenUnavailable = true;
+        Check(frame(host.get()) == 0, "persistent failure initially waits");
+        Sleep(1100);
+        Check(frame(host.get()) < 0, "persistent failure ends after the startup deadline");
+        screenUnavailable = false;
+    }
+    {
+        auto host = Open(false);
+        screenUnavailable = true;
+        Check(frame(host.get()) == 0, "start waiting before lock");
+        Notify(WTS_SESSION_LOCK, session);
+        ExpectStopped(host.get(), StopReason::SessionChange);
+        screenUnavailable = false;
+    }
     {
         auto host = Open(false);
         ObserveAndControl(host.get());

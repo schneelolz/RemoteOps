@@ -23,6 +23,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const APPLICATION_ID: i64 = 0x524f_454e;
+const HUMAN_APPLICATION_ID: i64 = 0x524f_4844;
 const SCHEMA_VERSION: i64 = 3;
 const GRANT_DOMAIN: &[u8] = b"remoteops-setup-grant-v1\0";
 const INSTALLATION_DOMAIN: &[u8] = b"remoteops-installation-v1\0";
@@ -73,6 +74,13 @@ pub struct EnrollmentStore {
 /// Convenient host-facing name.
 pub type Store = EnrollmentStore;
 
+#[derive(Clone, Copy, PartialEq)]
+enum Redemption {
+    Compatible,
+    FirstUse,
+    Recover,
+}
+
 impl EnrollmentStore {
     /// Opens or creates the durable enrollment database. The parent directory
     /// must already exist. An existing database is never reset on error.
@@ -81,7 +89,24 @@ impl EnrollmentStore {
     /// Fails closed on unavailable/corrupt storage, unsupported schemas, or a
     /// configured owner that differs from the persisted owner.
     pub fn open(path: impl AsRef<Path>, owner_id: ControllerOwnerId) -> Result<Self, StoreError> {
-        let path = path.as_ref();
+        Self::open_private(path.as_ref(), owner_id, APPLICATION_ID)
+    }
+
+    /// 打开独立的人工设备登记数据库。数据库类型标记用于阻止两种角色混用存储。
+    /// # Errors
+    /// 拒绝不匹配的身份、数据库类型及不可验证的存储。
+    pub fn open_human(
+        path: impl AsRef<Path>,
+        owner_id: ControllerOwnerId,
+    ) -> Result<Self, StoreError> {
+        Self::open_private(path.as_ref(), owner_id, HUMAN_APPLICATION_ID)
+    }
+
+    fn open_private(
+        path: &Path,
+        owner_id: ControllerOwnerId,
+        application_id: i64,
+    ) -> Result<Self, StoreError> {
         create_private_database_file(path)?;
         let connection = Connection::open_with_flags(
             path,
@@ -89,20 +114,26 @@ impl EnrollmentStore {
                 | OpenFlags::SQLITE_OPEN_NO_MUTEX
                 | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
-        Self::initialize(connection, owner_id, true)
+        Self::initialize(connection, owner_id, true, application_id)
     }
 
     /// Creates an ephemeral store for tests or explicitly nonpersistent hosts.
     /// # Errors
     /// Returns an error if `SQLite` initialization fails.
     pub fn in_memory(owner_id: ControllerOwnerId) -> Result<Self, StoreError> {
-        Self::initialize(Connection::open_in_memory()?, owner_id, false)
+        Self::initialize(
+            Connection::open_in_memory()?,
+            owner_id,
+            false,
+            APPLICATION_ID,
+        )
     }
 
     fn initialize(
         mut connection: Connection,
         owner_id: ControllerOwnerId,
         durable: bool,
+        application_id: i64,
     ) -> Result<Self, StoreError> {
         if owner_id.as_uuid().is_nil() {
             return Err(StoreError::InvalidInput("owner must not be nil".into()));
@@ -136,12 +167,19 @@ impl EnrollmentStore {
                 "INSERT INTO enrollment_meta (key, value) VALUES ('owner_id', ?1)",
                 [owner_id.to_string()],
             )?;
-            transaction.pragma_update(None, "application_id", APPLICATION_ID)?;
-        } else if application == APPLICATION_ID && version == 1 {
+            transaction.pragma_update(None, "application_id", application_id)?;
+            if application_id == HUMAN_APPLICATION_ID {
+                transaction.execute_batch(
+                    "CREATE TABLE human_grant_terms (
+                    grant_id TEXT PRIMARY KEY REFERENCES enrollment_grants(grant_id),
+                    device_until TEXT) STRICT;",
+                )?;
+            }
+        } else if application == application_id && version == 1 {
             transaction.execute_batch(
                 "ALTER TABLE enrollment_clients ADD COLUMN tool_management INTEGER NOT NULL DEFAULT 0 CHECK (tool_management IN (0, 1));",
             )?;
-        } else if application != APPLICATION_ID || !(2..=SCHEMA_VERSION).contains(&version) {
+        } else if application != application_id || !(2..=SCHEMA_VERSION).contains(&version) {
             return Err(corrupt("unsupported enrollment database schema"));
         }
         if version < 3 {
@@ -327,6 +365,38 @@ impl EnrollmentStore {
         request: CreateGrantRequest,
         now: DateTime<Utc>,
     ) -> Result<CreateGrantResponse, StoreError> {
+        self.issue(request, now, None, None)
+    }
+
+    /// 签发人工运维登记串，并在同一事务保存设备使用期限。
+    /// # Errors
+    /// 端点、名称、期限无效或数据库不可用时拒绝签发。
+    pub fn create_human_grant(
+        &self,
+        request: CreateGrantRequest,
+        now: DateTime<Utc>,
+        until: Option<DateTime<Utc>>,
+        endpoints: AdvertisedEndpoints,
+    ) -> Result<CreateGrantResponse, StoreError> {
+        if until.is_some_and(|end| end <= now) {
+            return Err(StoreError::InvalidInput(
+                "device expiry must be in the future".into(),
+            ));
+        }
+        endpoints
+            .validate()
+            .map_err(|_| StoreError::InvalidInput("invalid endpoints".into()))?;
+        self.issue(request, now, until, Some(endpoints))
+    }
+
+    fn issue(
+        &self,
+        request: CreateGrantRequest,
+        now: DateTime<Utc>,
+        until: Option<DateTime<Utc>>,
+        human_endpoints: Option<AdvertisedEndpoints>,
+    ) -> Result<CreateGrantResponse, StoreError> {
+        let human = human_endpoints.is_some();
         let CreateGrantRequest {
             client_name,
             expires_in_hours,
@@ -348,7 +418,10 @@ impl EnrollmentStore {
         let secret_hash = hash_secret(&secret[..], GRANT_DOMAIN);
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let endpoints = read_settings(&transaction)?.ok_or(StoreError::NotConfigured)?;
+        let endpoints = match human_endpoints {
+            Some(config) => config,
+            None => read_settings(&transaction)?.ok_or(StoreError::NotConfigured)?,
+        };
         let endpoints_json =
             serde_json::to_string(&endpoints).map_err(|_| corrupt("settings encoding failed"))?;
         let setup = SetupDocument {
@@ -362,9 +435,12 @@ impl EnrollmentStore {
             enrollment_ca_pem: endpoints.enrollment_ca_pem,
             expires_at,
         };
-        let setup_code = setup
-            .encode_code()
-            .map_err(|_| corrupt("setup encoding failed"))?;
+        let setup_code = if human {
+            setup.encode_human_code()
+        } else {
+            setup.encode_code()
+        }
+        .map_err(|_| corrupt("setup encoding failed"))?;
         transaction.execute(
             "INSERT INTO enrollment_grants
              (grant_id, secret_hash, client_name, created_at, expires_at, revoked, endpoints_json)
@@ -378,6 +454,12 @@ impl EnrollmentStore {
                 endpoints_json
             ],
         )?;
+        if human {
+            transaction.execute(
+                "INSERT INTO human_grant_terms (grant_id, device_until) VALUES (?1, ?2)",
+                params![setup.grant_id.to_string(), until.map(timestamp)],
+            )?;
+        }
         transaction.commit()?;
         Ok(CreateGrantResponse { setup, setup_code })
     }
@@ -503,6 +585,37 @@ impl EnrollmentStore {
         request: RedeemRequest,
         now: DateTime<Utc>,
     ) -> Result<RedeemResponse, StoreError> {
+        self.exchange(request, now, Redemption::Compatible)
+    }
+
+    /// 兑换人工授权串，只允许一次首次登记。
+    /// # Errors
+    /// 已消费、到期、撤销或凭据不匹配时拒绝。
+    pub fn redeem_human(
+        &self,
+        request: RedeemRequest,
+        now: DateTime<Utc>,
+    ) -> Result<RedeemResponse, StoreError> {
+        self.exchange(request, now, Redemption::FirstUse)
+    }
+
+    /// 由已登记的原设备凭据恢复丢失的响应，不创建新的设备或绑定。
+    /// # Errors
+    /// 尚未登记、凭据不同、设备已到期或撤销时拒绝。
+    pub fn recover_human(
+        &self,
+        request: RedeemRequest,
+        now: DateTime<Utc>,
+    ) -> Result<RedeemResponse, StoreError> {
+        self.exchange(request, now, Redemption::Recover)
+    }
+
+    fn exchange(
+        &self,
+        request: RedeemRequest,
+        now: DateTime<Utc>,
+        mode: Redemption,
+    ) -> Result<RedeemResponse, StoreError> {
         if request.grant_id.is_nil() || request.installation_id.is_nil() {
             return Err(StoreError::InvalidCredential);
         }
@@ -521,8 +634,23 @@ impl EnrollmentStore {
         if grant.revoked {
             return Err(StoreError::Revoked);
         }
+        if mode != Redemption::Compatible {
+            let until: Option<String> = transaction.query_row(
+                "SELECT device_until FROM human_grant_terms WHERE grant_id = ?1",
+                [request.grant_id.to_string()],
+                |row| row.get(0),
+            )?;
+            if until
+                .as_deref()
+                .map(parse_timestamp)
+                .transpose()?
+                .is_some_and(|end| end <= now)
+            {
+                return Err(StoreError::Expired);
+            }
+        }
         if let Some(installation_id) = grant.installation_id {
-            if installation_id != request.installation_id {
+            if mode == Redemption::FirstUse || installation_id != request.installation_id {
                 return Err(StoreError::AlreadyRedeemed);
             }
             let client = read_client(&transaction, installation_id)?
@@ -536,6 +664,9 @@ impl EnrollmentStore {
             let response = grant.checked_response(self.owner_id)?;
             transaction.commit()?;
             return Ok(response);
+        }
+        if mode == Redemption::Recover {
+            return Err(StoreError::InvalidCredential);
         }
         if now >= grant.expires_at {
             return Err(StoreError::Expired);
@@ -588,7 +719,54 @@ impl EnrollmentStore {
         token: &str,
         now: DateTime<Utc>,
     ) -> Result<AuthenticatedInstallation, StoreError> {
-        let (installation_id, secret) = parse_token(token)?;
+        self.authenticate(token, now, "roc1.")
+    }
+
+    /// 验证人工设备凭据以及当前使用期限。
+    /// # Errors
+    /// 无效、已到期或已撤销的凭据均被拒绝。
+    pub fn authenticate_human(
+        &self,
+        token: &str,
+        now: DateTime<Utc>,
+    ) -> Result<AuthenticatedInstallation, StoreError> {
+        self.authenticate(token, now, "roh1.")
+    }
+
+    /// 返回已登记设备的期限。已撤销设备不能续期。
+    /// # Errors
+    /// 无绑定记录、已撤销或存储不可用时拒绝。
+    pub fn device_until(&self, id: Uuid) -> Result<Option<DateTime<Utc>>, StoreError> {
+        let connection = self.connection()?;
+        device_until(&connection, id)
+    }
+
+    /// 修改设备使用期限，空值表示永不过期。
+    /// # Errors
+    /// 无绑定记录、已撤销或存储不可用时拒绝。
+    pub fn set_device_until(
+        &self,
+        id: Uuid,
+        until: Option<DateTime<Utc>>,
+    ) -> Result<(), StoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        device_until(&transaction, id)?;
+        transaction.execute(
+            "UPDATE human_grant_terms SET device_until = ?1 WHERE grant_id = (SELECT grant_id FROM enrollment_grants WHERE installation_id = ?2)",
+            params![until.map(timestamp), id.to_string()],
+        )?;
+        transaction.commit()?;
+        Ok(())
+    }
+
+    fn authenticate(
+        &self,
+        token: &str,
+        now: DateTime<Utc>,
+        prefix: &str,
+    ) -> Result<AuthenticatedInstallation, StoreError> {
+        let (installation_id, secret) = parse_token(token, prefix)?;
         let hash = credential_hash(secret, INSTALLATION_DOMAIN)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -599,6 +777,11 @@ impl EnrollmentStore {
         }
         if client.revoked {
             return Err(StoreError::Revoked);
+        }
+        if prefix == "roh1."
+            && device_until(&transaction, installation_id)?.is_some_and(|until| now >= until)
+        {
+            return Err(StoreError::Expired);
         }
         let last_seen = client.last_seen.map_or(now, |previous| previous.max(now));
         transaction.execute(
@@ -824,12 +1007,23 @@ fn credential_hash(secret: &str, domain: &[u8]) -> Result<[u8; 32], StoreError> 
     Ok(hash_secret(&bytes, domain))
 }
 
-fn parse_token(token: &str) -> Result<(Uuid, &str), StoreError> {
+fn device_until(connection: &Connection, id: Uuid) -> Result<Option<DateTime<Utc>>, StoreError> {
+    let (revoked, until): (bool, Option<String>) = connection.query_row(
+        "SELECT c.revoked, t.device_until FROM enrollment_clients c JOIN enrollment_grants g USING (installation_id) JOIN human_grant_terms t USING (grant_id)
+        WHERE c.installation_id = ?1", [id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?.ok_or(StoreError::InvalidCredential)?;
+    if revoked {
+        return Err(StoreError::Revoked);
+    }
+    until.as_deref().map(parse_timestamp).transpose()
+}
+
+fn parse_token<'a>(token: &'a str, prefix: &str) -> Result<(Uuid, &'a str), StoreError> {
     if token.len() != 5 + 36 + 1 + 43 {
         return Err(StoreError::InvalidCredential);
     }
     let remainder = token
-        .strip_prefix("roc1.")
+        .strip_prefix(prefix)
         .ok_or(StoreError::InvalidCredential)?;
     let (id, secret) = remainder
         .split_once('.')
