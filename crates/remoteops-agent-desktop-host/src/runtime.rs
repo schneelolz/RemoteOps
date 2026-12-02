@@ -1199,14 +1199,10 @@ impl RuntimeHost {
             })
     }
 
-    fn update_control(&mut self, state: &mut ProductSnapshot) {
-        let ai = self
-            .bindings
-            .iter()
-            .find(|b| b.controller_kind == ControllerKind::Ai);
-        if state.ai_connected != ai.is_some() {
+    fn update_control_connections(&self, state: &mut ProductSnapshot, ai_connected: bool) {
+        if state.ai_connected != ai_connected {
             state.record_lifecycle(
-                if ai.is_some() {
+                if ai_connected {
                     LifecycleKind::Connected
                 } else {
                     LifecycleKind::Disconnected
@@ -1214,7 +1210,7 @@ impl RuntimeHost {
                 None,
             );
         }
-        state.ai_connected = ai.is_some();
+        state.ai_connected = ai_connected;
         let human_connected = self
             .bindings
             .iter()
@@ -1230,6 +1226,14 @@ impl RuntimeHost {
             );
         }
         state.human_connected = human_connected;
+    }
+
+    fn update_control(&mut self, state: &mut ProductSnapshot) {
+        let ai = self
+            .bindings
+            .iter()
+            .find(|b| b.controller_kind == ControllerKind::Ai);
+        self.update_control_connections(state, ai.is_some());
         if self.pending_disconnect.as_ref().is_some_and(|(target, _)| {
             !self
                 .bindings
@@ -2294,7 +2298,7 @@ mod tests {
         ai.control_state.as_mut().unwrap().initialization_pending = true;
         host.bindings = vec![ai];
         host.update_control(&mut state);
-        assert!(state.control_hint.is_empty());
+        assert_eq!(state.control_hint, "");
     }
 
     #[test]
