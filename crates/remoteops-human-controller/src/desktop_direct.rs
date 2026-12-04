@@ -16,7 +16,7 @@ use tokio::{
     time::{interval, timeout},
 };
 
-/// MiniRTC 重组 NALU / FU-A 时会在完整 Annex B 访问单元前保留一字节传输头。
+/// `MiniRTC` 重组 NALU / FU-A 时会在完整 Annex B 访问单元前保留一字节传输头。
 #[cfg(any(windows, test))]
 pub(super) fn normalize_rtc_frame(frame: &mut Vec<u8>) -> bool {
     fn annex_b(bytes: &[u8]) -> bool {

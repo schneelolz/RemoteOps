@@ -18,6 +18,8 @@ use windows::{
 
 /// 将同目录新工具原子发布到尚不存在的路径，不替换并发赢家。
 pub(super) fn publish_new(temporary: &Path, destination: &Path) -> std::io::Result<()> {
+    let temporary = crate::private_files::windows_long_path(temporary);
+    let destination = crate::private_files::windows_long_path(destination);
     let source: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
     let target: Vec<u16> = destination
         .as_os_str()
@@ -116,6 +118,8 @@ pub(super) fn replace_until(
     deadline: Instant,
 ) -> Result<(), crate::DeviceError> {
     check_deadline(deadline)?;
+    let temporary = crate::private_files::windows_long_path(temporary);
+    let destination = crate::private_files::windows_long_path(destination);
     let source: Vec<u16> = temporary.as_os_str().encode_wide().chain(Some(0)).collect();
     let target: Vec<u16> = destination
         .as_os_str()

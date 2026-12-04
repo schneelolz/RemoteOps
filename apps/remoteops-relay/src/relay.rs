@@ -16,9 +16,10 @@ use remoteops_protocol::{
 };
 
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     fs::OpenOptions,
     io::Write,
+    net::IpAddr,
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -41,7 +42,7 @@ use remoteops_protocol::{
     ControllerControlMode, ControllerControlModeUpdate, ControllerHello, ControllerKind,
     GlobalGuide, PROTOCOL_VERSION, PairRequest, PairResult, PairingErrorCode, PairingMode,
     RelayAuthorization, ReleaseSessionRequest, ReleaseSessionResult, RemoteRequest, WireMessage,
-    read_frame, write_frame,
+    read_frame, read_frame_with_limit, write_frame,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -60,7 +61,13 @@ use crate::admin::{
 
 const OUTBOUND_QUEUE_CAPACITY: usize = 256;
 const CLIENT_HELLO_TIMEOUT: time::Duration = time::Duration::from_secs(10);
+const CLIENT_HELLO_MAX_FRAME_SIZE: usize = 256 * 1024;
+const AGENT_READ_IDLE_TIMEOUT: time::Duration = time::Duration::from_secs(90);
 const CONTROLLER_IDLE_TIMEOUT: time::Duration = time::Duration::from_secs(45);
+const AGENT_WELCOME_ACK_TIMEOUT: Duration = Duration::seconds(30);
+const AGENT_REGISTRATION_WINDOW: time::Duration = time::Duration::from_mins(1);
+const MAX_NEW_AGENT_REGISTRATIONS_PER_IP_PER_MINUTE: usize = 60;
+const MAX_AGENT_REGISTRATION_LIMIT_PEERS: usize = 2_048;
 const MAX_REGISTERED_AGENTS: usize = 1024;
 const TEST_PAIRING_RETENTION: Duration = Duration::hours(2);
 const UNPAIRED_AGENT_RETENTION: Duration = Duration::hours(24);
@@ -109,10 +116,13 @@ async fn read_client_hello<R>(
 where
     R: AsyncRead + Unpin,
 {
-    time::timeout(timeout, read_frame(reader))
-        .await
-        .context("等待客户端 Hello 超时")?
-        .context("读取客户端 Hello 失败")
+    time::timeout(
+        timeout,
+        read_frame_with_limit(reader, CLIENT_HELLO_MAX_FRAME_SIZE),
+    )
+    .await
+    .context("等待客户端 Hello 超时")?
+    .context("读取客户端 Hello 失败")
 }
 
 #[derive(Clone)]
@@ -475,6 +485,7 @@ pub struct Relay {
     portal_store: Option<Arc<PortalStore>>,
     /// Serializes credential validation + registration against durable revoke + disconnect.
     enrollment_gate: Mutex<()>,
+    agent_registration_limits: Mutex<BTreeMap<IpAddr, VecDeque<time::Instant>>>,
     lease_lifetime: Duration,
     approval_lifetime: Duration,
     heartbeat_seconds: u64,
@@ -569,6 +580,7 @@ impl Relay {
             human_changes: tokio::sync::watch::channel(()).0,
             portal_store: None,
             enrollment_gate: Mutex::new(()),
+            agent_registration_limits: Mutex::new(BTreeMap::new()),
             lease_lifetime: if lease_lifetime <= Duration::zero() {
                 Duration::seconds(1)
             } else {
@@ -1338,15 +1350,35 @@ impl Relay {
         if self.validate_admin_password(password, "").is_err() {
             return false;
         }
-        let mut state = self.state.lock().await;
-        let Some(stored) = state.admin_password_hash.as_ref() else {
+        let Some(stored) = self.state.lock().await.admin_password_hash.clone() else {
             return false;
         };
-        let valid = verify_admin_password(password, stored);
+        let password = password.to_owned();
+        let valid = tokio::task::spawn_blocking({
+            let stored = stored.clone();
+            let password = password.clone();
+            move || verify_admin_password(&password, &stored)
+        })
+        .await
+        .unwrap_or(false);
         if valid && stored.algorithm.is_none() {
-            state.admin_password_hash = Some(hash_admin_password(password));
-            if let Err(error) = self.persist_state_locked(&state) {
-                warn!(error = %error, "无法持久化管理密码 Argon2id 迁移");
+            let migrated = tokio::task::spawn_blocking(move || hash_admin_password(&password))
+                .await
+                .ok();
+            if let Some(migrated) = migrated {
+                let mut state = self.state.lock().await;
+                if state
+                    .admin_password_hash
+                    .as_ref()
+                    .is_some_and(|current| current.algorithm.is_none())
+                {
+                    state.admin_password_hash = Some(migrated);
+                    if let Err(error) = self.persist_state_locked(&state) {
+                        warn!(error = %error, "无法持久化管理密码 Argon2id 迁移");
+                    }
+                }
+            } else {
+                warn!("无法在工作线程中生成管理密码 Argon2id 迁移");
             }
         }
         valid
@@ -1366,20 +1398,24 @@ impl Relay {
         fallback_password: Option<&str>,
         admin_token: &str,
     ) -> AdminActionOutcome {
-        let mut state = self.state.lock().await;
-        let valid = state
-            .admin_password_hash
-            .as_ref()
-            .is_some_and(|stored| verify_admin_password(current_password, stored))
-            || (state.admin_password_hash.is_none()
-                && fallback_password.is_some_and(|configured| {
-                    constant_time_bytes_eq(current_password.as_bytes(), configured.as_bytes())
-                }));
+        let stored = self.state.lock().await.admin_password_hash.clone();
+        let fallback = fallback_password.map(str::to_owned);
+        let current = current_password.to_owned();
+        let valid = if let Some(stored) = stored.clone() {
+            tokio::task::spawn_blocking(move || verify_admin_password(&current, &stored))
+                .await
+                .unwrap_or(false)
+        } else {
+            fallback.is_some_and(|configured| {
+                constant_time_bytes_eq(current_password.as_bytes(), configured.as_bytes())
+            })
+        };
         if !valid
             || self
                 .validate_admin_password(current_password, admin_token)
                 .is_err()
         {
+            let mut state = self.state.lock().await;
             append_audit(
                 &mut state,
                 "admin_password_change",
@@ -1396,6 +1432,7 @@ impl Relay {
             };
         }
         if let Err(error) = self.validate_admin_password(new_password, admin_token) {
+            let mut state = self.state.lock().await;
             append_audit(
                 &mut state,
                 "admin_password_change",
@@ -1411,7 +1448,18 @@ impl Relay {
                 message: error.to_owned(),
             };
         }
-        state.admin_password_hash = Some(hash_admin_password(new_password));
+        let new_password_owned = new_password.to_owned();
+        let Ok(new_hash) =
+            tokio::task::spawn_blocking(move || hash_admin_password(&new_password_owned)).await
+        else {
+            return AdminActionOutcome {
+                success: false,
+                changed: false,
+                message: "密码修改失败，无法生成安全密码哈希".to_owned(),
+            };
+        };
+        let mut state = self.state.lock().await;
+        state.admin_password_hash = Some(new_hash);
         append_audit(
             &mut state,
             "admin_password_change",
@@ -1482,7 +1530,7 @@ impl Relay {
 
         let result = match hello {
             WireMessage::Hello(ClientHello::Agent(hello)) => {
-                self.handle_agent(hello, sender, connection_closed, &mut reader)
+                self.handle_agent(hello, sender, connection_closed, &mut reader, peer)
                     .await
             }
             WireMessage::Hello(ClientHello::Controller(hello)) => {
@@ -1514,6 +1562,7 @@ impl Relay {
         sender: Sender,
         connection_closed: Arc<Notify>,
         reader: &mut R,
+        peer: Option<IpAddr>,
     ) -> anyhow::Result<()>
     where
         R: AsyncRead + Unpin,
@@ -1525,6 +1574,18 @@ impl Relay {
             !remoteops_protocol::supports_protocol_version(hello.protocol_version)
         } {
             bail!("Agent 协议版本不兼容：{}", hello.protocol_version);
+        }
+        if hello.resume_token.is_none()
+            && hello.managed_enrollment.is_none()
+            && let Some(peer_ip) = peer
+            && !self.allow_new_agent_registration(peer_ip).await
+        {
+            let _ = sender.send(WireMessage::Error {
+                code: "agent_registration_rate_limited".to_owned(),
+                message: "新建 Agent 注册过于频繁，请稍后重试".to_owned(),
+                request_id: None,
+            });
+            bail!("来源 {peer_ip} 的新建 Agent 注册触发速率限制");
         }
         let agent_id = hello.agent_instance_id;
         let central_tools = hello.protocol_version >= 19;
@@ -1547,7 +1608,9 @@ impl Relay {
                     warn!(agent_instance_id = %agent_id, "Agent 写连接已关闭或消费过慢");
                     break;
                 }
-                result = read_frame::<WireMessage, _>(reader) => result,
+                result = time::timeout(AGENT_READ_IDLE_TIMEOUT, read_frame::<WireMessage, _>(reader)) => {
+                    result.context("Agent 连接空闲超时")?
+                },
             };
             match message {
                 Ok(WireMessage::AgentWelcomeAck(ack))
@@ -2011,6 +2074,35 @@ impl Relay {
 
     pub(crate) fn human_authorization_changed(&self) {
         self.human_changes.send_replace(());
+    }
+
+    async fn allow_new_agent_registration(&self, peer: IpAddr) -> bool {
+        let now = time::Instant::now();
+        let mut limits = self.agent_registration_limits.lock().await;
+        limits.retain(|_, timestamps| {
+            while timestamps
+                .front()
+                .is_some_and(|ts| now.saturating_duration_since(*ts) >= AGENT_REGISTRATION_WINDOW)
+            {
+                let _ = timestamps.pop_front();
+            }
+            !timestamps.is_empty()
+        });
+        if !limits.contains_key(&peer)
+            && limits.len() >= MAX_AGENT_REGISTRATION_LIMIT_PEERS
+            && let Some(oldest) = limits
+                .iter()
+                .min_by_key(|(_, timestamps)| timestamps.back().copied())
+                .map(|(ip, _)| *ip)
+        {
+            limits.remove(&oldest);
+        }
+        let timestamps = limits.entry(peer).or_default();
+        if timestamps.len() >= MAX_NEW_AGENT_REGISTRATIONS_PER_IP_PER_MINUTE {
+            return false;
+        }
+        timestamps.push_back(now);
+        true
     }
 
     async fn wait_human_expiry(
@@ -2625,6 +2717,7 @@ impl Relay {
                     message: "Agent 已建立更新的传输连接".into(),
                     request_id: None,
                 });
+                previous_sender.slow_consumer.notify_one();
             }
             return Ok(AgentRegistration {
                 welcome,
@@ -4456,6 +4549,41 @@ impl Relay {
                 .approvals
                 .retain(|_, approval| approval.expires_at > now);
             let reclaimed_tests = reclaim_expired_test_codes(&mut state, now);
+            // 未完成恢复令牌交接的连接只保留很短时间，避免占用在线槽位和注册配额。
+            let pending_ids = state
+                .agents
+                .iter()
+                .filter(|(_, agent)| {
+                    !agent.ready && now - agent.last_seen >= AGENT_WELCOME_ACK_TIMEOUT
+                })
+                .map(|(agent_id, _)| *agent_id)
+                .collect::<Vec<_>>();
+            let mut removed_unconfirmed = false;
+            for agent_id in pending_ids {
+                let discard_unconfirmed = state.agents.get(&agent_id).is_some_and(|agent| {
+                    agent.resume_token.is_none()
+                        && !agent.ever_paired
+                        && !state.session_bindings.contains_key(&agent.session_id)
+                });
+                if discard_unconfirmed {
+                    if let Some(mut agent) = state.agents.remove(&agent_id) {
+                        if let Some(sender) = agent.sender.take() {
+                            sender.slow_consumer.notify_one();
+                        }
+                        remove_pairing_index(&mut state, agent.lease.pairing_code.as_ref());
+                        removed_unconfirmed = true;
+                        info!(
+                            agent_instance_id = %agent_id,
+                            "已回收超时未确认恢复令牌的新建 Agent 注册"
+                        );
+                    }
+                } else if let Some(agent) = state.agents.get_mut(&agent_id) {
+                    if let Some(sender) = agent.sender.take() {
+                        sender.slow_consumer.notify_one();
+                    }
+                    agent.pending_resume = None;
+                }
+            }
             let expired_ids: Vec<_> = state
                 .agents
                 .iter()
@@ -4466,7 +4594,9 @@ impl Relay {
             let mut failures = Vec::new();
             for agent_id in expired_ids {
                 let Some((session_id, mut update)) = state.agents.get_mut(&agent_id).map(|agent| {
-                    agent.sender = None;
+                    if let Some(sender) = agent.sender.take() {
+                        sender.slow_consumer.notify_one();
+                    }
                     agent.ready = false;
                     agent.lease_expired = true;
                     (
@@ -4534,7 +4664,7 @@ impl Relay {
                     info!(agent_instance_id = %agent_id, "已回收长期过期且未配对的 Agent 身份");
                 }
             }
-            if (removed_any || reclaimed_tests)
+            if (removed_any || removed_unconfirmed || reclaimed_tests)
                 && let Err(error) = self.persist_state_locked(&state)
             {
                 warn!(error = %error, "Relay 无法持久化租约清理结果");

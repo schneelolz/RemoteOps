@@ -1440,9 +1440,19 @@ impl RelayClient {
                 None,
                 None,
             )
-            .await?;
-        self.release_session_request(session_id).await?;
-        Ok(result)
+            .await;
+        let release = self.release_session_request(session_id).await;
+        match result {
+            Ok(result) => {
+                release?;
+                Ok(result)
+            }
+            Err(error) => {
+                // Agent 离线时 CloseConnection 会先失败，但 Relay 仍应收到释放请求。
+                let _ = release;
+                Err(error)
+            }
+        }
     }
 
     /// 仅解除发起方的临时配对，保留其他角色的终端和串口。

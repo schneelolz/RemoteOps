@@ -61,8 +61,17 @@ jobs:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - run: cargo test --workspace --locked -- --test-threads=1
+      - name: Prepare verified Plink
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'plink.exe'
+          Invoke-WebRequest -Uri 'https://the.earth.li/~sgtatham/putty/0.83/w64/plink.exe' -OutFile $path
+          $hash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($hash -cne '50479953865b30775056441b10fdcb984126ba4f98af4f64756902a807b453e7') {
+            throw "Downloaded Plink SHA-256 mismatch: $hash"
+          }
       - shell: pwsh
-        run: ./scripts/Build-Release.ps1 -SkipLinux
+        run: ./scripts/Build-Release.ps1 -SkipLinux -PlinkSourcePath (Join-Path $env:RUNNER_TEMP 'plink.exe')
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows-release
@@ -81,6 +90,9 @@ jobs:
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - name: Build Linux Agent package
         run: bash scripts/Build-LinuxAgent.sh release/linux-agent
+      - name: Check Linux Agent release artifacts
+        shell: pwsh
+        run: ./scripts/Test-ReleaseArtifacts.ps1 -ArtifactRoot ./release/linux-agent -RequireLegalFiles
       - name: Build Linux Relay
         run: |
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/remoteops --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME=/user"
@@ -112,7 +124,9 @@ jobs:
       - name: Test MCP on macOS host
         run: |
           cargo test -p remoteops-controller-mcp --locked
-          bash -n deploy/controller-mcp/macos/*.sh scripts/Build-MacosMcp.sh
+          for script in deploy/controller-mcp/macos/*.sh scripts/Build-MacosMcp.sh; do
+            bash -n "$script" || exit 1
+          done
       - name: Build Apple Silicon MCP package
         run: bash ./scripts/Build-MacosMcp.sh ./release/macos-arm64
       - name: Check macOS release artifacts
@@ -148,5 +162,5 @@ jobs:
       - uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
         with:
           generate_release_notes: true
-          prerelease: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
           files: ${{ runner.temp }}/remoteops-release-assets/*

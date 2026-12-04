@@ -112,6 +112,8 @@ const MAX_FILE_UPLOAD_SESSIONS: usize = 8;
 const MAX_FILE_UPLOAD_SESSIONS_PER_SESSION: usize = 4;
 const AGENT_CONFIG_FILE_NAME: &str = "agent-config.json";
 const DEFAULT_RETRY_SECONDS: u64 = 3;
+const AGENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const AGENT_FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -1055,6 +1057,8 @@ struct FileUploadRuntime {
 
 #[derive(Clone)]
 struct RequestRuntimeState {
+    /// 当前 Agent 握手声明的协议版本，用于凭据 AAD。
+    protocol_version: u16,
     // 当前配对的最近一次已知桌面结束原因。
     desktop_close: Option<remoteops_domain::DesktopCloseReport>,
     // 此请求经 Relay 认证的绑定，资源按此归属独立释放。
@@ -1357,7 +1361,13 @@ pub async fn run_agent(
     shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()> {
     let permission_control = AgentPermissionControl::from_config(&config);
-    run_agent_with_permission_control(config, event_sender, shutdown, permission_control).await
+    Box::pin(run_agent_with_permission_control(
+        config,
+        event_sender,
+        shutdown,
+        permission_control,
+    ))
+    .await
 }
 
 /// 使用表现层提供的动态本地权限控制器运行 Agent。
@@ -1631,7 +1641,12 @@ async fn run_agent_with_event_sink(
         emit_agent_event(event_sender.as_ref(), AgentEvent::Connecting);
         let tls_started = Instant::now();
         let connect = tokio::select! {
-            result = connect_tls(&config.relay, &config.server_name, client_config.clone()) => result,
+            result = timeout(AGENT_HANDSHAKE_TIMEOUT, connect_tls(&config.relay, &config.server_name, client_config.clone())) => {
+                match result {
+                    Ok(inner) => inner.map_err(anyhow::Error::from),
+                    Err(_) => Err(anyhow!("连接 Relay 超时")),
+                }
+            },
             () = wait_for_shutdown(&mut shutdown) => break,
         };
         let stream = match connect {
@@ -1664,7 +1679,7 @@ async fn run_agent_with_event_sink(
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
-        match run_connection(
+        match Box::pin(run_connection(
             stream,
             agent_instance_id,
             boot_id,
@@ -1702,7 +1717,7 @@ async fn run_agent_with_event_sink(
             permission_control.subscribe(),
             event_sender.as_ref(),
             connection_shutdown,
-        )
+        ))
         .await
         {
             Ok(()) => break,
@@ -1794,17 +1809,18 @@ where
     };
     let tcp_enabled = capabilities.contains(Capability::TcpForward);
     let test_pairing = test_key_fingerprint.is_some();
+    let protocol_version = if pairing_mode == remoteops_protocol::PairingMode::LongPerBoot
+        || boundary.host_business.is_some()
+    {
+        22
+    } else if test_pairing {
+        remoteops_protocol::TEST_PAIRING_AGENT_PROTOCOL_VERSION
+    } else {
+        PROTOCOL_VERSION
+    };
     let hello = WireMessage::Hello(ClientHello::Agent(AgentHello {
         test_key_fingerprint,
-        protocol_version: if pairing_mode == remoteops_protocol::PairingMode::LongPerBoot
-            || boundary.host_business.is_some()
-        {
-            22
-        } else if test_pairing {
-            remoteops_protocol::TEST_PAIRING_AGENT_PROTOCOL_VERSION
-        } else {
-            PROTOCOL_VERSION
-        },
+        protocol_version,
         agent_instance_id,
         boot_id,
         target_context: Some(runtime_target_context(&boundary, device.as_ref())),
@@ -1823,7 +1839,12 @@ where
     }));
     let registration_started = Instant::now();
     write_frame(&mut stream, &hello).await?;
-    let response = read_frame::<WireMessage, _>(&mut stream).await;
+    let response = timeout(
+        AGENT_HANDSHAKE_TIMEOUT,
+        read_frame::<WireMessage, _>(&mut stream),
+    )
+    .await
+    .context("等待 Relay 握手响应超时")?;
     let response = if test_pairing {
         response.context("Relay 未确认测试控制码，请核对 Relay 是否支持该功能")?
     } else {
@@ -1946,7 +1967,7 @@ where
         operation_log::LogObserver::with_sink(event_sender.cloned()).with_epoch(epoch),
     ));
     let writer_logs = log_observer.clone();
-    let writer_task = tokio::spawn(async move {
+    let mut writer_task = tokio::spawn(async move {
         loop {
             let message = tokio::select! {
                 Some(message) = receiver.recv() => message,
@@ -2059,6 +2080,9 @@ where
                     &local_permission_policy,
                 );
                 continue;
+            },
+            _ = &mut writer_task => {
+                break Some(anyhow!("Agent 写通道已关闭"));
             },
             () = wait_for_shutdown(&mut shutdown) => None,
         };
@@ -2581,6 +2605,7 @@ where
                 )
                 .then(FileCommitControl::default);
                 let runtime_state = RequestRuntimeState {
+                    protocol_version,
                     #[cfg(all(windows, feature = "desktop-pilot"))]
                     desktop_close: desktop.last_close(request.session_id),
                     #[cfg(not(all(windows, feature = "desktop-pilot")))]
@@ -2717,7 +2742,13 @@ where
 async fn read_agent_frame<R: AsyncRead + Unpin>(
     mut reader: R,
 ) -> (R, Result<WireMessage, remoteops_protocol::FrameError>) {
-    let message = read_frame(&mut reader).await;
+    let message = match timeout(AGENT_FRAME_IDLE_TIMEOUT, read_frame(&mut reader)).await {
+        Ok(message) => message,
+        Err(_) => Err(remoteops_protocol::FrameError::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "Agent 连接空闲超时",
+        ))),
+    };
     (reader, message)
 }
 
@@ -4382,7 +4413,7 @@ async fn decrypt_ssh_password(
         used.insert(payload.envelope_id);
     }
     let context = CredentialEncryptionContext {
-        protocol_version: PROTOCOL_VERSION,
+        protocol_version: runtime_state.protocol_version,
         agent_instance_id,
         session_id: request.session_id,
         envelope_id: payload.envelope_id,
@@ -4391,17 +4422,20 @@ async fn decrypt_ssh_password(
         username: username.trim().to_owned(),
         command_sha256: sha256_bytes(command.as_bytes()),
     };
-    if let Ok(password) = open_credential(credential_encryption, &context, &payload) {
-        Ok(Some(password))
-    } else {
-        let legacy = CredentialEncryptionContext {
-            protocol_version: 19,
-            ..context
+    let mut versions = vec![runtime_state.protocol_version, PROTOCOL_VERSION, 19];
+    versions.dedup();
+    let mut last_error = None;
+    for protocol_version in versions {
+        let attempt = CredentialEncryptionContext {
+            protocol_version,
+            ..context.clone()
         };
-        open_credential(credential_encryption, &legacy, &payload)
-            .map(Some)
-            .map_err(anyhow::Error::from)
+        match open_credential(credential_encryption, &attempt, &payload) {
+            Ok(password) => return Ok(Some(password)),
+            Err(error) => last_error = Some(error),
+        }
     }
+    Err(last_error.expect("凭据解密至少应执行一次").into())
 }
 
 fn set_structured_inventory_response(
@@ -5551,7 +5585,13 @@ where
         }),
     )
     .await?;
-    match read_frame::<WireMessage, _>(stream).await? {
+    match timeout(
+        AGENT_HANDSHAKE_TIMEOUT,
+        read_frame::<WireMessage, _>(stream),
+    )
+    .await
+    .context("等待 Relay 恢复令牌确认超时")??
+    {
         WireMessage::AgentResumeCommitted(committed)
             if committed.connection_generation == welcome.connection_generation =>
         {
@@ -5897,6 +5937,7 @@ mod tests {
         };
         let (sender, _receiver) = mpsc::unbounded_channel();
         let runtime_state = RequestRuntimeState {
+            protocol_version: PROTOCOL_VERSION,
             desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
@@ -6407,7 +6448,7 @@ mod tests {
                 .unwrap();
         let boundary = Arc::new(boundary);
         let connection_task = tokio::spawn(async move {
-            run_connection(
+            Box::pin(run_connection(
                 agent_stream,
                 agent_instance_id,
                 boot_id,
@@ -6438,7 +6479,7 @@ mod tests {
                 watch::channel(PermissionMode::FullAccess).1,
                 Some(&AgentEventSink::Legacy(log_sender)),
                 shutdown_receiver,
-            )
+            ))
             .await
         });
 
@@ -6714,6 +6755,7 @@ mod tests {
         };
 
         let runtime_state = RequestRuntimeState {
+            protocol_version: PROTOCOL_VERSION,
             desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
@@ -7803,6 +7845,7 @@ mod tests {
         shell_sessions: Arc<Mutex<BTreeMap<ShellId, ShellRuntime>>>,
     ) -> RequestRuntimeState {
         RequestRuntimeState {
+            protocol_version: PROTOCOL_VERSION,
             desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
@@ -8554,6 +8597,7 @@ mod tests {
         let device = SystemDevice::with_transfer_root(&transfer_root).expect("应创建交换目录");
         let ssh_provider = RecordingSshProvider::default();
         let runtime_state = RequestRuntimeState {
+            protocol_version: PROTOCOL_VERSION,
             desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
@@ -8637,7 +8681,7 @@ mod tests {
         };
         let envelope_id = RequestId::new();
         let context = CredentialEncryptionContext {
-            protocol_version: PROTOCOL_VERSION,
+            protocol_version: 22,
             agent_instance_id,
             session_id,
             envelope_id,
@@ -8665,6 +8709,7 @@ mod tests {
             ),
         };
         let runtime_state = RequestRuntimeState {
+            protocol_version: 22,
             desktop_close: None,
             binding_token: String::new(),
             log_observer: None,
@@ -8841,6 +8886,7 @@ mod tests {
                 .await
                 .insert(serial_id, runtime.clone());
             let state = RequestRuntimeState {
+                protocol_version: PROTOCOL_VERSION,
                 desktop_close: None,
                 binding_token: String::new(),
                 log_observer: Some(observer),

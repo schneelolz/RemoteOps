@@ -65,6 +65,7 @@ impl Desktop {
 
     #[allow(
         clippy::too_many_arguments,
+        clippy::too_many_lines,
         reason = "会话身份、媒体数据与释放信号属于不同通道"
     )]
     pub fn start(
@@ -175,7 +176,7 @@ impl Desktop {
                                 let mut fallback=false;
                                 if rtc.is_some() {
                                     for _ in 0..8 {
-                                        match rtc.as_ref().and_then(|worker|worker.poll()) {
+                                        match rtc.as_ref().and_then(remoteops_desktop_media::minirtc::Peer::poll) {
                                             Some(Event::Ready)=>{},
                                             Some(Event::CrossDeskRoute(relayed))=>{
                                                 if !request_crossdesk {fallback=true;break;}
@@ -223,7 +224,7 @@ impl Desktop {
                         _=heartbeat.tick()=>{
                             if !client.supports_desktop(){bail!("Relay 控制连接已断开")}
                             if last.elapsed()>=LEASE{bail!("Agent 桌面心跳超时")}
-                            if media.as_ref().is_some_and(|t| t.is_finished()) {
+                            if media.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
                                 media.take().unwrap().await.context("视频接收任务已中止")?.context("中继视频连接已关闭")?;
                                 bail!("中继视频连接已结束")
                             }
@@ -278,7 +279,7 @@ impl Desktop {
                                 Action::Heartbeat=>{
                                     last=Instant::now();
                                     #[cfg(windows)]
-                                    if request_crossdesk && let Some(worker)=&rtc {worker.heartbeat();}
+                                    if request_crossdesk && let Some(worker)=&rtc {let _ = worker.heartbeat();}
                                 },
                                 Action::Attach(ticket) if media.is_none()=>{
                                     let client=client.clone(); let mut pictures=direct::Pictures::new(video.clone(),stream,false,peer.route.clone());
@@ -292,9 +293,10 @@ impl Desktop {
                                 }
                                 #[cfg(windows)]
                                 Action::CrossDeskGrant(ticket) if request_crossdesk && rtc_deadline.is_some() && rtc.is_none() => {
-                                    match remoteops_desktop_media::minirtc::Peer::start_crossdesk(false,&ticket) {
-                                        Ok(worker)=>rtc=Some(worker),
-                                        Err(_)=>{rtc_deadline=None;send(Action::CrossDeskStop).await?;route_status("TCP 中继 · CrossDesk 组件校验或启动失败")?;}
+                                    if let Ok(worker) = remoteops_desktop_media::minirtc::Peer::start_crossdesk(false,&ticket) {
+                                        rtc=Some(worker);
+                                    } else {
+                                        rtc_deadline=None;send(Action::CrossDeskStop).await?;route_status("TCP 中继 · CrossDesk 组件校验或启动失败")?;
                                     }
                                 }
                                 #[cfg(windows)]
@@ -306,9 +308,10 @@ impl Desktop {
                                 }
                                 #[cfg(windows)]
                                 Action::RtcGranted(grant) if request_rtc && rtc_deadline.is_some() && rtc.is_none() => {
-                                    match remoteops_desktop_media::minirtc::Peer::start(false,&stream.to_string(),&grant) {
-                                        Ok(worker)=>rtc=Some(worker),
-                                        Err(_)=>{ rtc_deadline=None; send(Action::RtcStop).await?; route_status("TCP 中继 · MiniRTC 组件校验或启动失败")?; }
+                                    if let Ok(worker) = remoteops_desktop_media::minirtc::Peer::start(false,&stream.to_string(),&grant) {
+                                        rtc=Some(worker);
+                                    } else {
+                                        rtc_deadline=None; send(Action::RtcStop).await?; route_status("TCP 中继 · MiniRTC 组件校验或启动失败")?;
                                     }
                                 }
                                 #[cfg(windows)]
@@ -472,9 +475,9 @@ impl Desktop {
         Self {
             session,
             view,
+            stop,
             commands,
             picture,
-            stop,
             work,
         }
     }

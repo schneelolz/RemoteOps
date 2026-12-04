@@ -51,7 +51,7 @@ impl<'a> PowerShellQuery<'a> {
 fn is_simple_powershell_invocation(command: &str) -> bool {
     if command
         .chars()
-        .any(|character| matches!(character, '\u{2018}'..='\u{201f}'))
+        .any(|character| matches!(character, '\u{2018}'..='\u{201f}' | '\u{2013}'..='\u{2015}'))
     {
         return false;
     }
@@ -85,22 +85,65 @@ fn is_simple_powershell_invocation(command: &str) -> bool {
     }
 
     !command.split_whitespace().any(|argument| {
+        if !argument.starts_with('-') {
+            return false;
+        }
         let parameter = argument
             .split_once(':')
             .map_or(argument, |(name, _)| name)
+            .trim_start_matches('-')
             .to_ascii_lowercase();
-        matches!(
-            parameter.as_str(),
-            "-outvariable"
-                | "-ov"
-                | "-errorvariable"
-                | "-ev"
-                | "-warningvariable"
-                | "-wv"
-                | "-informationvariable"
-                | "-iv"
-                | "-pipelinevariable"
-                | "-pv"
-        )
+        is_side_effect_common_parameter(&parameter)
     })
+}
+
+fn is_side_effect_common_parameter(parameter: &str) -> bool {
+    if matches!(parameter, "ov" | "ev" | "wv" | "iv" | "pv") {
+        return true;
+    }
+    [
+        ("outvariable", 4),
+        ("errorvariable", 6),
+        ("warningvariable", 8),
+        ("informationvariable", 12),
+        ("pipelinevariable", 2),
+    ]
+    .into_iter()
+    .any(|(full_name, min_prefix_len)| {
+        parameter.len() >= min_prefix_len && full_name.starts_with(parameter)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::PowerShellQuery;
+
+    #[test]
+    fn rejects_unicode_dashes_and_side_effect_parameter_prefixes() {
+        for command in [
+            "Get-Process –Name explorer",
+            "Get-Process —Name explorer",
+            "Get-Process ―Name explorer",
+            "Get-Process -ov result",
+            "Get-Process -OutVar result",
+            "Get-Process -OutV:result",
+            "Get-Process -ErrorVar err",
+            "Get-Process -WarningVar warn",
+            "Get-Process -InformationVar info",
+            "Get-Process -PipelineVar pipe",
+            "Get-Process -pi pipe",
+            "Get-Process -pv pipe",
+        ] {
+            assert!(PowerShellQuery::parse(command).is_none(), "{command}");
+        }
+        for command in [
+            "Get-Process -Name explorer",
+            "Get-Process -ErrorAction SilentlyContinue",
+            "Get-Process -OutBuffer 10",
+            "Get-Service -Name EventLog",
+            "Get-ChildItem -Path C:\\Windows",
+        ] {
+            assert!(PowerShellQuery::parse(command).is_some(), "{command}");
+        }
+    }
 }

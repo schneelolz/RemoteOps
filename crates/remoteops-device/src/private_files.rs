@@ -5,6 +5,8 @@ use super::DeviceError;
 use std::os::windows::io::FromRawHandle;
 use std::path::Path;
 #[cfg(windows)]
+use std::path::PathBuf;
+#[cfg(windows)]
 use windows::{
     Win32::{
         Foundation::{CloseHandle, GENERIC_WRITE, HANDLE, HLOCAL, LocalFree},
@@ -34,6 +36,7 @@ pub(super) fn protect_directory(path: &Path) -> Result<(), DeviceError> {
             .encode_utf16()
             .chain(Some(0))
             .collect();
+        let path = windows_long_path(path);
         let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut descriptor = PSECURITY_DESCRIPTOR::default();
         // SDDL 只包含系统生成的 SID，缓冲直到系统调用结束保持有效。
@@ -122,6 +125,7 @@ pub(super) fn create_private_file(path: &Path, sid: &str) -> Result<std::fs::Fil
         .encode_utf16()
         .chain(Some(0))
         .collect();
+    let path = windows_long_path(path);
     let name: Vec<_> = path.as_os_str().encode_wide().chain(Some(0)).collect();
     let mut descriptor = PSECURITY_DESCRIPTOR::default();
     // SDDL 缓冲以 NUL 终止且贯穿调用；返回描述符由 LocalFree 释放。
@@ -153,7 +157,44 @@ pub(super) fn create_private_file(path: &Path, sid: &str) -> Result<std::fs::Fil
         )
     };
     unsafe { LocalFree(Some(HLOCAL(descriptor.0))) };
-    let handle = handle.map_err(|_| DeviceError::Operation("无法创建私有文件".to_owned()))?;
+    let handle = handle.map_err(|error| {
+        DeviceError::Operation(format!("无法创建私有文件（{}）：{error}", path.display()))
+    })?;
     // 成功的独占所有权句柄移交 File，之后只由 File 关闭一次。
     Ok(unsafe { std::fs::File::from_raw_handle(handle.0) })
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_long_path(path: &Path) -> PathBuf {
+    let normalized = std::path::absolute(path).unwrap_or_else(|_| path.to_owned());
+    let Some(text) = normalized.to_str() else {
+        return normalized;
+    };
+    if text.starts_with(r"\\?\") || !normalized.is_absolute() {
+        return normalized;
+    }
+    let text = text.replace('/', "\\");
+    if let Some(unc) = text.strip_prefix(r"\\") {
+        PathBuf::from(format!(r"\\?\UNC\{unc}"))
+    } else {
+        PathBuf::from(format!(r"\\?\{text}"))
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::windows_long_path;
+    use std::path::Path;
+
+    #[test]
+    fn windows_long_path_normalizes_separators_and_adds_extended_prefix() {
+        let normal = windows_long_path(Path::new(r"C:/Temp/remoteops/../nested/file.part"));
+        assert_eq!(normal, Path::new(r"\\?\C:\Temp\nested\file.part"));
+
+        let unc = windows_long_path(Path::new(r"\\server\share\dir\file.part"));
+        assert_eq!(unc, Path::new(r"\\?\UNC\server\share\dir\file.part"));
+
+        let already = windows_long_path(Path::new(r"\\?\C:\Temp\file.part"));
+        assert_eq!(already, Path::new(r"\\?\C:\Temp\file.part"));
+    }
 }

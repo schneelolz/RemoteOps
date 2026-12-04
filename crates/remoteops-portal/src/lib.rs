@@ -394,6 +394,10 @@ impl PortalStore {
         match asset.agent_id {
             Some(existing) if existing != agent_id => return Err(PortalError::Conflict),
             None => {
+                // 仅在首次写入绑定身份时要求目标与主体无待同步管理变更，
+                // 避免在待迁移/ACL 同步窗口内阻断已绑定 Agent 的只读身份复核。
+                admin::require_target_ready(&tx, target_id)?;
+                admin::require_principal_ready(&tx, asset.principal_id)?;
                 let owner = principal(&tx, asset.principal_id)?;
                 check_acl(&owner, &asset.asset_id)?;
                 if find_agent(&tx, agent_id)?.is_some() {

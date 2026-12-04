@@ -2049,14 +2049,10 @@ impl RemoteOpsMcp {
             )
             .await
             .map_err(|error| elicitation_unavailable_error(&error.to_string()))?;
-        Ok(elicitation_accepted(&response.action)
-            && (!full_session
-                || response
-                    .content
-                    .as_ref()
-                    .and_then(|v| v.get("confirmed"))
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)))
+        Ok(elicitation_confirmed(
+            &response.action,
+            response.content.as_ref(),
+        ))
     }
 
     async fn confirm_large_transfer(
@@ -4064,7 +4060,7 @@ impl RemoteOpsMcp {
             .client
             .close_connection(&session_id.to_string())
             .await
-            .map_err(application_error)?;
+            .map_err(application_error);
         self.shells
             .lock()
             .await
@@ -4073,7 +4069,7 @@ impl RemoteOpsMcp {
         self.report_current_control_modes().await;
         self.clear_cached_ssh_credentials_for_session(session_id)
             .await;
-        Ok(Json(action_output(session_id, result)))
+        result.map(|result| Json(action_output(session_id, result)))
     }
 
     /// 显式只读观察前后刷新同一目标，避免恢复后的能力继续停留在旧缓存。
@@ -5015,6 +5011,14 @@ mod visual_target_tests {
 
 fn elicitation_accepted(action: &ElicitationAction) -> bool {
     matches!(action, ElicitationAction::Accept)
+}
+
+fn elicitation_confirmed(action: &ElicitationAction, content: Option<&serde_json::Value>) -> bool {
+    elicitation_accepted(action)
+        && content
+            .and_then(|value| value.get("confirmed"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true)
 }
 
 fn elicitation_unavailable_error(error: &str) -> String {
@@ -6037,6 +6041,25 @@ mod tests {
         assert!(elicitation_accepted(&ElicitationAction::Accept));
         assert!(!elicitation_accepted(&ElicitationAction::Decline));
         assert!(!elicitation_accepted(&ElicitationAction::Cancel));
+    }
+
+    #[test]
+    fn one_time_confirmation_requires_true_boolean() {
+        let declined = serde_json::json!({"confirmed": false});
+        let accepted = serde_json::json!({"confirmed": true});
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&declined)
+        ));
+        assert!(elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&accepted)
+        ));
+        assert!(!elicitation_confirmed(&ElicitationAction::Accept, None));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Decline,
+            Some(&accepted)
+        ));
     }
 
     #[test]

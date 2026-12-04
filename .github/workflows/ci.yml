@@ -4,12 +4,10 @@ on:
   push:
     branches: [main, codex/public-product-separation]
     paths-ignore:
-      - '**/*.md'
       - 'docs/**'
       - 'assets/**'
   pull_request:
     paths-ignore:
-      - '**/*.md'
       - 'docs/**'
       - 'assets/**'
   workflow_dispatch:
@@ -27,6 +25,22 @@ jobs:
       - name: Test release artifact gate
         shell: pwsh
         run: ./scripts/Test-ReleaseArtifactGate.ps1
+      - name: Install Node dependencies for production frontends and schema tests
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 22
+      - name: Build and test relay-admin
+        run: |
+          npm ci --ignore-scripts --prefix relay-admin
+          npm run build --prefix relay-admin
+          npm test --prefix relay-admin
+      - name: Test standalone RemoteOps Skill
+        shell: pwsh
+        run: |
+          $skillOut = Join-Path $env:RUNNER_TEMP 'remoteops-skill-ci'
+          $result = ./scripts/Build-RemoteOpsSkill.ps1 -OutputRoot $skillOut
+          python3 scripts/Test-RemoteOpsSkill.py --package $result.PackageDirectory --python-only
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Install Linux dependencies
         run: sudo apt-get update && sudo apt-get install --no-install-recommends -y pkg-config libudev-dev libxkbcommon-dev
       - uses: dtolnay/rust-toolchain@4360b52568e2003a75bf9bc1d59f33a8e3fc893c # stable
@@ -40,6 +54,11 @@ jobs:
       - run: cargo check --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - name: Test MCP tool schema contract
+        run: |
+          cargo build --locked -p remoteops-controller-mcp
+          npm ci --ignore-scripts --prefix tests/mcp-tool-schemas
+          npm test --prefix tests/mcp-tool-schemas
       - name: Test isolated macOS and Windows setup installer flows
         run: python3 scripts/Test-McpSetupInstallers.py --platform all
       - name: Test permission lifecycle on isolated loopback Relay

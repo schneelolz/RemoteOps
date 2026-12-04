@@ -31,12 +31,34 @@ where
     T: DeserializeOwned,
     R: AsyncRead + Unpin,
 {
+    read_frame_with_limit(reader, MAX_FRAME_SIZE).await
+}
+
+/// 读取一个带自定义大小上限的协议帧。
+///
+/// 读取正文时使用固定大小的临时缓冲区，避免按对端声明长度一次性申请内存。
+///
+/// # Errors
+///
+/// 当底层流读取失败、帧超过限制或 JSON 无法解码时返回错误。
+pub async fn read_frame_with_limit<T, R>(reader: &mut R, max_size: usize) -> Result<T, FrameError>
+where
+    T: DeserializeOwned,
+    R: AsyncRead + Unpin,
+{
     let length = reader.read_u32().await? as usize;
-    if length > MAX_FRAME_SIZE {
+    if length > max_size || length > MAX_FRAME_SIZE {
         return Err(FrameError::FrameTooLarge(length));
     }
-    let mut buffer = vec![0_u8; length];
-    reader.read_exact(&mut buffer).await?;
+    let mut buffer = Vec::with_capacity(length.min(64 * 1024));
+    let mut limited = reader.take(length as u64);
+    limited.read_to_end(&mut buffer).await?;
+    if buffer.len() != length {
+        return Err(FrameError::Io(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "协议帧正文提前结束",
+        )));
+    }
     Ok(serde_json::from_slice(&buffer)?)
 }
 
@@ -64,7 +86,7 @@ where
 #[cfg(test)]
 mod tests {
     use remoteops_domain::{AgentInstanceId, ControllerInstanceId, ControllerOwnerId};
-    use tokio::io::duplex;
+    use tokio::io::{AsyncWriteExt, duplex};
 
     use crate::{
         AgentHello, ClientHello, ControllerHello, ControllerKind, PROTOCOL_VERSION, WireMessage,
@@ -95,6 +117,14 @@ mod tests {
         writer.await.expect("写入任务不应失败");
 
         assert_eq!(decoded, expected);
+    }
+
+    #[tokio::test]
+    async fn bounded_frame_reader_rejects_large_length_before_body_read() {
+        let (mut writer, mut reader) = duplex(64);
+        writer.write_u32(1024).await.expect("长度前缀应写入");
+        let result = read_frame_with_limit::<serde_json::Value, _>(&mut reader, 64).await;
+        assert!(matches!(result, Err(FrameError::FrameTooLarge(1024))));
     }
 
     #[test]

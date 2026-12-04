@@ -172,7 +172,7 @@ async fn verify_paired_desktop(native: bool) {
         let mut bytes = serde_json::to_vec(&serde_json::json!({"host":host_ticket,"viewer":viewer_ticket})).unwrap();
         bytes.push(b'\n');
         input.write_all(&bytes).await.unwrap();
-        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let end = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
         let mut stage = 0;
         let controller_message = |enabled, epoch| Action::Control { enabled, epoch };
         loop {

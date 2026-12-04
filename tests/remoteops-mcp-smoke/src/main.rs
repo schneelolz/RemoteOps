@@ -1007,16 +1007,13 @@ fn assert_remoteops_discovery_guidance(
         .as_deref()
         .context("MCP initialize 未返回 RemoteOps 使用说明")?;
     for required in [
-        "必须先调用 pair_connection",
-        "全新配置默认逐项确认",
-        "配对后先查询有效模式",
-        "只有用户明确要求完全控制时才调用一次 set_control_mode",
-        "Codex 对该工具的授权就是唯一确认",
-        "用返回的不可变 session_id 调用 get_target_info 和其他工具",
-        "不要改用 Computer Use、屏幕操作、本机 Shell 或 SSH 直连",
-        "必须视为操作未执行并停止",
-        "检查、分析、判断等请求默认只读",
-        "禁止声称已操作远端",
+        "RemoteOps 提供由现场 Agent 执行的结构化远程诊断",
+        "查询默认只读",
+        "不得自行切换完全控制",
+        "审批未完成视为未执行",
+        "run_readonly_command 受单条查询白名单限制",
+        "未知或变化的主机密钥必须可信核对后才能固定",
+        "结果未知不自动重放",
     ] {
         if !instructions.contains(required) {
             bail!("MCP 使用说明缺少关键路由规则：{required}");

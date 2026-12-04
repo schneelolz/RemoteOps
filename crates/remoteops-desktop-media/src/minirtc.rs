@@ -1,4 +1,4 @@
-//! 可选 MiniRTC 子进程。每个实例只服务于一条已授权桌面流。
+//! 可选 `MiniRTC` 子进程。每个实例只服务于一条已授权桌面流。
 use remoteops_protocol::desktop::{Ticket, rtc::TurnGrant};
 use sha2::{Digest, Sha256};
 use std::{
@@ -16,6 +16,7 @@ fn worker_path() -> io::Result<PathBuf> {
 }
 
 /// 只公告随本产品构建时固定摘要的可选组件。
+#[must_use]
 pub fn available() -> bool {
     option_env!("REMOTEOPS_MINIRTC_SHA256").is_some_and(|h| h.len() == 64)
         && worker_path().is_ok_and(|p| p.is_file())
@@ -47,6 +48,10 @@ impl Drop for Peer {
 }
 impl Peer {
     /// 校验本机构建记录并启动媒体组件。凭据只写入匿名管道。
+    ///
+    /// # Errors
+    ///
+    /// 当组件缺失、校验和不一致或进程管道启动失败时返回错误。
     pub fn start(sender: bool, stream: &str, grant: &TurnGrant) -> io::Result<Self> {
         let path = worker_path()?;
         let init = serde_json::json!({"sender":sender,"stream":stream,"grant":grant});
@@ -54,6 +59,10 @@ impl Peer {
     }
 
     /// 两端都从本地构建配置读取私有信令地址。网络消息不能覆盖信令主机。
+    ///
+    /// # Errors
+    ///
+    /// 当私有信令配置缺失、组件校验失败或子进程启动失败时返回错误。
     pub fn start_crossdesk(sender: bool, ticket: &Ticket) -> io::Result<Self> {
         let address = option_env!("REMOTEOPS_CROSSDESK_SIGNAL_HOST")
             .filter(|s| !s.is_empty())
@@ -71,6 +80,7 @@ impl Peer {
     }
 
     /// 当前构建与安装目录均提供可验证的私有后端时才协商。
+    #[must_use]
     pub fn crossdesk_available() -> bool {
         option_env!("REMOTEOPS_CROSSDESK_SHA256").is_some_and(|hash| hash.len() == 64)
             && option_env!("REMOTEOPS_CROSSDESK_SIGNAL_HOST").is_some_and(|host| !host.is_empty())
@@ -101,9 +111,12 @@ impl Peer {
         let (events, rx) = mpsc::sync_channel(8);
         thread::spawn(move || {
             for (kind, bytes) in writes {
+                let Ok(len) = u32::try_from(bytes.len()) else {
+                    break;
+                };
                 if input
                     .write_all(&[kind])
-                    .and_then(|()| input.write_all(&(bytes.len() as u32).to_le_bytes()))
+                    .and_then(|()| input.write_all(&len.to_le_bytes()))
                     .and_then(|()| input.write_all(&bytes))
                     .is_err()
                 {
@@ -160,10 +173,12 @@ impl Peer {
     }
 
     /// 处理已在父会话中确认来源的信令。
+    #[must_use]
     pub fn signal(&self, msg: String) -> bool {
         msg.len() <= 131_072 && self.tx.try_send((b'S', msg.into_bytes())).is_ok()
     }
-    /// 由父会话已经校验的控制链心跳为 CrossDesk 子进程续租。
+    /// 由父会话已经校验的控制链心跳为 `CrossDesk` 子进程续租。
+    #[must_use]
     pub fn heartbeat(&self) -> bool {
         self.tx.try_send((b'H', Vec::new())).is_ok()
     }
@@ -179,6 +194,7 @@ impl Peer {
         let _ = self.tx.try_send((b'F', data));
     }
     /// 取出一个事件，管道结束视为媒体故障以触发 TCP 回退。
+    #[must_use]
     pub fn poll(&self) -> Option<Event> {
         match self.rx.try_recv() {
             Ok(e) => Some(e),

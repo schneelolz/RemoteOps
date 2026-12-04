@@ -167,6 +167,10 @@ fn platform_prompt(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
+# 通过无 BOM UTF-8 固定 PowerShell 与 Rust 进程之间的编码。
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8
+[Console]::OutputEncoding = $utf8
 $inputJson = [Console]::In.ReadToEnd() | ConvertFrom-Json
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -397,11 +401,17 @@ function run(argv) {
         "安全输入结果不是 UTF-8",
         "Credential response is not UTF-8",
     ))?);
-    let (action, password) = text
-        .split_once('\n')
-        .map_or((text.trim(), ""), |(action, password)| {
-            (action.trim(), password.trim_end())
-        });
+    let (action, password) =
+        text.split_once('\n')
+            .map_or((text.trim(), ""), |(action, password)| {
+                (
+                    action.trim(),
+                    password
+                        .strip_suffix("\r\n")
+                        .or_else(|| password.strip_suffix('\n'))
+                        .unwrap_or(password),
+                )
+            });
     let response = PlatformResponse {
         action: action.to_owned(),
         password: password.to_owned(),

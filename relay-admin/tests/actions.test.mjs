@@ -6,6 +6,17 @@ import ts from "typescript";
 import { createHash, webcrypto } from "node:crypto";
 import { reactive, toRaw } from "vue";
 
+test("工具管理权限服务显式导入完成操作收尾函数", () => {
+  const source = fs.readFileSync(
+    new URL("../src/services/tools.js", import.meta.url),
+    "utf8",
+  );
+  assert.match(
+    source,
+    /import \{[^}]*\bfinishMcpOperation\b[^}]*\} from "\.\/mcp\.js";/s,
+  );
+});
+
 function fixture() {
   const source = ["store", "core", "mcp", "tools"]
     .map((name) =>

@@ -78,3 +78,45 @@ fn invalid_instance_and_service_visual_are_rejected() {
     input.visual_enabled = true;
     assert!(configure(&input).is_err());
 }
+
+#[test]
+fn read_only_flag_controls_initial_permission_mode() {
+    assert_eq!(initial_permission_mode(true), PermissionMode::ReadOnly);
+    assert_eq!(initial_permission_mode(false), PermissionMode::FullAccess);
+
+    let read_only = permission_control(true);
+    assert_eq!(read_only.permission_mode(), PermissionMode::ReadOnly);
+    assert!(!read_only.default_full_control());
+
+    let full_access = permission_control(false);
+    assert_eq!(full_access.permission_mode(), PermissionMode::FullAccess);
+    assert!(full_access.default_full_control());
+}
+
+#[test]
+fn configure_applies_read_only_default_and_capability_limits() {
+    let root = std::env::temp_dir().join(format!("remoteops-bridge-test-{}", std::process::id()));
+    let mut input: Initialize = serde_json::from_value(json!({
+        "protocolVersion": 1,
+        "role": "grclient",
+        "instanceId": "test",
+        "relay": "127.0.0.1:7443",
+        "serverName": "localhost",
+        "dataRoot": root,
+        "allowedCapabilities": ["cmd"]
+    }))
+    .expect("默认只读初始化应可解析");
+    let (config, options) = configure(&input).expect("默认只读初始化应成功");
+    assert!(!config.default_full_control);
+    assert!(options.capability_policy.read_only());
+    assert!(options.capability_policy.allows("cmd"));
+    assert!(!options.capability_policy.allows("ssh"));
+
+    input.read_only = false;
+    let (config, options) = configure(&input).expect("显式完全控制初始化应成功");
+    assert!(config.default_full_control);
+    assert!(!options.capability_policy.read_only());
+    assert!(options.capability_policy.allows("cmd"));
+    assert!(!options.capability_policy.allows("ssh"));
+    let _ = std::fs::remove_dir_all(input.data_root.expect("测试数据目录应存在"));
+}

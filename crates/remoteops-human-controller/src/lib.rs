@@ -1,4 +1,6 @@
 //! 人工控制端本地 ABI。调用者持有句柄至停止，单次调用期间缓冲区必须有效。
+// 公共函数是窄 C ABI 边界，安全约束写在每个函数的 Safety 文档中。
+#![allow(unsafe_code)]
 mod desktop;
 mod enrollment;
 mod session;
@@ -162,7 +164,7 @@ pub unsafe extern "C" fn ro_post(raw: *mut std::ffi::c_void, json: *const c_char
     }
 }
 
-/// 返回单个状态通知，用 ro_free_string 释放。
+/// 返回单个状态通知，用 `ro_free_string` 释放。
 ///
 /// # Safety
 /// 非空句柄须在整个调用期间有效且与其他调用串行。返回的非空字符串由调用者交给 `ro_free_string` 释放一次。
@@ -222,13 +224,19 @@ pub unsafe extern "C" fn ro_frame_for(
     let Some(packet) = video.packets.front() else {
         return 0;
     };
-    if packet.len() > cap as usize {
+    let Ok(cap_usize) = usize::try_from(cap) else {
+        return -1;
+    };
+    if packet.len() > cap_usize {
         return -1;
     }
+    let Ok(written) = i32::try_from(packet.len()) else {
+        return -1;
+    };
     let size = packet.len();
     unsafe { std::ptr::copy_nonoverlapping(packet.as_ptr(), dst, size) };
     video.packets.pop_front();
-    size as i32
+    written
 }
 
 #[cfg(test)]

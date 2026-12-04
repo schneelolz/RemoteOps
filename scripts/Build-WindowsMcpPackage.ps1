@@ -2,7 +2,7 @@
 param(
     [string]$OutputRoot,
     [string]$ArtifactDirectory,
-    [ValidateSet('release', 'release-small')][string]$BuildProfile = 'release-small'
+    [ValidateSet('release', 'release-small')][string]$BuildProfile = 'release'
 )
 
 Set-StrictMode -Version Latest

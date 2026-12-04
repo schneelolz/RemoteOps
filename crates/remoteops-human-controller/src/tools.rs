@@ -78,6 +78,7 @@ impl Tools {
         let _ = out.try_send(json!({"kind":"output","session":session,"text":text}));
     }
 
+    #[allow(clippy::too_many_lines)]
     pub async fn command(&mut self, client: &RelayClient, cmd: &Value, out: &Events) -> Result<()> {
         let session: SessionId = serde_json::from_value(cmd["session"].clone())?;
         let target = session.to_string();

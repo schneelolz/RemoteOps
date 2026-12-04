@@ -461,11 +461,14 @@ fn is_structured_readonly_command(shell: Option<ShellKind>, command: &str) -> bo
         return remoteops_domain::CmdQuery::parse(command).is_some();
     }
     let command = command.trim();
+    let posix_unsafe =
+        shell == Some(ShellKind::System) && command.contains(['$', '\'', '"', '*', '?', '[', ']']);
     if command.is_empty()
         || command.len() > 4_096
         || command.contains(['\r', '\n', ';', '|', '&', '>', '<', '`'])
         || command.contains("$(")
         || command.contains("@(")
+        || posix_unsafe
     {
         return false;
     }
@@ -542,18 +545,104 @@ fn is_environment_read(command: &str) -> bool {
 }
 
 fn is_posix_readonly(program: &str, command: &str) -> bool {
+    let mut arguments = command.split_whitespace().skip(1);
     match program {
-        "hostname" | "date" => command.split_whitespace().count() == 1,
-        "printf" | "echo" | "uname" | "whoami" | "id" | "uptime" | "pwd" | "ls" | "head"
-        | "tail" | "grep" | "ps" | "netstat" | "df" => true,
+        "hostname" | "date" | "whoami" | "uptime" | "pwd" => arguments.count() == 0,
+        "echo" => arguments.all(|argument| argument == "-n" || is_native_query_atom(argument)),
+        // `printf` 禁止 `-v` 等赋值选项，只接受纯字面格式与参数。
+        "printf" => arguments.all(is_native_query_atom),
+        "uname" => arguments.all(|argument| {
+            matches!(
+                argument,
+                "-a" | "-s" | "-n" | "-r" | "-v" | "-m" | "-p" | "-i" | "-o" | "--all"
+            )
+        }),
+        "id" => arguments.all(|argument| {
+            matches!(argument, "-u" | "-g" | "-G" | "-n" | "-r") || is_native_query_atom(argument)
+        }),
+        "ls" => arguments.all(|argument| {
+            is_short_flag_bundle(argument, b"aAdFhlLnrRSt1")
+                || matches!(argument, "--all" | "--almost-all" | "--human-readable")
+                || is_native_query_atom(argument)
+        }),
+        // `head`/`tail` 仅允许行数或字节数切片，明确禁止 `-f`/`-F`/`--follow` 持续挂起选项。
+        "head" | "tail" => is_posix_line_slice_readonly(&mut arguments),
+        // `grep` 明确禁止递归扫描（`-r`/`-R`/`--recursive`）与外部模式文件（`-f`/`--file`）。
+        "grep" => arguments.all(|argument| {
+            is_short_flag_bundle(argument, b"cinvwEFHLoq")
+                || matches!(
+                    argument,
+                    "--ignore-case"
+                        | "--line-number"
+                        | "--invert-match"
+                        | "--word-regexp"
+                        | "--fixed-strings"
+                        | "--extended-regexp"
+                        | "--count"
+                        | "--quiet"
+                        | "--only-matching"
+                )
+                || is_native_query_atom(argument)
+        }),
+        "ps" => arguments.all(|argument| {
+            is_short_flag_bundle(argument, b"aefhjlwxuH")
+                || matches!(argument, "aux" | "ax" | "ef" | "-o" | "-p")
+                || is_native_query_atom(argument)
+        }),
+        "netstat" => arguments.all(|argument| is_short_flag_bundle(argument, b"aeilnpstuwr46")),
+        "df" => arguments.all(|argument| {
+            is_short_flag_bundle(argument, b"ahiklmPT")
+                || matches!(argument, "--all" | "--human-readable" | "--print-type")
+                || is_native_query_atom(argument)
+        }),
         "ss" => is_posix_ss_readonly(command),
-        "cat" => command
-            .split_whitespace()
-            .skip(1)
-            .all(|argument| !argument.starts_with('-')),
+        // `cat` 的选项会改变输出语义，尤其不能把带引号的 `-n` 当作普通路径。
+        "cat" => {
+            arguments.all(|argument| !argument.starts_with('-') && is_native_query_atom(argument))
+        }
         "ip" => is_posix_ip_readonly(command),
         _ => false,
     }
+}
+
+fn is_short_flag_bundle(argument: &str, allowed: &[u8]) -> bool {
+    let Some(flags) = argument.strip_prefix('-') else {
+        return false;
+    };
+    !flags.is_empty()
+        && !flags.starts_with('-')
+        && flags.bytes().all(|byte| allowed.contains(&byte))
+}
+
+fn is_posix_line_slice_readonly<'a>(arguments: &mut impl Iterator<Item = &'a str>) -> bool {
+    let mut expects_count = false;
+    for argument in arguments {
+        if expects_count {
+            if !argument.bytes().all(|byte| byte.is_ascii_digit()) || argument.is_empty() {
+                return false;
+            }
+            expects_count = false;
+            continue;
+        }
+        if matches!(argument, "-n" | "-c" | "--lines" | "--bytes") {
+            expects_count = true;
+            continue;
+        }
+        if let Some(count) = argument
+            .strip_prefix("-n")
+            .or_else(|| argument.strip_prefix("-c"))
+            .or_else(|| argument.strip_prefix("--lines="))
+            .or_else(|| argument.strip_prefix("--bytes="))
+            && !count.is_empty()
+            && count.bytes().all(|byte| byte.is_ascii_digit())
+        {
+            continue;
+        }
+        if !is_native_query_atom(argument) {
+            return false;
+        }
+    }
+    !expects_count
 }
 
 fn is_posix_ip_readonly(command: &str) -> bool {
@@ -1046,6 +1135,40 @@ mod tests {
             "ss -- -K",
         ] {
             assert_readonly_query(ShellKind::System, command, false);
+        }
+    }
+
+    #[test]
+    fn posix_readonly_commands_reject_expansion_quotes_and_wildcards() {
+        for command in [
+            "cat \"-n\"",
+            "cat '-n'",
+            "ls $HOME",
+            "grep '*.log' /tmp/SAFE_REVIEW_MISSING",
+            "echo $(whoami)",
+            "tail -f /var/log/syslog",
+            "tail -F /var/log/syslog",
+            "tail --follow /var/log/syslog",
+            "grep -r secret /etc",
+            "grep -R secret /etc",
+            "grep -f /tmp/patterns /etc/hosts",
+            "printf -v leaked hello",
+            "head -n abc /etc/hosts",
+        ] {
+            assert_readonly_query(ShellKind::System, command, false);
+        }
+        for command in [
+            "uname -a",
+            "ls -la /tmp",
+            "ps aux",
+            "ps -ef",
+            "netstat -tulnp",
+            "df -hT",
+            "head -n 20 /etc/hosts",
+            "tail -n 50 /etc/hosts",
+            "grep -in error /var/log/app.log",
+        ] {
+            assert_readonly_query(ShellKind::System, command, true);
         }
     }
 

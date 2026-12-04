@@ -54,6 +54,20 @@ fn default_read_only() -> bool {
     true
 }
 
+fn initial_permission_mode(read_only: bool) -> PermissionMode {
+    if read_only {
+        PermissionMode::ReadOnly
+    } else {
+        PermissionMode::FullAccess
+    }
+}
+
+fn permission_control(read_only: bool) -> AgentPermissionControl {
+    let control = AgentPermissionControl::new(initial_permission_mode(read_only));
+    control.set_default_full_control(!read_only);
+    control
+}
+
 fn error_code(message: &str) -> &'static str {
     let lower = message.to_lowercase();
     if lower.contains("certificate") || lower.contains("证书") || lower.contains("指纹") {
@@ -207,6 +221,7 @@ fn configure(input: &Initialize) -> anyhow::Result<(AgentConfig, AgentRuntimeOpt
         ..ProductProfile::default()
     };
     let mut config = AgentConfig::for_product(&product);
+    config.default_full_control = !input.read_only;
     config.relay.clone_from(&input.relay);
     config.server_name.clone_from(&input.server_name);
     config.ca_cert.clone_from(&input.ca_cert);
@@ -289,6 +304,7 @@ async fn main() -> anyhow::Result<()> {
                     match configured {
                         Err(_) => Message::failure(Some(id), -32602, "invalid_initialize_configuration"),
                         Ok((input, config, mut options)) => {
+                            let permission_control = permission_control(input.read_only);
                             if let Some(description) = input.host { options.host_business = Some(Arc::new(Provider { description, output: output.clone(), pending: pending.clone(), sequence: AtomicU64::new(1) })); }
                             let (shutdown, shutdown_receiver) = watch::channel(false);
                             let (events, event_receiver) = remoteops_agent::bounded_agent_events(128);
@@ -317,7 +333,7 @@ async fn main() -> anyhow::Result<()> {
                             let failures = output.clone();
                             let failure_status = status.clone();
                             let task = tokio::spawn(async move {
-                                let result = remoteops_agent::run_agent_with_bounded_scoped_options(config, events, shutdown_receiver, AgentPermissionControl::new(PermissionMode::ReadOnly), options).await;
+                                let result = remoteops_agent::run_agent_with_bounded_scoped_options(config, events, shutdown_receiver, permission_control, options).await;
                                 if let Err(error) = &result { let code = error_code(&format!("{error:#}")); *failure_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = json!({"state":"failed","code":code}); let _ = failures.send(Message::request(None, "bridge.error", json!({"code":code}))).await; }
                                 result
                             });
