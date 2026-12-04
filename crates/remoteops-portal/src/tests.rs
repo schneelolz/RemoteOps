@@ -630,3 +630,37 @@ fn concurrent_identical_redemptions_return_one_connection() {
         "完全相同的请求恢复同一连接凭据"
     );
 }
+
+#[test]
+fn portal_issues_and_accepts_mixed_nine_char_alphanumeric_codes() {
+    let f = fixture();
+    let now = Utc::now();
+    for _ in 0..8 {
+        let invitation = issue(&f, now);
+        assert_eq!(invitation.code.len(), 9);
+        assert!(
+            invitation
+                .code
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b.is_ascii_uppercase() && b != b'I' && b != b'O'))
+        );
+        assert!(invitation.code.bytes().any(|b| b.is_ascii_digit()));
+        assert!(invitation.code.bytes().any(|b| b.is_ascii_uppercase()));
+        assert!(f.store.code_reserved(&invitation.code, now).unwrap());
+        let target = f.store.invitation_target(&invitation.code, now).unwrap();
+        assert_eq!(target.session_id, invitation.invitation.target.session_id);
+        let grouped_lower = format!(
+            "{}-{}-{}",
+            &invitation.code[..3],
+            &invitation.code[3..6],
+            &invitation.code[6..9]
+        )
+        .to_ascii_lowercase();
+        assert!(f.store.code_reserved(&grouped_lower, now).unwrap());
+    }
+    assert!(!f.store.code_reserved("ABCDEFGHI", now).unwrap());
+    assert!(matches!(
+        f.store.invitation_target("ABCDEFGHI", now),
+        Err(PortalError::Unauthorized)
+    ));
+}

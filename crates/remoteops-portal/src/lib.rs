@@ -7,7 +7,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use rand::{RngCore as _, rngs::OsRng};
-use remoteops_domain::{AgentInstanceId, ControllerOwnerId};
+use remoteops_domain::{AgentInstanceId, ControllerOwnerId, PairingCode};
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
@@ -172,16 +172,27 @@ impl PortalStore {
         mac.update(value);
         mac.finalize().into_bytes().into()
     }
-    fn code(&self, id: Uuid, nonce: i64) -> String {
+    fn candidate_code(&self, id: Uuid, nonce: i64) -> Option<String> {
+        // 保留 L、0、1；签发时避开容易与数字混淆的 I 和 O。
+        const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+        const REJECT_BOUND: u8 = 238; // 34 * 7，消除模偏差
         let bytes = self.mac(
             b"remoteops-portal-code-v1\0",
             format!("{id}:{nonce}").as_bytes(),
         );
-        // 拒绝采样使九位码分布均匀；被拒绝时增加 nonce。
-        format!(
-            "{:09}",
-            u32::from_be_bytes(bytes[..4].try_into().expect("摘要长度固定")) % 1_000_000_000
-        )
+        let mut candidate = String::with_capacity(9);
+        for &byte in &bytes[..9] {
+            if byte >= REJECT_BOUND {
+                return None;
+            }
+            candidate.push(char::from(ALPHABET[usize::from(byte % 34)]));
+        }
+        if !candidate.bytes().any(|b| b.is_ascii_digit())
+            || !candidate.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return None;
+        }
+        Some(candidate)
     }
     fn resume_token(&self, id: Uuid) -> String {
         format!(
@@ -489,7 +500,9 @@ impl PortalStore {
             }
             let invitation = read_invitation(&tx, &id, now)?;
             require_issued(&invitation)?;
-            let code = self.code(parse_id(&id)?, nonce);
+            let code = self
+                .candidate_code(parse_id(&id)?, nonce)
+                .ok_or(PortalError::Storage)?;
             tx.commit()?;
             return Ok(IssuedInvitation {
                 invitation,
@@ -527,17 +540,10 @@ impl PortalStore {
         };
         let id = Uuid::new_v4();
         let mut chosen = None;
-        for nonce in 0_i64..128 {
-            let bytes = self.mac(
-                b"remoteops-portal-code-v1\0",
-                format!("{id}:{nonce}").as_bytes(),
-            );
-            if u32::from_be_bytes(bytes[..4].try_into().map_err(|_| PortalError::Storage)?)
-                >= 4_000_000_000
-            {
+        for nonce in 0_i64..256 {
+            let Some(code) = self.candidate_code(id, nonce) else {
                 continue;
-            }
-            let code = self.code(id, nonce);
+            };
             if reserved_codes.contains(&code) {
                 continue;
             }
@@ -595,26 +601,30 @@ impl PortalStore {
     /// # Errors
     /// 数据库查询失败时返回错误。
     pub fn code_reserved(&self, code: &str, _now: DateTime<Utc>) -> PortalResult<bool> {
-        if code.len() != 9 || !code.bytes().all(|v| v.is_ascii_digit()) {
+        let Ok(parsed) = PairingCode::parse(code) else {
             return Ok(false);
-        }
+        };
         Ok(self.db()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM portal_invitations WHERE code_hash=?1)",
             params![
-                self.mac(b"remoteops-portal-code-index-v1\0", code.as_bytes())
-                    .as_slice()
+                self.mac(
+                    b"remoteops-portal-code-index-v1\0",
+                    parsed.as_str().as_bytes()
+                )
+                .as_slice()
             ],
             |r| r.get(0),
         )?)
     }
     fn lookup_code(&self, db: &Connection, code: &str) -> PortalResult<String> {
-        if code.len() != 9 || !code.bytes().all(|v| v.is_ascii_digit()) {
-            return Err(PortalError::Unauthorized);
-        }
+        let parsed = PairingCode::parse(code).map_err(|_| PortalError::Unauthorized)?;
         db.query_row(
             "SELECT id FROM portal_invitations WHERE code_hash=?1",
             [self
-                .mac(b"remoteops-portal-code-index-v1\0", code.as_bytes())
+                .mac(
+                    b"remoteops-portal-code-index-v1\0",
+                    parsed.as_str().as_bytes(),
+                )
                 .as_slice()],
             |r| r.get(0),
         )
