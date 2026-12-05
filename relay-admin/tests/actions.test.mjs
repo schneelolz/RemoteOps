@@ -604,3 +604,20 @@ test("在线无绑定 Agent 显示为待配对，离线无绑定保留为已关�
   assert.equal(empty.title, "控制端已连接，等待配对设备");
   assert.equal(empty.showClearFilters, false);
 });
+
+test("非 HTTPS 环境下缺少 crypto.randomUUID 时仍能生成合规 UUID v4", () => {
+  const { c, context } = fixture();
+  context.crypto = {
+    getRandomValues: (arr) => webcrypto.getRandomValues(arr),
+  };
+  const first = c.randomUuid();
+  const second = c.randomUuid();
+  const pattern =
+    /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+  assert.match(first, pattern);
+  assert.match(second, pattern);
+  assert.notEqual(first, second);
+  c.showToast("非安全上下文提示");
+  assert.equal(c.toasts.length, 1);
+  assert.match(c.toasts[0].id, pattern);
+});

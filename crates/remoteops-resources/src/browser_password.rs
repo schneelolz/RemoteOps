@@ -21,11 +21,12 @@ impl ResourceManager {
         selector: &str,
         username: &str,
     ) -> Result<Value> {
-        self.call(
+        self.call_internal(
             session,
             instance,
             "__remoteops_prepare_password",
             json!({"origin":origin,"selector":selector,"username":username}),
+            true,
         )
         .await
     }
@@ -40,11 +41,12 @@ impl ResourceManager {
         binding: &str,
         password: &str,
     ) -> Result<Value> {
-        self.call(
+        self.call_internal(
             session,
             instance,
             "__remoteops_fill_password",
             json!({"binding":binding,"password":password}),
+            true,
         )
         .await
     }

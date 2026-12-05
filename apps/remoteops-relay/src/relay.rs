@@ -218,6 +218,8 @@ struct SessionBindings {
     human_takeover: bool,
     // 桌面输入授权由当前媒体流持有，流关闭时独立释放。
     desktop_takeover: bool,
+    // 人工显式接管期间暂停的 AI 会话级授权，解除接管后按当前有效性恢复。
+    suspended_ai_control_state: Option<SessionControlState>,
     // 人工交还后，AI 必须在本次绑定中取得一份新的现场观察。
     visual_handoff: VisualHandoff,
     managed_connection_id: Option<Uuid>,
@@ -233,7 +235,15 @@ enum VisualHandoff {
 
 impl SessionBindings {
     fn taken_over(&self) -> bool {
-        self.human_takeover || self.desktop_takeover
+        // 仅显式人工接管或急停才暂停 AI；远程桌面观察/键鼠控制不影响 MCP 权限。
+        self.human_takeover
+    }
+
+    fn base_permission_mode_for(&self, kind: ControllerKind) -> PermissionMode {
+        self.get(kind)
+            .map_or(PermissionMode::ApprovalRequired, |binding| {
+                minimum_permission_mode(binding.permission_mode, self.agent_permission_mode)
+            })
     }
 
     fn permission_mode(&self) -> PermissionMode {
@@ -244,11 +254,7 @@ impl SessionBindings {
     }
 
     fn permission_mode_for(&self, kind: ControllerKind) -> PermissionMode {
-        let permission_mode = self
-            .get(kind)
-            .map_or(PermissionMode::ApprovalRequired, |binding| {
-                minimum_permission_mode(binding.permission_mode, self.agent_permission_mode)
-            });
+        let permission_mode = self.base_permission_mode_for(kind);
         if kind == ControllerKind::Ai && self.taken_over() {
             PermissionMode::ReadOnly
         } else {
@@ -2928,7 +2934,7 @@ impl Relay {
                 "Relay 无法清理已完成恢复握手的旧令牌；当前连接仍保持可用"
             );
         }
-        refresh_control_state(&mut state, session_id);
+        self.reinitialize_ai_control_after_resume(&mut state, agent_id, session_id);
         if let Some(bindings) = state.session_bindings.get(&session_id) {
             apply_session_bindings(&mut update, bindings);
             // 恢复快照与后续模式更新共用状态锁入队，避免旧快照覆盖新模式或解绑。
@@ -2948,6 +2954,65 @@ impl Relay {
         }
         self.send_tool_catalog(&state, agent_id);
         Some(update)
+    }
+
+    fn reinitialize_ai_control_after_resume(
+        &self,
+        state: &mut RelayState,
+        agent_id: AgentInstanceId,
+        session_id: SessionId,
+    ) {
+        let initializes_control = state.agents.get(&agent_id).is_some_and(|agent| {
+            agent.hello.target_context.as_ref().is_some_and(|context| {
+                context.capabilities.iter().any(|capability| {
+                    capability.capability == "control_initialization_v1"
+                        && capability.status == remoteops_domain::CapabilityAvailability::Available
+                })
+            })
+        });
+        let supports_grants = state
+            .agents
+            .get(&agent_id)
+            .is_some_and(|agent| supports_installation_grants(&agent.hello));
+        let ai_installation_grant = state
+            .session_bindings
+            .get(&session_id)
+            .and_then(|bindings| {
+                let ai = bindings.ai.as_ref()?;
+                Some(supports_grants.then(|| {
+                    bindings.managed_connection_id.is_none()
+                        && state
+                            .controllers
+                            .get(&ai.controller_id)
+                            .filter(|controller| {
+                                controller.connection_generation == ai.controller_generation
+                            })
+                            .and_then(|controller| controller.installation_id)
+                            .is_some_and(|id| {
+                                self.enrollment_store()
+                                    .and_then(|store| {
+                                        store.has_device_grant(id, agent_id.as_uuid())
+                                    })
+                                    .unwrap_or(false)
+                            })
+                }))
+            });
+        if let Some(grant) = ai_installation_grant
+            && let Some(bindings) = state.session_bindings.get_mut(&session_id)
+            && let Some(ai) = bindings.ai.as_mut()
+        {
+            ai.installation_grant = grant;
+        }
+        refresh_control_state(state, session_id);
+        if initializes_control
+            && let Some(bindings) = state.session_bindings.get_mut(&session_id)
+            && !bindings.taken_over()
+            && let Some(ai) = bindings.ai.as_mut()
+            && let Some(control_state) = ai.control_state.as_mut()
+            && control_state.mode == ControllerControlMode::StepByStep
+        {
+            control_state.initialization_pending = true;
+        }
     }
 
     async fn renew_agent(
@@ -3157,7 +3222,6 @@ impl Relay {
             && supports_installation_grants(&agent.hello))
         .then(|| {
             request.pairing_code.is_some()
-                && request.expected_session_id.is_none()
                 && managed_connection_id.is_none()
                 && controller.installation_id.is_some_and(|id| {
                     self.enrollment_store()
@@ -3386,17 +3450,7 @@ impl Relay {
         }
         if human {
             desktop::close(&mut state, session);
-            refresh_control_state(&mut state, session);
-            if let Some(bindings) = state.session_bindings.get(&session)
-                && let Some(ai) = bindings.ai.as_ref()
-            {
-                let update = controller_binding(
-                    session,
-                    ai,
-                    bindings.permission_mode_for(ControllerKind::Ai),
-                );
-                let _ = agent_sender.send(WireMessage::ControllerBinding(update));
-            }
+            control::sync_ai_control_after_takeover(&mut state, session);
         }
         if let Some(controller) = state.controllers.get_mut(&binding.controller_id)
             && controller.connection_generation == binding.controller_generation
@@ -3486,6 +3540,10 @@ impl Relay {
                     .retain(|_, entry| entry.session_id != request.session_id);
             }
         }
+        if controller_kind == ControllerKind::Human {
+            desktop::close(&mut state, request.session_id);
+            control::sync_ai_control_after_takeover(&mut state, request.session_id);
+        }
         state.approvals.retain(|_, approval| {
             approval.session_id != request.session_id
                 || approval.controller_id != controller_id
@@ -3539,7 +3597,15 @@ impl Relay {
             desktop::close(&mut state, session_id);
             if let Some(bindings) = state.session_bindings.get_mut(&session_id) {
                 bindings.agent_permission_mode = permission_mode;
-                if let Some(binding) = bindings.ai.as_mut() {
+                if let Some(binding) = bindings.ai.as_mut()
+                    && (matches!(
+                        permission_mode,
+                        PermissionMode::ReadOnly | PermissionMode::ApprovalRequired
+                    ) || binding
+                        .control_state
+                        .as_ref()
+                        .is_none_or(|state| state.mode != ControllerControlMode::FullAccess))
+                {
                     binding.control_state = None;
                 }
             }
@@ -3894,6 +3960,7 @@ impl Relay {
                 binding.permission_mode = PermissionMode::ReadOnly;
             }
             bindings.human_takeover = true;
+            bindings.suspended_ai_control_state = None;
             permission_mode = PermissionMode::ReadOnly;
         }
 
@@ -4089,14 +4156,16 @@ impl Relay {
             if previous != next_state {
                 bindings.visual_handoff = VisualHandoff::ObserveAgain;
             }
-            if let Some(binding) = bindings.ai.as_mut() {
-                binding.control_state = None;
-            }
             Some(previous)
         } else {
             None
         };
-        refresh_control_state(&mut state, request.session_id);
+        let previous_ai_control = state
+            .session_bindings
+            .get(&request.session_id)
+            .and_then(|bindings| bindings.ai.as_ref())
+            .and_then(|binding| binding.control_state.clone());
+        let updated_ai_control = refresh_control_state(&mut state, request.session_id);
         if controller_kind == ControllerKind::Ai
             && matches!(
                 request.operation,
@@ -4142,7 +4211,12 @@ impl Relay {
                 previous_takeover,
             },
         );
-        let binding_messages = if matches!(request.operation, RemoteOperation::EmergencyStop) {
+        let binding_messages = if matches!(
+            request.operation,
+            RemoteOperation::EmergencyStop
+                | RemoteOperation::HumanTakeover
+                | RemoteOperation::ReleaseHumanTakeover
+        ) {
             state
                 .session_bindings
                 .get(&request.session_id)
@@ -4213,6 +4287,7 @@ impl Relay {
                     .get_mut(&request.session_id)
                     .expect("Controller 角色绑定已在同一锁内验证")
                     .human_takeover = previous_takeover;
+                control::sync_ai_control_after_takeover(&mut state, request.session_id);
             }
             send_request_error(
                 controller_sender,
@@ -4224,6 +4299,13 @@ impl Relay {
         }
         if connection_state_changed {
             send_session_connection_update(&state, request.session_id, None);
+            if let Some(updated) = updated_ai_control.as_ref()
+                && previous_ai_control
+                    .as_ref()
+                    .is_none_or(|old| !control::control_versions_match(old, updated))
+            {
+                control::broadcast_control_state(&state, updated);
+            }
         }
         info!(
             request_id = %request.request_id,
@@ -4375,6 +4457,7 @@ impl Relay {
                     && let Some(bindings) = state.session_bindings.get_mut(&session_id)
                 {
                     bindings.human_takeover = previous_takeover;
+                    control::sync_ai_control_after_takeover(&mut state, session_id);
                     send_session_connection_update(&state, session_id, None);
                 }
             }
@@ -4763,6 +4846,10 @@ fn remove_controller_locked(
                     .in_flight
                     .retain(|_, request| request.session_id != session_id);
             }
+        }
+        if controller.kind == ControllerKind::Human {
+            desktop::close(state, session_id);
+            control::sync_ai_control_after_takeover(state, session_id);
         }
         send_session_connection_update(state, session_id, None);
     }
@@ -7033,6 +7120,11 @@ mod tests {
                     if connection.role == SessionRole::HumanControl
                         && connection.permission_mode == PermissionMode::ApprovalRequired
             ));
+            assert!(matches!(
+                receiver.recv().await,
+                Some(WireMessage::ControlStateUpdated(state))
+                    if state.mode == ControllerControlMode::ReadOnly
+            ));
         }
 
         let ai_read_request = RemoteRequest {
@@ -7090,6 +7182,11 @@ mod tests {
                 Some(WireMessage::ConnectionUpdated(connection))
                     if connection.role == SessionRole::AiControl
                         && connection.permission_mode == PermissionMode::ControllerApproved
+            ));
+            assert!(matches!(
+                receiver.recv().await,
+                Some(WireMessage::ControlStateUpdated(state))
+                    if state.mode == ControllerControlMode::StepByStep
             ));
         }
 
@@ -8372,6 +8469,11 @@ mod tests {
                 Some(WireMessage::ConnectionUpdated(connection))
                     if connection.role == SessionRole::HumanControl
             ));
+            assert!(matches!(
+                receiver.recv().await,
+                Some(WireMessage::ControlStateUpdated(state))
+                    if state.mode == ControllerControlMode::ReadOnly
+            ));
         }
 
         let ai_write = RemoteRequest {
@@ -8415,6 +8517,11 @@ mod tests {
                 receiver.recv().await,
                 Some(WireMessage::ConnectionUpdated(connection))
                     if connection.role == SessionRole::AiControl
+            ));
+            assert!(matches!(
+                receiver.recv().await,
+                Some(WireMessage::ControlStateUpdated(state))
+                    if state.mode == ControllerControlMode::ExternalApproval
             ));
         }
 

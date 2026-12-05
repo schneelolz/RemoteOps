@@ -93,16 +93,6 @@ fn set_takeover(state: &mut RelayState, session: SessionId, enabled: bool) {
     }
     b.desktop_takeover = enabled;
     b.visual_handoff = super::VisualHandoff::ObserveAgain;
-    if let Some(s) = state.desktops.get(&session) {
-        for binding in b.all() {
-            let update = super::controller_binding(
-                session,
-                binding,
-                b.permission_mode_for(binding.controller_kind),
-            );
-            let _ = s.agent_sender.send(WireMessage::ControllerBinding(update));
-        }
-    }
     super::append_audit(
         state,
         if enabled {

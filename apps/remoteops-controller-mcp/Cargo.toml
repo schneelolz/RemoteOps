@@ -1,6 +1,6 @@
 [package]
 name = "remoteops-controller-mcp"
-version = "0.2.0-preview.38"
+version = "0.2.0-preview.39"
 publish = false
 edition.workspace = true
 license.workspace = true

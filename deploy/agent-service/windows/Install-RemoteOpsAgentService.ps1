@@ -39,10 +39,29 @@ $statusFile = Join-Path $resolvedDataRoot 'runtime-status.json'
 Copy-Item -LiteralPath $resolvedExecutable -Destination $installedExecutable -Force
 Copy-Item -LiteralPath $resolvedConfig -Destination $installedConfig -Force
 
-icacls.exe $resolvedDataRoot /inheritance:r /grant:r `
-    '*S-1-5-18:(OI)(CI)(F)' `
-    '*S-1-5-32-544:(OI)(CI)(F)' `
-    '*S-1-5-19:(OI)(CI)(M)' | Out-Null
+$installAclArgs = @(
+    $resolvedInstallRoot, '/inheritance:r', '/grant:r',
+    '*S-1-5-18:(OI)(CI)(F)',
+    '*S-1-5-32-544:(OI)(CI)(F)',
+    '*S-1-5-32-545:(OI)(CI)(RX)'
+)
+if (-not $AllowLocalSystem) {
+    $installAclArgs += '*S-1-5-19:(OI)(CI)(RX)'
+}
+& icacls.exe @installAclArgs | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "无法设置 Agent 服务程序目录 ACL：$resolvedInstallRoot"
+}
+
+$dataAclArgs = @(
+    $resolvedDataRoot, '/inheritance:r', '/grant:r',
+    '*S-1-5-18:(OI)(CI)(F)',
+    '*S-1-5-32-544:(OI)(CI)(F)'
+)
+if (-not $AllowLocalSystem) {
+    $dataAclArgs += '*S-1-5-19:(OI)(CI)(M)'
+}
+& icacls.exe @dataAclArgs | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "无法设置 Agent 服务数据目录 ACL：$resolvedDataRoot"
 }

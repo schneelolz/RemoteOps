@@ -322,7 +322,7 @@ impl RuntimeHost {
                 let mut updated = self.config.clone();
                 updated.default_full_control = full;
                 let saved = updated
-                    .save_for_product(&self.profile, &self.config_path, false)
+                    .save_for_product(&self.profile, &self.config_path, !self.explicit_config)
                     .map_err(|e| safe(&e.to_string()))?;
                 self.config = updated;
                 self.config_path = saved;

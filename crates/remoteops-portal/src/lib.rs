@@ -194,6 +194,35 @@ impl PortalStore {
         }
         Some(candidate)
     }
+    fn legacy_numeric_code(&self, id: Uuid, nonce: i64) -> String {
+        let bytes = self.mac(
+            b"remoteops-portal-code-v1\0",
+            format!("{id}:{nonce}").as_bytes(),
+        );
+        format!(
+            "{:09}",
+            u32::from_be_bytes(bytes[..4].try_into().expect("摘要长度固定")) % 1_000_000_000
+        )
+    }
+    fn replay_code(&self, id: Uuid, nonce: i64, expected_hash: &[u8]) -> PortalResult<String> {
+        if let Some(code) = self.candidate_code(id, nonce)
+            && self
+                .mac(b"remoteops-portal-code-index-v1\0", code.as_bytes())
+                .as_slice()
+                == expected_hash
+        {
+            return Ok(code);
+        }
+        let legacy = self.legacy_numeric_code(id, nonce);
+        if self
+            .mac(b"remoteops-portal-code-index-v1\0", legacy.as_bytes())
+            .as_slice()
+            == expected_hash
+        {
+            return Ok(legacy);
+        }
+        Err(PortalError::Storage)
+    }
     fn resume_token(&self, id: Uuid) -> String {
         format!(
             "ropr1.{id}.{}",
@@ -493,16 +522,20 @@ impl PortalStore {
         admin::require_target_ready(&tx, &asset.target_id)?;
         check_target(&asset, target)?;
         let fingerprint = encode(&(asset_id, target.agent_id, target.boot_id, &request))?;
-        let prior:Option<(String,String,i64)>=tx.query_row("SELECT id,request_data,nonce FROM portal_invitations WHERE principal_id=?1 AND idempotency_key=?2",params![principal_id.to_string(),request.idempotency_key.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        if let Some((id, stored, nonce)) = prior {
+        let prior: Option<(String, String, i64, Vec<u8>)> = tx
+            .query_row(
+                "SELECT id,request_data,nonce,code_hash FROM portal_invitations WHERE principal_id=?1 AND idempotency_key=?2",
+                params![principal_id.to_string(), request.idempotency_key.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((id, stored, nonce, code_hash)) = prior {
             if stored != fingerprint {
                 return Err(PortalError::Conflict);
             }
             let invitation = read_invitation(&tx, &id, now)?;
             require_issued(&invitation)?;
-            let code = self
-                .candidate_code(parse_id(&id)?, nonce)
-                .ok_or(PortalError::Storage)?;
+            let code = self.replay_code(parse_id(&id)?, nonce, &code_hash)?;
             tx.commit()?;
             return Ok(IssuedInvitation {
                 invitation,

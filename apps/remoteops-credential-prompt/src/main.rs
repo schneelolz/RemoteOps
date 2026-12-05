@@ -263,6 +263,22 @@ $form.Add_Shown({
   $password.Focus()
   $password.Select()
 })
+$deadline = [DateTime]::UtcNow.AddSeconds([int]$inputJson.timeout_seconds)
+$watchdog = New-Object Windows.Forms.Timer
+$watchdog.Interval = 1000
+$watchdog.Add_Tick({
+  $parentGone = $false
+  if ($inputJson.parent_pid -gt 0) {
+    try { [void](Get-Process -Id ([int]$inputJson.parent_pid) -ErrorAction Stop) } catch { $parentGone = $true }
+  }
+  if ($parentGone -or [DateTime]::UtcNow -ge $deadline) {
+    $watchdog.Stop()
+    $form.DialogResult = [Windows.Forms.DialogResult]::Cancel
+    $form.Close()
+  }
+})
+$form.Add_FormClosed({ $watchdog.Stop(); $watchdog.Dispose() })
+$watchdog.Start()
 $result = $form.ShowDialog()
 if ($result -ne [Windows.Forms.DialogResult]::OK) {
   [Console]::Out.Write('{"action":"cancel","password":""}')
@@ -278,8 +294,16 @@ $password.Clear()
         "command_sha256": command_sha256,
         "language": language,
         "browser": browser,
+        "parent_pid": std::process::id(),
+        "timeout_seconds": 180,
     });
-    let mut child = Command::new("powershell.exe")
+    let powershell = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+    let mut child = Command::new(powershell)
         .args([
             "-NoLogo",
             "-NoProfile",

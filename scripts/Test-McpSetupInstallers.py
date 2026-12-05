@@ -71,7 +71,7 @@ fn main() {
     if args.iter().any(|a| a == "--version") {
         if args[0].contains("credential-prompt") {
             println!("remoteops-credential-prompt {}", env::var("INSTALLER_TEST_PROMPT_VERSION")
-                .unwrap_or_else(|_| "0.2.0-preview.7".to_owned()));
+                .unwrap_or_else(|_| "0.2.0-preview.8".to_owned()));
         } else { println!("remoteops-controller-mcp {}", env::var("INSTALLER_TEST_MCP_VERSION")
             .unwrap_or_else(|_| "@MCP_VERSION@".to_owned())); }
         return;
@@ -638,7 +638,7 @@ class InstallerTests(unittest.TestCase):
             content = (directory / name).read_bytes()
             entries.append({"file": name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()})
         manifest = {"schema_version": 1, "component": "remoteops-mcp", "version": VERSION,
-                    "credential_prompt_version": "0.2.0-preview.7", "protocol": 20,
+                    "credential_prompt_version": "0.2.0-preview.8", "protocol": 20,
                     "contains_credentials": False, "files": entries}
         path = directory / "manifest.json"
         path.write_text(json.dumps(manifest), encoding="utf-8")

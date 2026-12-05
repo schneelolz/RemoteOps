@@ -8,9 +8,12 @@ use sha2::{Digest, Sha256};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 use tokio::time::timeout;
+
+/// Windows-MCP Named Pipe 单条响应上限（8 MiB），防止恶意或异常进程耗尽内存。
+const MAX_PIPE_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// 创建不分配控制台且随监管器释放而终止的后台进程。
 fn provider_process_command(executable: &std::path::Path) -> Command {
@@ -213,20 +216,28 @@ impl WindowsMcpSupervisor {
             .map_err(|_| "写入 Windows-MCP Named Pipe 超时".to_owned())?
             .map_err(|error| format!("写入 Windows-MCP Named Pipe 失败：{error}"))?;
         let mut line = String::new();
-        timeout(
-            Duration::from_secs(30),
-            BufReader::new(&mut pipe).read_line(&mut line),
-        )
-        .await
-        .map_err(|_| "读取 Windows-MCP Named Pipe 超时".to_owned())?
-        .map_err(|error| format!("读取 Windows-MCP Named Pipe 失败：{error}"))?;
+        let mut reader = BufReader::new(pipe.take((MAX_PIPE_RESPONSE_BYTES + 1) as u64));
+        let read = timeout(Duration::from_secs(30), reader.read_line(&mut line))
+            .await
+            .map_err(|_| "读取 Windows-MCP Named Pipe 超时".to_owned())?
+            .map_err(|error| format!("读取 Windows-MCP Named Pipe 失败：{error}"))?;
+        if read == 0 {
+            return Err("Windows-MCP Named Pipe 在返回响应前已关闭".into());
+        }
+        if line.len() > MAX_PIPE_RESPONSE_BYTES {
+            return Err("Windows-MCP Named Pipe 响应超过 8 MiB 上限".into());
+        }
         serde_json::from_str(line.trim())
             .map_err(|error| format!("Windows-MCP 返回无效 JSON：{error}"))
     }
 }
 
 fn default_pipe_name() -> String {
-    format!(r"\\.\pipe\RemoteOps-windows-mcp-{}", std::process::id())
+    format!(
+        r"\\.\pipe\RemoteOps-windows-mcp-{}-{}",
+        std::process::id(),
+        remoteops_domain::RequestId::new()
+    )
 }
 
 /// 交互式 Session 的安全门禁，供 UIA 和输入后端共同使用。
@@ -279,6 +290,15 @@ pub fn validate_pipe_name(name: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn default_pipe_name_is_randomized_within_remoteops_namespace() {
+        let first = default_pipe_name();
+        let second = default_pipe_name();
+        assert_ne!(first, second);
+        validate_pipe_name(&first).expect("随机 Pipe 名称应符合命名空间限制");
+        validate_pipe_name(&second).expect("随机 Pipe 名称应符合命名空间限制");
+    }
+
     #[tokio::test]
     async fn supervised_console_process_does_not_allocate_a_console() {
         let executable =

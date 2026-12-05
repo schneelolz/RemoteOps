@@ -19,6 +19,10 @@ function Assert-SafeChildPath([string]$Path, [string]$Root, [string]$Label) {
         -not $resolvedPath.StartsWith($requiredPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
         throw "拒绝清理不在 $Label 子目录下的路径：$resolvedPath"
     }
+    $item = Get-Item -LiteralPath $resolvedPath -Force -ErrorAction SilentlyContinue
+    if ($null -ne $item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "拒绝清理符号链接或挂载点目录：$resolvedPath"
+    }
     return $resolvedPath
 }
 

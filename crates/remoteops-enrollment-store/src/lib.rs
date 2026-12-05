@@ -64,11 +64,18 @@ pub struct AuthenticatedInstallation {
     pub tool_management: bool,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum StoreKind {
+    Mcp,
+    Human,
+}
+
 /// `SQLite`-backed enrollment authority. Independent processes coordinate through
 /// `SQLite` IMMEDIATE transactions, not only through this process-local mutex.
 pub struct EnrollmentStore {
     connection: Mutex<Connection>,
     owner_id: ControllerOwnerId,
+    kind: StoreKind,
 }
 
 /// Convenient host-facing name.
@@ -214,10 +221,26 @@ impl EnrollmentStore {
         }
         verify_contents(&transaction, owner_id)?;
         transaction.commit()?;
+        let kind = if application_id == HUMAN_APPLICATION_ID {
+            StoreKind::Human
+        } else {
+            StoreKind::Mcp
+        };
         Ok(Self {
             connection: Mutex::new(connection),
             owner_id,
+            kind,
         })
+    }
+
+    fn require_kind(&self, expected: StoreKind) -> Result<(), StoreError> {
+        if self.kind == expected {
+            Ok(())
+        } else {
+            Err(StoreError::InvalidInput(
+                "enrollment store kind mismatch".into(),
+            ))
+        }
     }
 
     /// 清除已经失去身份连续性的设备授权。
@@ -225,6 +248,7 @@ impl EnrollmentStore {
     /// # Errors
     /// 无法清除时拒绝注册替代设备。
     pub fn forget_device_grants(&self, agent: Uuid) -> Result<(), StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         self.connection()?.execute(
             "DELETE FROM enrollment_device_grants WHERE agent_id = ?1",
             [agent.to_string()],
@@ -237,6 +261,7 @@ impl EnrollmentStore {
     /// # Errors
     /// 无法读取授权时返回错误。
     pub fn list_device_grants(&self, installation: Uuid) -> Result<Vec<Uuid>, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         let connection = self.connection()?;
         let mut query = connection.prepare(
             "SELECT agent_id FROM enrollment_device_grants JOIN enrollment_clients USING (installation_id)
@@ -253,6 +278,7 @@ impl EnrollmentStore {
     /// # Errors
     /// 数据库不可用时返回错误。
     pub fn has_device_grant(&self, installation: Uuid, agent: Uuid) -> Result<bool, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         Ok(self.connection()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM enrollment_device_grants JOIN enrollment_clients USING (installation_id)
              WHERE installation_id = ?1 AND agent_id = ?2 AND revoked = 0)",
@@ -270,6 +296,7 @@ impl EnrollmentStore {
         agent: Uuid,
         enabled: bool,
     ) -> Result<bool, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         if agent.is_nil() {
             return Err(StoreError::InvalidInput("device must not be nil".into()));
         }
@@ -365,6 +392,7 @@ impl EnrollmentStore {
         request: CreateGrantRequest,
         now: DateTime<Utc>,
     ) -> Result<CreateGrantResponse, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         self.issue(request, now, None, None)
     }
 
@@ -378,6 +406,7 @@ impl EnrollmentStore {
         until: Option<DateTime<Utc>>,
         endpoints: AdvertisedEndpoints,
     ) -> Result<CreateGrantResponse, StoreError> {
+        self.require_kind(StoreKind::Human)?;
         if until.is_some_and(|end| end <= now) {
             return Err(StoreError::InvalidInput(
                 "device expiry must be in the future".into(),
@@ -585,6 +614,7 @@ impl EnrollmentStore {
         request: RedeemRequest,
         now: DateTime<Utc>,
     ) -> Result<RedeemResponse, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         self.exchange(request, now, Redemption::Compatible)
     }
 
@@ -596,6 +626,7 @@ impl EnrollmentStore {
         request: RedeemRequest,
         now: DateTime<Utc>,
     ) -> Result<RedeemResponse, StoreError> {
+        self.require_kind(StoreKind::Human)?;
         self.exchange(request, now, Redemption::FirstUse)
     }
 
@@ -607,6 +638,7 @@ impl EnrollmentStore {
         request: RedeemRequest,
         now: DateTime<Utc>,
     ) -> Result<RedeemResponse, StoreError> {
+        self.require_kind(StoreKind::Human)?;
         self.exchange(request, now, Redemption::Recover)
     }
 
@@ -719,6 +751,7 @@ impl EnrollmentStore {
         token: &str,
         now: DateTime<Utc>,
     ) -> Result<AuthenticatedInstallation, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         self.authenticate(token, now, "roc1.")
     }
 
@@ -730,6 +763,7 @@ impl EnrollmentStore {
         token: &str,
         now: DateTime<Utc>,
     ) -> Result<AuthenticatedInstallation, StoreError> {
+        self.require_kind(StoreKind::Human)?;
         self.authenticate(token, now, "roh1.")
     }
 
@@ -737,6 +771,7 @@ impl EnrollmentStore {
     /// # Errors
     /// 无绑定记录、已撤销或存储不可用时拒绝。
     pub fn device_until(&self, id: Uuid) -> Result<Option<DateTime<Utc>>, StoreError> {
+        self.require_kind(StoreKind::Human)?;
         let connection = self.connection()?;
         device_until(&connection, id)
     }
@@ -749,6 +784,7 @@ impl EnrollmentStore {
         id: Uuid,
         until: Option<DateTime<Utc>>,
     ) -> Result<(), StoreError> {
+        self.require_kind(StoreKind::Human)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         device_until(&transaction, id)?;
@@ -805,6 +841,7 @@ impl EnrollmentStore {
         installation_id: Uuid,
         enabled: bool,
     ) -> Result<bool, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let client =
@@ -826,6 +863,7 @@ impl EnrollmentStore {
     /// # Errors
     /// 存储不可用或记录损坏时拒绝。
     pub fn has_tool_management(&self, installation_id: Uuid) -> Result<bool, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         let connection = self.connection()?;
         Ok(read_client(&connection, installation_id)?
             .is_some_and(|client| !client.revoked && client.tool_management))

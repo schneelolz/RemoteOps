@@ -664,3 +664,52 @@ fn portal_issues_and_accepts_mixed_nine_char_alphanumeric_codes() {
         Err(PortalError::Unauthorized)
     ));
 }
+
+#[test]
+fn issue_replay_preserves_legacy_numeric_code_after_upgrade() {
+    let f = fixture();
+    let now = Utc::now();
+    let req = request();
+    let issued = f
+        .store
+        .issue(
+            f.principal.principal.principal_id,
+            "asset-a",
+            f.target,
+            req,
+            &[],
+            now,
+        )
+        .unwrap();
+    // 模拟升级前已写入数据库的旧 9 位纯数字邀请行（nonce=0 且 code_hash 为旧算法摘要）。
+    let legacy_code = f
+        .store
+        .legacy_numeric_code(issued.invitation.invitation_id, 0);
+    let legacy_hash = f
+        .store
+        .mac(b"remoteops-portal-code-index-v1\0", legacy_code.as_bytes());
+    f.store
+        .db()
+        .unwrap()
+        .execute(
+            "UPDATE portal_invitations SET nonce=0, code_hash=?1 WHERE id=?2",
+            params![
+                legacy_hash.as_slice(),
+                issued.invitation.invitation_id.to_string()
+            ],
+        )
+        .unwrap();
+    let replayed = f
+        .store
+        .issue(
+            f.principal.principal.principal_id,
+            "asset-a",
+            f.target,
+            req,
+            &[],
+            now,
+        )
+        .unwrap();
+    assert_eq!(replayed.code, legacy_code);
+    assert!(f.store.code_reserved(&legacy_code, now).unwrap());
+}

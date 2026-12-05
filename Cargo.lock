@@ -3968,7 +3968,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remoteops-agent"
-version = "0.2.0-preview.43"
+version = "0.2.0-preview.44"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4017,7 +4017,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-agent-gui"
-version = "0.2.0-preview.36"
+version = "0.2.0-preview.37"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4239,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-controller-mcp"
-version = "0.2.0-preview.38"
+version = "0.2.0-preview.39"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4280,7 +4280,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-credential-prompt"
-version = "0.2.0-preview.7"
+version = "0.2.0-preview.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -4501,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-relay"
-version = "0.2.0-preview.35"
+version = "0.2.0-preview.36"
 dependencies = [
  "anyhow",
  "argon2",

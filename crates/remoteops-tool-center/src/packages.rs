@@ -108,15 +108,20 @@ pub(crate) fn hash_archive(path: &Path) -> Result<(u64, String)> {
     Ok((total, format!("{:x}", hash.finalize())))
 }
 
-pub(crate) async fn validate(path: PathBuf) -> Result<()> {
+pub(crate) async fn validate(path: PathBuf, scratch_root: PathBuf) -> Result<()> {
     tokio::task::spawn_blocking(move || {
-        remoteops_resources::validate_archive(&path).map_err(|e| error(&e.code, &e.message))
+        remoteops_resources::validate_archive_in(&path, &scratch_root)
+            .map_err(|e| error(&e.code, &e.message))
     })
     .await
     .map_err(|_| error("package_worker_failed", "包校验工作线程失败"))?
 }
 
-pub(crate) async fn finish(mut upload: Upload, root: &Path) -> Result<PackageReceipt> {
+pub(crate) async fn finish(
+    mut upload: Upload,
+    packages_root: &Path,
+    scratch_root: &Path,
+) -> Result<PackageReceipt> {
     if upload.offset != upload.size {
         return Err(error("incomplete_upload", "上传尚未完成"));
     }
@@ -128,8 +133,12 @@ pub(crate) async fn finish(mut upload: Upload, root: &Path) -> Result<PackageRec
     if size != upload.size || sha256 != upload.sha256 {
         return Err(error("hash_mismatch", "上传包的大小或 SHA-256 不符"));
     }
-    validate(upload.archive.path().to_path_buf()).await?;
-    let target = root.join(format!("{sha256}.zip"));
+    validate(
+        upload.archive.path().to_path_buf(),
+        scratch_root.to_path_buf(),
+    )
+    .await?;
+    let target = packages_root.join(format!("{sha256}.zip"));
     if let Err(persist) = upload.archive.persist_noclobber(&target) {
         if !target.exists() {
             return Err(storage(persist.error));
@@ -248,7 +257,7 @@ pub(crate) async fn import_external_with_client(
     if size == 0 || expected.is_some_and(|expected| expected != sha256) {
         return Err(error("hash_mismatch", "外部 ZIP 的大小或 SHA-256 不符"));
     }
-    validate(archive.path().to_path_buf()).await?;
+    validate(archive.path().to_path_buf(), root.to_path_buf()).await?;
     Ok(PackageReceipt {
         size,
         sha256,

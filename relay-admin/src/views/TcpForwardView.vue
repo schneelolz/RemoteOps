@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { onMounted, ref } from "vue";
 import { Plus, Trash2, RefreshCw, Save } from "@lucide/vue";
-import { apiFetch } from "../services/core.js";
+import { apiFetch, randomUuid } from "../services/core.js";
 
 interface Rule {
   id: string;
@@ -44,7 +44,7 @@ async function load() {
 
 function add() {
   rules.value.push({
-    id: crypto.randomUUID(),
+    id: randomUuid(),
     host: "",
     port: 80,
     agent_id: null,
@@ -53,6 +53,14 @@ function add() {
     expires_at: null,
   });
   message.value = "";
+}
+
+function parseIsoDate(value: string): string {
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    throw new Error("到期时间格式无效，请重新选择");
+  }
+  return date.toISOString();
 }
 
 async function save() {
@@ -69,9 +77,7 @@ async function save() {
         agent_id: rule.agent_id?.trim() || null,
         installation_id: rule.installation_id?.trim() || null,
         purpose: rule.purpose.trim(),
-        expires_at: rule.expires_at
-          ? new Date(rule.expires_at).toISOString()
-          : null,
+        expires_at: rule.expires_at ? parseIsoDate(rule.expires_at) : null,
       })),
       approval_contact: contact.value,
       updated_at: updatedAt.value,
@@ -98,13 +104,19 @@ async function save() {
 function dateValue(value: string | null) {
   if (!value) return "";
   const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "";
   date.setMinutes(date.getMinutes() - date.getTimezoneOffset());
   return date.toISOString().slice(0, 16);
 }
 
 function changeDate(rule: Rule, event: Event) {
   const value = (event.target as HTMLInputElement).value;
-  rule.expires_at = value ? new Date(value).toISOString() : null;
+  if (!value) {
+    rule.expires_at = null;
+    return;
+  }
+  const date = new Date(value);
+  rule.expires_at = Number.isNaN(date.getTime()) ? null : date.toISOString();
 }
 
 onMounted(load);

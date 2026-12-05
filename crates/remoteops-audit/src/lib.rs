@@ -42,6 +42,10 @@ impl Default for Redactor {
                     r"(?i)\b(AccountKey|SharedAccessSignature|ClientSecret|PrivateKey)\s*=\s*([^;\s]+)",
                 )
                 .expect("内置脱敏正则必须有效"),
+                Regex::new(
+                    r"\b(?:roc1|roh1|ropp1|rope1|ropr1)\.[A-Za-z0-9._~-]{12,}|\b(?:remoteops-setup-v1|remoteops-human-setup-v1)\.[A-Za-z0-9._~-]{12,}",
+                )
+                .expect("内置脱敏正则必须有效"),
             ],
         }
     }
@@ -71,8 +75,11 @@ impl Redactor {
         value = self.rules[6]
             .replace_all(&value, "[REDACTED JWT]")
             .into_owned();
-        self.rules[7]
+        value = self.rules[7]
             .replace_all(&value, "$1=[REDACTED]")
+            .into_owned();
+        self.rules[8]
+            .replace_all(&value, "[REDACTED REMOTEOPS TOKEN]")
             .into_owned()
     }
 }
@@ -201,7 +208,7 @@ impl JsonlAuditStore {
             .lock()
             .map_err(|_| io::Error::other("审计文件锁已损坏"))?;
         let destination = destination.as_ref();
-        if destination == self.path {
+        if paths_refer_to_same_target(&self.path, destination)? {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "审计导出目标不能覆盖源文件",
@@ -253,21 +260,56 @@ fn ensure_parent(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn reject_symlink(path: &Path) -> io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "审计路径不允许使用符号链接",
+        )),
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn normalized_compare_path(path: &Path) -> io::Result<PathBuf> {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return Ok(canonical);
+    }
+    let absolute = std::path::absolute(path)?;
+    if let (Some(parent), Some(name)) = (absolute.parent(), absolute.file_name())
+        && let Ok(canonical_parent) = std::fs::canonicalize(parent)
+    {
+        return Ok(canonical_parent.join(name));
+    }
+    Ok(absolute)
+}
+
+fn paths_refer_to_same_target(source: &Path, destination: &Path) -> io::Result<bool> {
+    if destination == source {
+        return Ok(true);
+    }
+    reject_symlink(destination)?;
+    Ok(normalized_compare_path(source)? == normalized_compare_path(destination)?)
+}
+
 fn open_private_append(path: &Path) -> io::Result<File> {
+    reject_symlink(path)?;
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     set_private_create_mode(&mut options);
     let file = options.open(path)?;
-    set_private_file_permissions(path)?;
+    set_private_file_permissions(&file)?;
     Ok(file)
 }
 
 fn create_private_file(path: &Path) -> io::Result<File> {
+    reject_symlink(path)?;
     let mut options = OpenOptions::new();
     options.create(true).truncate(true).write(true);
     set_private_create_mode(&mut options);
     let file = options.open(path)?;
-    set_private_file_permissions(path)?;
+    set_private_file_permissions(&file)?;
     Ok(file)
 }
 
@@ -295,15 +337,15 @@ fn set_private_directory_permissions(_path: &Path) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn set_private_file_permissions(path: &Path) -> io::Result<()> {
+fn set_private_file_permissions(file: &File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
 
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))
 }
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-fn set_private_file_permissions(_path: &Path) -> io::Result<()> {
+fn set_private_file_permissions(_file: &File) -> io::Result<()> {
     Ok(())
 }
 
@@ -415,5 +457,41 @@ mod tests {
         assert_eq!(event.owner_id, None);
         assert_eq!(event.controller_instance_id, None);
         assert_eq!(event.permission_mode, PermissionMode::ApprovalRequired);
+    }
+
+    #[test]
+    fn redacts_remoteops_tokens_and_rejects_dot_alias_self_export() {
+        let redactor = Redactor::default();
+        let text = "roc1.00000000-0000-0000-0000-000000000001.secretvalue123 roh1.00000000-0000-0000-0000-000000000002.humansecret123 remoteops-setup-v1.eyJzdWJqb2luIjoxfQ";
+        let redacted = redactor.redact(text);
+        assert!(!redacted.contains("secretvalue123"));
+        assert!(!redacted.contains("humansecret123"));
+        assert!(!redacted.contains("eyJzdWJqb2luIjoxfQ"));
+        assert!(redacted.contains("[REDACTED REMOTEOPS TOKEN]"));
+
+        let test_root = std::env::temp_dir().join(format!(
+            "remoteops-audit-self-{}",
+            remoteops_domain::SessionId::new()
+        ));
+        let log_path = test_root.join("audit.jsonl");
+        let store = JsonlAuditStore::new(&log_path);
+        let session_id = SessionId::new();
+        store
+            .append(&AuditEvent {
+                session_id,
+                request_id: None,
+                owner_id: None,
+                controller_instance_id: None,
+                source: EventSource::Ai,
+                action: "check".into(),
+                result: "ok".into(),
+                approval: ApprovalState::NotRequired,
+                permission_mode: PermissionMode::ReadOnly,
+                occurred_at: Utc::now(),
+            })
+            .unwrap();
+        let alias = test_root.join(".").join("audit.jsonl");
+        assert!(store.export_session(session_id, alias).is_err());
+        let _ = std::fs::remove_dir_all(test_root);
     }
 }

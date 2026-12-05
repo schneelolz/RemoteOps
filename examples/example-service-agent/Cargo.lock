@@ -1610,7 +1610,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remoteops-agent"
-version = "0.2.0-preview.43"
+version = "0.2.0-preview.44"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1684,6 +1684,7 @@ version = "0.2.0-preview.6"
 dependencies = [
  "async-trait",
  "base64",
+ "libc",
  "local-encoding-ng",
  "process-wrap",
  "remoteops-domain",

@@ -30,6 +30,7 @@ pub struct ToolCenter {
     uploads: Arc<Mutex<HashMap<String, Upload>>>,
     cached: Arc<RwLock<ToolCatalog>>,
     changes: tokio::sync::broadcast::Sender<ToolCatalog>,
+    import_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl ToolCenter {
@@ -41,10 +42,12 @@ impl ToolCenter {
         let root = root.as_ref();
         std::fs::create_dir_all(root).map_err(storage)?;
         reject_link(root)?;
+        set_private_dir_mode(root)?;
         for name in ["packages", "uploads"] {
             let directory = root.join(name);
             std::fs::create_dir_all(&directory).map_err(storage)?;
             reject_link(&directory)?;
+            set_private_dir_mode(&directory)?;
         }
         let database = root.join("tools.sqlite3");
         if database.exists() {
@@ -58,6 +61,7 @@ impl ToolCenter {
                 | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )
         .map_err(storage)?;
+        set_private_file_mode(&database)?;
         connection
             .busy_timeout(Duration::from_secs(2))
             .map_err(storage)?;
@@ -112,6 +116,7 @@ impl ToolCenter {
             uploads: Arc::default(),
             cached: Arc::new(RwLock::new(cached)),
             changes,
+            import_semaphore: Arc::new(tokio::sync::Semaphore::new(2)),
         })
     }
 
@@ -230,6 +235,9 @@ impl ToolCenter {
         if actor.trim().is_empty() || actor.len() > 256 || !valid_id(&request.request_id) {
             return Err(error("invalid_management_request", "操作者或请求标识无效"));
         }
+        if !*authorization.read().map_err(storage)? {
+            return Err(error("tool_management_denied", "工具管理权限已撤销"));
+        }
         let center = self.clone();
         let checked = request.clone();
         let operator = actor.to_string();
@@ -240,7 +248,15 @@ impl ToolCenter {
         {
             return Ok(response);
         }
-        let receipt = self.prepare_receipt(actor, &request.command).await?;
+        let receipt = if matches!(
+            request.command,
+            ToolCenterCommand::ImportExternal { .. } | ToolCenterCommand::FinishUpload { .. }
+        ) {
+            let _permit = self.import_semaphore.acquire().await.map_err(storage)?;
+            self.prepare_receipt(actor, &request.command).await?
+        } else {
+            self.prepare_receipt(actor, &request.command).await?
+        };
         let center = self.clone();
         let committed = request.clone();
         let operator = actor.to_string();
@@ -380,7 +396,14 @@ impl ToolCenter {
                     tokio::task::spawn_blocking(move || center.take_upload(&operator, &id))
                         .await
                         .map_err(storage)??;
-                Some(packages::finish(upload, &self.root.join("packages")).await?)
+                Some(
+                    packages::finish(
+                        upload,
+                        &self.root.join("packages"),
+                        &self.root.join("uploads"),
+                    )
+                    .await?,
+                )
             }
             _ => None,
         })
@@ -1013,6 +1036,30 @@ fn apply_tests(package: &mut crate::ToolPackage) {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn set_private_dir_mode(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(storage)
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn set_private_dir_mode(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn set_private_file_mode(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(storage)
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn set_private_file_mode(_path: &Path) -> Result<()> {
+    Ok(())
 }
 
 const SCHEMA: &str = "

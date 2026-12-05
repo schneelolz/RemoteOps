@@ -136,7 +136,13 @@ function Assert-RemoteOpsTargetUnchanged([IntPtr]$initialHandle) {
 
 #[cfg(windows)]
 fn hidden_powershell_command() -> tokio::process::Command {
-    let mut command = tokio::process::Command::new("powershell.exe");
+    let executable = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+    let mut command = tokio::process::Command::new(executable);
     // 后台采集进程不能弹出控制台或抢占 RDP 前台窗口。
     command.creation_flags(0x0800_0000);
     command.kill_on_drop(true);

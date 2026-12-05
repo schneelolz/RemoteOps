@@ -737,6 +737,13 @@ impl AgentPermissionControl {
     /// 更新已成功保存的默认偏好，不改变当前授权。
     pub fn set_default_full_control(&self, enabled: bool) {
         self.default_full.store(enabled, Ordering::SeqCst);
+        if enabled {
+            // 用户显式重新开启默认完全控制时，清除此前降级导致的进程级自动授权抑制。
+            self.auto_suppressed.store(false, Ordering::SeqCst);
+            if let Ok(mut revoked) = self.locally_revoked.write() {
+                *revoked = None;
+            }
+        }
     }
     /// 向运行中的 Agent 提交用户选中的 AI 绑定，结果由中继撤销通知确认。
     ///
@@ -1634,6 +1641,9 @@ async fn run_agent_with_event_sink(
         },
     );
 
+    let base_retry_seconds = config.retry_seconds.max(1);
+    let mut consecutive_failures: u32 = 0;
+
     loop {
         if *shutdown.borrow() {
             break;
@@ -1652,21 +1662,28 @@ async fn run_agent_with_event_sink(
         let stream = match connect {
             Ok(stream) => stream,
             Err(error) => {
-                warn!(error = %error, "连接 Relay 失败，将自动重试");
+                let retry_seconds = reconnect_backoff_seconds(
+                    base_retry_seconds,
+                    consecutive_failures,
+                    agent_instance_id,
+                );
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                warn!(error = %error, retry_seconds, "连接 Relay 失败，将自动重试");
                 emit_agent_event(
                     event_sender.as_ref(),
                     AgentEvent::Reconnecting {
                         message: format!("无法连接 Relay：{error}"),
-                        retry_seconds: config.retry_seconds.max(1),
+                        retry_seconds,
                     },
                 );
                 tokio::select! {
-                    () = sleep(Duration::from_secs(config.retry_seconds.max(1))) => {}
+                    () = sleep(Duration::from_secs(retry_seconds)) => {}
                     () = wait_for_shutdown(&mut shutdown) => break,
                 }
                 continue;
             }
         };
+        let connected_at = Instant::now();
         let current_resume_token = resume_token.lock().await.clone();
         startup_timing(event_sender.as_ref(), "tls_connection", tls_started);
         startup_timing(
@@ -1722,19 +1739,28 @@ async fn run_agent_with_event_sink(
         {
             Ok(()) => break,
             Err(error) => {
-                error!(error = %error, "Relay 连接中断");
+                if connected_at.elapsed() >= Duration::from_secs(30) {
+                    consecutive_failures = 0;
+                }
+                let retry_seconds = reconnect_backoff_seconds(
+                    base_retry_seconds,
+                    consecutive_failures,
+                    agent_instance_id,
+                );
+                consecutive_failures = consecutive_failures.saturating_add(1);
+                error!(error = %error, retry_seconds, "Relay 连接中断");
                 emit_agent_event(
                     event_sender.as_ref(),
                     AgentEvent::Reconnecting {
                         message: format!("Relay 连接已中断：{error}"),
-                        retry_seconds: config.retry_seconds.max(1),
+                        retry_seconds,
                     },
                 );
+                tokio::select! {
+                    () = sleep(Duration::from_secs(retry_seconds)) => {}
+                    () = wait_for_shutdown(&mut shutdown) => break,
+                }
             }
-        }
-        tokio::select! {
-            () = sleep(Duration::from_secs(config.retry_seconds.max(1))) => {}
-            () = wait_for_shutdown(&mut shutdown) => break,
         }
     }
     close_agent_resources(&shell_sessions, &serial_sessions).await;
@@ -1742,6 +1768,25 @@ async fn run_agent_with_event_sink(
     enrichment.abort();
     emit_agent_event(event_sender.as_ref(), AgentEvent::Stopped);
     Ok(())
+}
+
+/// 计算断线重连的指数退避秒数（含确定性抖动，避免大规模终端同时雪崩重连）。
+fn reconnect_backoff_seconds(
+    base_seconds: u64,
+    consecutive_failures: u32,
+    agent_instance_id: AgentInstanceId,
+) -> u64 {
+    let base = base_seconds.max(1);
+    let max_delay = base.max(60);
+    let shift = consecutive_failures.min(6);
+    let exp = base.saturating_mul(1_u64 << shift).min(max_delay);
+    if consecutive_failures == 0 {
+        return exp;
+    }
+    let seed = u64::from(agent_instance_id.as_uuid().as_bytes()[0])
+        .wrapping_add(u64::from(consecutive_failures));
+    let jitter = seed % ((exp / 4).max(1) + 1);
+    exp.saturating_add(jitter).min(max_delay)
 }
 
 async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
@@ -2768,7 +2813,10 @@ fn observe_control_transition(
     control: &AgentPermissionControl,
 ) {
     // Only an authoritative, newer explicit downgrade of this binding is revocation.
-    // Expiry, initial synchronization, and delayed events are not user intent.
+    // Expiry, initial synchronization, delayed events, and MCP self-downgrades are not local revocation.
+    if state.source == Some(ControlSource::Mcp) {
+        return;
+    }
     if bindings
         .values()
         .filter_map(|b| b.control_state.as_ref())
@@ -5227,11 +5275,26 @@ fn shell_executable(kind: ShellKind) -> &'static str {
     }
 }
 
+fn resolve_windows_system_executable(relative: &str, fallback: &str) -> std::ffi::OsString {
+    if cfg!(windows)
+        && let Some(system_root) = std::env::var_os("SystemRoot")
+    {
+        let candidate = PathBuf::from(system_root).join(relative);
+        if candidate.is_file() {
+            return candidate.into_os_string();
+        }
+    }
+    std::ffi::OsString::from(fallback)
+}
+
 fn shell_version(kind: ShellKind) -> Option<String> {
     match kind {
         ShellKind::Cmd => windows_cmd_version(),
         ShellKind::WindowsPowerShell => command_summary_line(
-            "powershell.exe",
+            resolve_windows_system_executable(
+                r"System32\WindowsPowerShell\v1.0\powershell.exe",
+                "powershell.exe",
+            ),
             &[
                 "-NoLogo",
                 "-NoProfile",
@@ -5271,7 +5334,10 @@ fn operating_system_version() -> Option<String> {
 }
 
 fn windows_cmd_version() -> Option<String> {
-    command_summary_line_utf16_le("cmd.exe", &["/d", "/u", "/c", "ver"])
+    command_summary_line_utf16_le(
+        resolve_windows_system_executable(r"System32\cmd.exe", "cmd.exe"),
+        &["/d", "/u", "/c", "ver"],
+    )
 }
 
 fn command_summary_line(
@@ -5291,7 +5357,10 @@ fn command_summary_line(
     summary_line(&text)
 }
 
-fn command_summary_line_utf16_le(executable: &str, arguments: &[&str]) -> Option<String> {
+fn command_summary_line_utf16_le(
+    executable: impl AsRef<std::ffi::OsStr>,
+    arguments: &[&str],
+) -> Option<String> {
     let output = background_command(executable)
         .args(arguments)
         .output()
@@ -7237,9 +7306,17 @@ mod tests {
         observe_control_transition(&bindings, &state, &control);
         assert!(!control.auto_suppressed.load(Ordering::SeqCst));
         state.agent_generation = old.agent_generation;
+        // MCP 主动切回逐项确认不应永久抑制 Agent 本地默认完全控制偏好。
+        let mut mcp_downgrade = state.clone();
+        mcp_downgrade.source = Some(ControlSource::Mcp);
+        observe_control_transition(&bindings, &mcp_downgrade, &control);
+        assert!(!control.auto_suppressed.load(Ordering::SeqCst));
         observe_control_transition(&bindings, &state, &control);
         assert!(control.auto_suppressed.load(Ordering::SeqCst));
         assert!(control.default_full_control());
+        // 用户显式重新保存开启默认完全控制后，应清除此前抑制标记。
+        control.set_default_full_control(true);
+        assert!(!control.auto_suppressed.load(Ordering::SeqCst));
         assert!(
             !AgentPermissionControl::default()
                 .auto_suppressed

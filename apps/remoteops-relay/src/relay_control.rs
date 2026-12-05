@@ -34,8 +34,11 @@ pub(super) fn initialize_binding_state(
     session_id: SessionId,
     agent_generation: u64,
 ) {
+    let taken_over = bindings.taken_over();
+    let base_permission = bindings.base_permission_mode_for(ControllerKind::Ai);
     let permission = bindings.permission_mode_for(ControllerKind::Ai);
     let Some(binding) = bindings.ai.as_mut() else {
+        bindings.suspended_ai_control_state = None;
         return;
     };
     let stale = binding.control_state.as_ref().is_none_or(|current| {
@@ -44,6 +47,7 @@ pub(super) fn initialize_binding_state(
             || current.controller_generation != binding.controller_generation
     });
     if stale {
+        bindings.suspended_ai_control_state = None;
         binding.control_state = Some(SessionControlState {
             initialization_pending: false,
             session_id,
@@ -61,6 +65,48 @@ pub(super) fn initialize_binding_state(
         });
     }
     let current = binding.control_state.as_mut().expect("当前绑定已初始化");
+    if taken_over {
+        if current.mode != ControllerControlMode::ReadOnly
+            && bindings.suspended_ai_control_state.is_none()
+        {
+            bindings.suspended_ai_control_state = Some(current.clone());
+        }
+    } else if let Some(saved) = bindings.suspended_ai_control_state.take() {
+        let same_binding = saved.session_id == session_id
+            && saved.agent_generation == agent_generation
+            && saved.controller_id == binding.controller_id
+            && saved.controller_generation == binding.controller_generation;
+        if same_binding && current.mode == ControllerControlMode::ReadOnly {
+            match base_permission {
+                PermissionMode::ReadOnly => {}
+                PermissionMode::ApprovalRequired => {
+                    current.mode = ControllerControlMode::ExternalApproval;
+                    current.source = None;
+                    current.expires_at = None;
+                    current.initialization_pending = false;
+                    current.revision = next_revision();
+                }
+                _ => {
+                    current.mode = saved.mode;
+                    current.source = saved.source;
+                    current.expires_at = saved.expires_at;
+                    current.initialization_pending = saved.initialization_pending;
+                    current.revision = next_revision();
+                }
+            }
+        }
+    } else if current.mode == ControllerControlMode::ReadOnly
+        && base_permission != PermissionMode::ReadOnly
+    {
+        // AI 在人工接管期间新配对时没有前置状态，接管结束后恢复到基础权限对应的默认模式。
+        current.mode = match base_permission {
+            PermissionMode::ApprovalRequired => ControllerControlMode::ExternalApproval,
+            _ => ControllerControlMode::StepByStep,
+        };
+        current.source = None;
+        current.expires_at = None;
+        current.revision = next_revision();
+    }
     let limited = match permission {
         PermissionMode::ReadOnly => Some(ControllerControlMode::ReadOnly),
         PermissionMode::ApprovalRequired if current.mode != ControllerControlMode::ReadOnly => {
@@ -83,6 +129,43 @@ pub(super) fn initialize_binding_state(
         current.source = None;
         current.expires_at = None;
         current.revision = next_revision();
+    }
+}
+
+/// 人工接管或桌面控制状态变化后同步 AI 控制状态，并向两端广播最新快照。
+pub(super) fn sync_ai_control_after_takeover(state: &mut RelayState, session_id: SessionId) {
+    let previous = state
+        .session_bindings
+        .get(&session_id)
+        .and_then(|bindings| bindings.ai.as_ref())
+        .and_then(|binding| binding.control_state.clone());
+    let Some(updated) = refresh_control_state(state, session_id) else {
+        return;
+    };
+    let changed = previous
+        .as_ref()
+        .is_none_or(|old| !control_versions_match(old, &updated));
+    if changed {
+        broadcast_control_state(state, &updated);
+    }
+    if let Some(bindings) = state.session_bindings.get(&session_id)
+        && let Some(ai) = bindings.ai.as_ref()
+        && let Some(agent_sender) = state
+            .agents
+            .values()
+            .find(|agent| {
+                agent.session_id == session_id
+                    && agent.ready
+                    && agent.connection_generation == updated.agent_generation
+            })
+            .and_then(|agent| agent.sender.as_ref())
+    {
+        let update = super::controller_binding(
+            session_id,
+            ai,
+            bindings.permission_mode_for(ControllerKind::Ai),
+        );
+        let _ = agent_sender.send(WireMessage::ControllerBinding(update));
     }
 }
 
@@ -158,26 +241,34 @@ impl Relay {
                         && active_controller(&state, b.controller_id, b.controller_generation)
                             .is_some_and(|c| c.installation_id == Some(installation))
                 });
-            if matches
-                && let Some(binding) = state
-                    .session_bindings
-                    .get_mut(&session)
-                    .and_then(|b| b.ai.as_mut())
-            {
-                binding.installation_grant = Some(false);
-                if let Some(current) = binding.control_state.as_mut()
-                    && (current.source == Some(ControlSource::LocalDefault)
-                        || current.initialization_pending)
+            if matches && let Some(bindings) = state.session_bindings.get_mut(&session) {
+                if let Some(suspended) = bindings.suspended_ai_control_state.as_mut()
+                    && (suspended.source == Some(ControlSource::LocalDefault)
+                        || suspended.initialization_pending)
                 {
-                    if current.source == Some(ControlSource::LocalDefault) {
-                        current.mode = ControllerControlMode::StepByStep;
-                        current.source = None;
-                        current.expires_at = None;
+                    if suspended.source == Some(ControlSource::LocalDefault) {
+                        suspended.mode = ControllerControlMode::StepByStep;
+                        suspended.source = None;
+                        suspended.expires_at = None;
                     }
-                    current.initialization_pending = false;
-                    current.revision = next_revision();
-                    let current = current.clone();
-                    broadcast_control_state(&state, &current);
+                    suspended.initialization_pending = false;
+                }
+                if let Some(binding) = bindings.ai.as_mut() {
+                    binding.installation_grant = Some(false);
+                    if let Some(current) = binding.control_state.as_mut()
+                        && (current.source == Some(ControlSource::LocalDefault)
+                            || current.initialization_pending)
+                    {
+                        if current.source == Some(ControlSource::LocalDefault) {
+                            current.mode = ControllerControlMode::StepByStep;
+                            current.source = None;
+                            current.expires_at = None;
+                        }
+                        current.initialization_pending = false;
+                        current.revision = next_revision();
+                        let current = current.clone();
+                        broadcast_control_state(&state, &current);
+                    }
                 }
             }
         }

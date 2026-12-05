@@ -704,7 +704,164 @@ async fn installation_grants_require_an_explicit_pair_and_live_revoke_invalidate
     relay.set_device_grant(installation, id.as_uuid(), true).await.unwrap();
     let (tx, _rx) = test_channel();
     let generation = relay.authenticate_and_register_controller(&hello, tx).await.unwrap();
+    let r = relay.pair_controller(hello.controller_instance_id, generation, pair(agent.welcome.pairing_code.clone(), Some(session))).await;
+    assert!(r.error.is_none());
+    assert_eq!(relay.state.lock().await.session_bindings[&session].ai.as_ref().unwrap().installation_grant, Some(true));
+    assert!(current_control(&relay, session).await.initialization_pending);
+    // 设备授权被撤销后，自动重连配对同样不得恢复 installation_grant。
+    relay.remove_controller(hello.controller_instance_id, generation).await;
+    relay.set_device_grant(installation, id.as_uuid(), false).await.unwrap();
+    let (tx, _rx) = test_channel();
+    let generation = relay.authenticate_and_register_controller(&hello, tx).await.unwrap();
     let r = relay.pair_controller(hello.controller_instance_id, generation, pair(agent.welcome.pairing_code, Some(session))).await;
     assert!(r.error.is_none());
     assert_eq!(relay.state.lock().await.session_bindings[&session].ai.as_ref().unwrap().installation_grant, Some(false));
+}
+
+#[tokio::test]
+async fn explicit_human_takeover_suspends_and_restores_ai_full_access() {
+    let relay = relay(Duration::minutes(10));
+    let aid = AgentInstanceId::new();
+    let (agent, mut ae, session) = ready_agent(&relay, aid, None).await;
+    let (human, hg, _he) = register_controller(&relay, ControllerKind::Human).await;
+    let (ai, ig, _ie) = register_controller(&relay, ControllerKind::Ai).await;
+    for (id, generation, mode) in [
+        (human, hg, PermissionMode::ApprovalRequired),
+        (ai, ig, PermissionMode::ControllerApproved),
+    ] {
+        let response = relay
+            .pair_controller(
+                id,
+                generation,
+                PairRequest {
+                    expected_agent_id: None,
+                    expected_session_id: None,
+                    connection_resume_token: None,
+                    request_id: RequestId::new(),
+                    pairing_code: agent.welcome.pairing_code.clone(),
+                    permission_mode: mode,
+                },
+            )
+            .await;
+        assert!(response.connection.is_some());
+    }
+    let hs = controller_sender(&relay, human).await;
+    let initial = current_control(&relay, session).await;
+    let (tx, mut rx) = test_channel();
+    relay
+        .handle_controller_control_state(
+            ai,
+            ig,
+            ControlStateRequest {
+                request_id: RequestId::new(),
+                session_id: session,
+                expected: Some(initial),
+                mode: Some(ControllerControlMode::FullAccess),
+                source: Some(ControlSource::Mcp),
+            },
+            &tx,
+        )
+        .await;
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        WireMessage::ControlStateResult(r) if r.error.is_none()
+    ));
+    let before = current_control(&relay, session).await;
+    assert_eq!(before.mode, ControllerControlMode::FullAccess);
+
+    // 显式人工接管期间 AI 暂时降为只读。
+    let takeover = test_remote_request(session, RemoteOperation::HumanTakeover);
+    relay
+        .forward_controller_request(human, hg, takeover, &hs)
+        .await;
+    let during = current_control(&relay, session).await;
+    assert_eq!(during.mode, ControllerControlMode::ReadOnly);
+
+    // 释放显式人工接管后，AI 自动恢复此前有效的完全控制授权，不再永久卡死只读。
+    let release = test_remote_request(session, RemoteOperation::ReleaseHumanTakeover);
+    relay
+        .forward_controller_request(human, hg, release, &hs)
+        .await;
+    let after = current_control(&relay, session).await;
+    assert_eq!(after.mode, ControllerControlMode::FullAccess);
+    assert_eq!(after.source, Some(ControlSource::Mcp));
+    assert!(after.revision > during.revision);
+    while ae.try_recv().is_ok() {}
+    let mut ai_write = test_remote_request(session, run_command("echo resumed", false));
+    ai_write.control_proof = Some(remoteops_protocol::ControlProof {
+        state: after,
+        basis: ControlBasis::FullAccess,
+    });
+    relay
+        .forward_controller_request(ai, ig, ai_write, &controller_sender(&relay, ai).await)
+        .await;
+    let forwarded = recv_authorized(&mut ae).await;
+    assert_eq!(forwarded.authorization.controller_kind, ControllerKind::Ai);
+}
+
+#[tokio::test]
+async fn agent_resume_reinitializes_control_and_preserves_installation_grant() {
+    let (relay, installation, token) = enrolled_relay();
+    let id = AgentInstanceId::new();
+    let (agent, _events, session) = ready_agent(&relay, id, None).await;
+    {
+        let mut state = relay.state.lock().await;
+        let context = state
+            .agents
+            .get_mut(&id)
+            .unwrap()
+            .hello
+            .target_context
+            .get_or_insert_with(Default::default);
+        for cap in ["control_initialization_v1", "managed_install_grant_v1"] {
+            context.capabilities.push(remoteops_domain::TargetCapabilityStatus {
+                capability: cap.into(),
+                status: remoteops_domain::CapabilityAvailability::Available,
+                reasons: vec![],
+            });
+        }
+    }
+    let hello = installation_hello(token);
+    let (tx, _rx) = test_channel();
+    let generation = relay.authenticate_and_register_controller(&hello, tx).await.unwrap();
+    relay.set_device_grant(installation, id.as_uuid(), true).await.unwrap();
+    let pair = PairRequest {
+        request_id: RequestId::new(),
+        expected_session_id: None,
+        expected_agent_id: None,
+        pairing_code: agent.welcome.pairing_code.clone(),
+        connection_resume_token: None,
+        permission_mode: PermissionMode::ControllerApproved,
+    };
+    assert!(relay.pair_controller(hello.controller_instance_id, generation, pair).await.error.is_none());
+
+    // 模拟 Agent 闪断并使用恢复令牌重连。
+    let mut reconnect_hello = relay.state.lock().await.agents[&id].hello.clone();
+    reconnect_hello.resume_token = Some(agent.welcome.resume_token.clone());
+    let (new_tx, mut new_events) = test_channel();
+    let resumed = relay.register_agent(reconnect_hello, new_tx).await.unwrap();
+    assert!(
+        relay
+            .commit_agent_resume(id, resumed.connection_generation)
+            .await
+    );
+    let update = relay.finalize_agent_resume(id, resumed.connection_generation).await;
+    assert!(update.is_some());
+    let resumed_state = current_control(&relay, session).await;
+    assert!(resumed_state.initialization_pending);
+    assert_eq!(resumed_state.mode, ControllerControlMode::StepByStep);
+    assert_eq!(
+        relay.state.lock().await.session_bindings[&session]
+            .ai
+            .as_ref()
+            .unwrap()
+            .installation_grant,
+        Some(true)
+    );
+    assert!(std::iter::from_fn(|| new_events.try_recv().ok()).any(|m| matches!(
+        m,
+        WireMessage::ControllerBinding(b)
+            if b.installation_grant == Some(true)
+                && b.control_state.as_ref().is_some_and(|s| s.initialization_pending)
+    )));
 }

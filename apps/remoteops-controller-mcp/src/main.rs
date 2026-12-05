@@ -1979,29 +1979,34 @@ impl RemoteOpsMcp {
             .ok_or_else(|| "未找到 session_id 对应的连接；请先调用 list_connections".to_owned())
     }
 
-    async fn control_mode_output(&self, session_id: SessionId) -> ControlModeOutput {
+    async fn query_settled_control_state(
+        &self,
+        session_id: SessionId,
+    ) -> Result<SessionControlState, ApplicationError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            match self.client.query_control_state(session_id).await {
-                Ok(state)
-                    if state.initialization_pending && tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Ok(state) => return control_output(&state),
-                Err(error) => {
-                    return ControlModeOutput {
-                        session_id: session_id.to_string(),
-                        mode: "unsynced".into(),
-                        idle_timeout_seconds: None,
-                        message: format!("控制模式未同步：{error}"),
-                        source: None,
-                        revision: None,
-                        sync_status: "failed".into(),
-                        expires_at: None,
-                    };
-                }
+            let state = self.client.query_control_state(session_id).await?;
+            if state.initialization_pending && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
+            return Ok(state);
+        }
+    }
+
+    async fn control_mode_output(&self, session_id: SessionId) -> ControlModeOutput {
+        match self.query_settled_control_state(session_id).await {
+            Ok(state) => control_output(&state),
+            Err(error) => ControlModeOutput {
+                session_id: session_id.to_string(),
+                mode: "unsynced".into(),
+                idle_timeout_seconds: None,
+                message: format!("控制模式未同步：{error}"),
+                source: None,
+                revision: None,
+                sync_status: "failed".into(),
+                expires_at: None,
+            },
         }
     }
     async fn elicit_confirmation(
@@ -2180,8 +2185,7 @@ impl RemoteOpsMcp {
             return Err("当前 MCP 使用 readonly 模式，已拒绝修改操作".into());
         }
         let state = self
-            .client
-            .query_control_state(session_id)
+            .query_settled_control_state(session_id)
             .await
             .map_err(application_error)?;
         if let Some(authorization) = authorization_without_prompt(

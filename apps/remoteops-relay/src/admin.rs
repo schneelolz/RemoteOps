@@ -40,6 +40,7 @@ pub(crate) struct AdminState {
     login_attempts: Arc<Mutex<HashMap<(String, String), LoginAttempt>>>,
     username_login_failures: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
     pub(crate) enrollment_limits: Arc<Mutex<crate::enrollment::EnrollmentLimits>>,
+    pub(crate) portal_limits: Arc<crate::portal::PortalRateLimits>,
 }
 
 #[derive(Clone, Debug)]
@@ -219,6 +220,7 @@ pub(crate) async fn serve(
         login_attempts: Arc::new(Mutex::new(HashMap::new())),
         username_login_failures: Arc::new(Mutex::new(HashMap::new())),
         enrollment_limits: Arc::new(Mutex::new(crate::enrollment::EnrollmentLimits::default())),
+        portal_limits: Arc::new(crate::portal::PortalRateLimits::default()),
     };
     let app = Router::new()
         .route("/api/admin/login", post(login))
@@ -843,6 +845,7 @@ mod tests {
             login_attempts: Arc::new(Mutex::new(HashMap::new())),
             username_login_failures: Arc::new(Mutex::new(HashMap::new())),
             enrollment_limits: Arc::new(Mutex::new(crate::enrollment::EnrollmentLimits::default())),
+            portal_limits: Arc::new(crate::portal::PortalRateLimits::default()),
         }
     }
 

@@ -1,8 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 
-EXPECTED_MCP_VERSION="0.2.0-preview.38"
-EXPECTED_CREDENTIAL_PROMPT_VERSION="0.2.0-preview.7"
+EXPECTED_MCP_VERSION="0.2.0-preview.39"
+EXPECTED_CREDENTIAL_PROMPT_VERSION="0.2.0-preview.8"
 KEYCHAIN_SERVICE="RemoteOps Controller Token"
 CURRENT_USER="$(id -un)"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"

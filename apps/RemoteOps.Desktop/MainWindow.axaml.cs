@@ -71,7 +71,19 @@ public partial class MainWindow : Window
             }
         };
         pump.Tick+=(_,_)=>Drain();
-        Closing+=(_,_)=>{closing=true;viewer?.Close();pump.Stop();core?.Dispose();core=null;};
+        Closing+=(_,_)=>{
+            closing=true;
+            viewer?.Close();
+            pump.Stop();
+            var oldCore=core;
+            core=null;
+            if(oldCore!=null)
+            {
+                // 将底层原生停止操作移出 UI 线程，避免关闭窗口时界面假死。
+                var task=Task.Run(()=>oldCore.Dispose());
+                task.Wait(TimeSpan.FromMilliseconds(300));
+            }
+        };
         Update();
     }
 
@@ -129,7 +141,10 @@ public partial class MainWindow : Window
 
     private void Start()
     {
-        pump.Stop();core?.Dispose();core=null;
+        pump.Stop();
+        var oldCore=core;
+        core=null;
+        if(oldCore!=null) _=Task.Run(()=>oldCore.Dispose());
         approvals.Clear();serials.Clear();logs.Clear();pairingCodes.Clear();SetDevices([]);Update();
         relayReady=false; pairing=false; UpdatePairAvailability(); Refresh.IsEnabled=false; RetryRelay.IsVisible=false;
         SetupPanel.IsVisible=!profile.IsConfigured;

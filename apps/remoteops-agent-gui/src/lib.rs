@@ -2385,7 +2385,7 @@ impl RemoteOpsAgentApp {
             return;
         };
         config.default_full_control = full;
-        match config.save_for_product(&self.profile, &self.config_path, false) {
+        match config.save_for_product(&self.profile, &self.config_path, true) {
             Ok(path) => {
                 self.config_path = path;
                 self.control_ui.config = Some(config);
