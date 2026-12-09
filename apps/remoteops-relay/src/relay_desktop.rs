@@ -92,7 +92,11 @@ fn set_takeover(state: &mut RelayState, session: SessionId, enabled: bool) {
         return;
     }
     b.desktop_takeover = enabled;
-    b.visual_handoff = super::VisualHandoff::ObserveAgain;
+    // 仅在人工释放桌面键鼠控制时要求 AI 图形操作重新观察最新画面，
+    // 避免人工刚开启桌面控制时对 AI 返回“人工已交还控制”的误导性提示。
+    if !enabled {
+        b.visual_handoff = super::VisualHandoff::ObserveAgain;
+    }
     super::append_audit(
         state,
         if enabled {
@@ -104,7 +108,7 @@ fn set_takeover(state: &mut RelayState, session: SessionId, enabled: bool) {
         true,
         "human_desktop",
         if enabled {
-            "人工申请接管，等待现场确认"
+            "人工开启远程桌面控制"
         } else {
             "桌面输入租约已释放"
         },
@@ -371,11 +375,9 @@ impl Relay {
             if enabled
                 && (s.releasing_input
                     || s.geometry_epoch != Some(epoch)
-                    || state.session_bindings[&session].permission_mode_for(ControllerKind::Human)
-                        == PermissionMode::ReadOnly
-                    || state.in_flight.values().any(|r| {
-                        r.session_id == session && r.controller_kind == ControllerKind::Ai
-                    }))
+                    || state.session_bindings[&session]
+                        .permission_mode_for_slot(super::BindingSlot::Human)
+                        == PermissionMode::ReadOnly)
             {
                 reply(
                     sender,

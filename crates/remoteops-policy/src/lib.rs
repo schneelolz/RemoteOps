@@ -461,14 +461,11 @@ fn is_structured_readonly_command(shell: Option<ShellKind>, command: &str) -> bo
         return remoteops_domain::CmdQuery::parse(command).is_some();
     }
     let command = command.trim();
-    let posix_unsafe =
-        shell == Some(ShellKind::System) && command.contains(['$', '\'', '"', '*', '?', '[', ']']);
     if command.is_empty()
         || command.len() > 4_096
         || command.contains(['\r', '\n', ';', '|', '&', '>', '<', '`'])
         || command.contains("$(")
         || command.contains("@(")
-        || posix_unsafe
     {
         return false;
     }
@@ -476,6 +473,16 @@ fn is_structured_readonly_command(shell: Option<ShellKind>, command: &str) -> bo
     let Some(program) = command.split_whitespace().next() else {
         return false;
     };
+    let posix_unsafe = shell == Some(ShellKind::System)
+        && if program == "grep" {
+            // `grep` 仅允许经过严格词法校验的单引号字面量模式，仍全局禁止其余元字符和通配符。
+            command.contains(['$', '"', '*', '?', '[', ']'])
+        } else {
+            command.contains(['$', '\'', '"', '*', '?', '[', ']'])
+        };
+    if posix_unsafe {
+        return false;
+    }
     match shell {
         Some(ShellKind::WindowsPowerShell | ShellKind::PowerShell) => {
             is_literal_read(command)
@@ -558,37 +565,18 @@ fn is_posix_readonly(program: &str, command: &str) -> bool {
             )
         }),
         "id" => arguments.all(|argument| {
-            matches!(argument, "-u" | "-g" | "-G" | "-n" | "-r") || is_native_query_atom(argument)
+            is_short_flag_bundle(argument, b"ugGnr") || is_native_query_atom(argument)
         }),
         "ls" => arguments.all(|argument| {
-            is_short_flag_bundle(argument, b"aAdFhlLnrRSt1")
+            is_short_flag_bundle(argument, b"aAdFhlnrSt1")
                 || matches!(argument, "--all" | "--almost-all" | "--human-readable")
                 || is_native_query_atom(argument)
         }),
         // `head`/`tail` 仅允许行数或字节数切片，明确禁止 `-f`/`-F`/`--follow` 持续挂起选项。
         "head" | "tail" => is_posix_line_slice_readonly(&mut arguments),
         // `grep` 明确禁止递归扫描（`-r`/`-R`/`--recursive`）与外部模式文件（`-f`/`--file`）。
-        "grep" => arguments.all(|argument| {
-            is_short_flag_bundle(argument, b"cinvwEFHLoq")
-                || matches!(
-                    argument,
-                    "--ignore-case"
-                        | "--line-number"
-                        | "--invert-match"
-                        | "--word-regexp"
-                        | "--fixed-strings"
-                        | "--extended-regexp"
-                        | "--count"
-                        | "--quiet"
-                        | "--only-matching"
-                )
-                || is_native_query_atom(argument)
-        }),
-        "ps" => arguments.all(|argument| {
-            is_short_flag_bundle(argument, b"aefhjlwxuH")
-                || matches!(argument, "aux" | "ax" | "ef" | "-o" | "-p")
-                || is_native_query_atom(argument)
-        }),
+        "grep" => is_posix_grep_readonly(command),
+        "ps" => is_posix_ps_readonly(&mut arguments),
         "netstat" => arguments.all(|argument| is_short_flag_bundle(argument, b"aeilnpstuwr46")),
         "df" => arguments.all(|argument| {
             is_short_flag_bundle(argument, b"ahiklmPT")
@@ -618,7 +606,7 @@ fn is_posix_line_slice_readonly<'a>(arguments: &mut impl Iterator<Item = &'a str
     let mut expects_count = false;
     for argument in arguments {
         if expects_count {
-            if !argument.bytes().all(|byte| byte.is_ascii_digit()) || argument.is_empty() {
+            if !is_posix_slice_count(argument) {
                 return false;
             }
             expects_count = false;
@@ -633,8 +621,7 @@ fn is_posix_line_slice_readonly<'a>(arguments: &mut impl Iterator<Item = &'a str
             .or_else(|| argument.strip_prefix("-c"))
             .or_else(|| argument.strip_prefix("--lines="))
             .or_else(|| argument.strip_prefix("--bytes="))
-            && !count.is_empty()
-            && count.bytes().all(|byte| byte.is_ascii_digit())
+            && is_posix_slice_count(count)
         {
             continue;
         }
@@ -643,6 +630,242 @@ fn is_posix_line_slice_readonly<'a>(arguments: &mut impl Iterator<Item = &'a str
         }
     }
     !expects_count
+}
+
+fn is_posix_slice_count(value: &str) -> bool {
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_posix_ps_readonly<'a>(arguments: &mut impl Iterator<Item = &'a str>) -> bool {
+    let mut expects_format = false;
+    let mut expects_pid = false;
+    for argument in arguments {
+        if expects_format {
+            if !is_ps_format_spec(argument) {
+                return false;
+            }
+            expects_format = false;
+            continue;
+        }
+        if expects_pid {
+            if !is_ps_pid_list(argument) {
+                return false;
+            }
+            expects_pid = false;
+            continue;
+        }
+        if matches!(argument, "-o" | "--format") {
+            expects_format = true;
+            continue;
+        }
+        if argument == "-p" {
+            expects_pid = true;
+            continue;
+        }
+        if let Some(format_spec) = argument.strip_prefix("--format=") {
+            if !is_ps_format_spec(format_spec) {
+                return false;
+            }
+            continue;
+        }
+        if let Some(flags) = argument.strip_prefix('-')
+            && !flags.is_empty()
+            && !flags.starts_with('-')
+        {
+            if flags.bytes().all(|byte| b"aefhjlwxuH".contains(&byte)) {
+                continue;
+            }
+            if let Some(prefix) = flags.strip_suffix('o')
+                && prefix.bytes().all(|byte| b"aefhjlwxuH".contains(&byte))
+            {
+                expects_format = true;
+                continue;
+            }
+            return false;
+        }
+        if matches!(argument, "aux" | "ax" | "ef") || is_native_query_atom(argument) {
+            continue;
+        }
+        return false;
+    }
+    !expects_format && !expects_pid
+}
+
+fn is_ps_format_spec(argument: &str) -> bool {
+    !argument.is_empty()
+        && argument.split(',').all(|field| {
+            let name = field.strip_prefix('%').unwrap_or(field);
+            !name.is_empty()
+                && !name.starts_with('-')
+                && name
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        })
+}
+
+fn is_ps_pid_list(argument: &str) -> bool {
+    !argument.is_empty()
+        && argument
+            .split(',')
+            .all(|pid| !pid.is_empty() && pid.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+enum PosixGrepToken<'a> {
+    Unquoted(&'a str),
+    SingleQuoted(&'a str),
+}
+
+fn tokenize_posix_grep(command: &str) -> Option<Vec<PosixGrepToken<'_>>> {
+    let mut tokens = Vec::new();
+    let bytes = command.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        while index < bytes.len() && bytes[index] == b' ' {
+            index += 1;
+        }
+        if index >= bytes.len() {
+            break;
+        }
+        if bytes[index] == b'\'' {
+            let content_start = index + 1;
+            let closing_offset = command[content_start..].find('\'')?;
+            let content_end = content_start + closing_offset;
+            let next_index = content_end + 1;
+            // 单引号模式必须是独立词，禁止与相邻字符或嵌套单引号拼接。
+            if next_index < bytes.len() && bytes[next_index] != b' ' {
+                return None;
+            }
+            tokens.push(PosixGrepToken::SingleQuoted(
+                &command[content_start..content_end],
+            ));
+            index = next_index;
+        } else {
+            let start = index;
+            while index < bytes.len() && bytes[index] != b' ' {
+                if bytes[index] == b'\'' {
+                    return None;
+                }
+                index += 1;
+            }
+            tokens.push(PosixGrepToken::Unquoted(&command[start..index]));
+        }
+    }
+    Some(tokens)
+}
+
+fn is_safe_grep_quoted_pattern(pattern: &str) -> bool {
+    !pattern.is_empty()
+        && !pattern.starts_with('-')
+        && !pattern.chars().any(char::is_control)
+        && !pattern.contains([
+            '\'', '"', '$', '`', '\\', ';', '|', '&', '>', '<', '*', '?', '[', ']', '(', ')', '{',
+            '}', '#',
+        ])
+}
+
+fn is_positive_ascii_int(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 9
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value.bytes().any(|byte| byte != b'0')
+}
+
+fn is_grep_count_option(argument: &str) -> bool {
+    if matches!(
+        argument,
+        "-m" | "-A"
+            | "-B"
+            | "-C"
+            | "--max-count"
+            | "--after-context"
+            | "--before-context"
+            | "--context"
+    ) {
+        return true;
+    }
+    let Some(flags) = argument.strip_prefix('-') else {
+        return false;
+    };
+    if flags.len() < 2 || flags.starts_with('-') {
+        return false;
+    }
+    let Some((last, prefix)) = flags.as_bytes().split_last() else {
+        return false;
+    };
+    b"mABC".contains(last) && prefix.iter().all(|byte| b"cinvwEFHLoq".contains(byte))
+}
+
+fn is_grep_inline_count_option(argument: &str) -> bool {
+    argument
+        .strip_prefix("-m")
+        .or_else(|| argument.strip_prefix("-A"))
+        .or_else(|| argument.strip_prefix("-B"))
+        .or_else(|| argument.strip_prefix("-C"))
+        .or_else(|| argument.strip_prefix("--max-count="))
+        .or_else(|| argument.strip_prefix("--after-context="))
+        .or_else(|| argument.strip_prefix("--before-context="))
+        .or_else(|| argument.strip_prefix("--context="))
+        .is_some_and(is_positive_ascii_int)
+}
+
+fn is_posix_grep_readonly(command: &str) -> bool {
+    let Some(tokens) = tokenize_posix_grep(command) else {
+        return false;
+    };
+    if !matches!(tokens.first(), Some(PosixGrepToken::Unquoted("grep"))) {
+        return false;
+    }
+    let mut expects_positive_int = false;
+    let mut has_pattern = false;
+    for token in &tokens[1..] {
+        if expects_positive_int {
+            match token {
+                PosixGrepToken::Unquoted(value) if is_positive_ascii_int(value) => {
+                    expects_positive_int = false;
+                    continue;
+                }
+                _ => return false,
+            }
+        }
+        match token {
+            PosixGrepToken::SingleQuoted(pattern) => {
+                // 仅在模式位允许安全单引号字面量，路径位禁止引号。
+                if has_pattern || !is_safe_grep_quoted_pattern(pattern) {
+                    return false;
+                }
+                has_pattern = true;
+            }
+            PosixGrepToken::Unquoted(argument) => {
+                if argument.starts_with('-') {
+                    if is_grep_count_option(argument) {
+                        expects_positive_int = true;
+                    } else if !(is_grep_inline_count_option(argument)
+                        || is_short_flag_bundle(argument, b"cinvwEFHLoq")
+                        || matches!(
+                            *argument,
+                            "--ignore-case"
+                                | "--line-number"
+                                | "--invert-match"
+                                | "--word-regexp"
+                                | "--fixed-strings"
+                                | "--extended-regexp"
+                                | "--count"
+                                | "--quiet"
+                                | "--only-matching"
+                        ))
+                    {
+                        return false;
+                    }
+                } else if is_native_query_atom(argument) {
+                    has_pattern = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+    !expects_positive_int && has_pattern
 }
 
 fn is_posix_ip_readonly(command: &str) -> bool {
@@ -1167,6 +1390,52 @@ mod tests {
             "head -n 20 /etc/hosts",
             "tail -n 50 /etc/hosts",
             "grep -in error /var/log/app.log",
+        ] {
+            assert_readonly_query(ShellKind::System, command, true);
+        }
+    }
+
+    #[test]
+    fn posix_readonly_tightens_ls_and_supports_common_diagnostic_forms() {
+        for command in [
+            "ls -R /",
+            "ls -L /",
+            "ls -laR /tmp",
+            "ls -laL /tmp",
+            "ps -eo",
+            "ps -o",
+            "ps %cpu",
+            "ps -eo -pid",
+            "ps -p",
+            "tail -n + /var/log/app.log",
+            "tail -n ++2 /var/log/app.log",
+            "grep -m 0 error /var/log/app.log",
+            "grep -A abc error /var/log/app.log",
+            "grep -C 2",
+            "grep '-r' /etc",
+            "grep 'foo'bar /var/log/app.log",
+            "grep 'foo''bar' /var/log/app.log",
+            "grep 'error' '/var/log/app.log'",
+            "grep 'error;id' /var/log/app.log",
+            "grep 'error\nid' /var/log/app.log",
+            "cat '/etc/hosts'",
+        ] {
+            assert_readonly_query(ShellKind::System, command, false);
+        }
+        for command in [
+            "id -un",
+            "id -Gn",
+            "ps -eo pid,ppid,cmd",
+            "ps -eo pid,pcpu,pmem,cmd",
+            "ps -eo pid,%cpu,%mem,cmd",
+            "ps -o pid,%cpu,%mem,cmd",
+            "ps -p 1234",
+            "tail -n +2 /var/log/app.log",
+            "tail -n+2 /var/log/app.log",
+            "head -n +5 /var/log/app.log",
+            "grep -m 20 -A 2 -B 1 -C 3 'connection refused' /var/log/app.log",
+            "grep -m10 -C2 'HTTP 500' /var/log/app.log",
+            "grep -inm 5 'status=503' /var/log/app.log",
         ] {
             assert_readonly_query(ShellKind::System, command, true);
         }

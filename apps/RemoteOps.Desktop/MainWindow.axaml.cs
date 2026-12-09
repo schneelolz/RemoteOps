@@ -141,6 +141,9 @@ public partial class MainWindow : Window
 
     private void Start()
     {
+        // 重建连接前先关闭已打开的观察窗口，避免旧 DesktopCore 异步释放后残留悬空引用。
+        viewer?.Close();
+        viewer=null;
         pump.Stop();
         var oldCore=core;
         core=null;

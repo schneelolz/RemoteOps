@@ -167,6 +167,27 @@ async function apiFetch(path, options = {}) {
   return response.json();
 }
 
+function normalizeConnectionState(value) {
+  if (value === "online" || value === "reconnecting") return value;
+  return "offline";
+}
+
+function matchesControllerTypeFilter(session, filterType) {
+  if (filterType === "ALL") return true;
+  const types = Array.isArray(session.controllerTypes)
+    ? session.controllerTypes
+    : session.controllerType && session.controllerType !== "None"
+      ? session.controllerType
+          .split("+")
+          .map((item) => item.trim())
+          .filter(Boolean)
+      : [];
+  if (filterType === "None") {
+    return types.length === 0;
+  }
+  return types.includes(filterType);
+}
+
 function applyApiData(overview, identity, rawAgents, rawSessions, rawAudit) {
   relayInfo.address = state.demoMode
     ? "relay-prod-ap-east-1"
@@ -207,7 +228,7 @@ function applyApiData(overview, identity, rawAgents, rawSessions, rawAudit) {
       hostname: String(agent.hostname || "-"),
       macAddress: String(agent.mac_address || "-"),
       os: String(agent.operating_system || "-"),
-      status: agent.state === "online" ? "online" : "offline",
+      status: normalizeConnectionState(agent.state),
       sessionId: agent.session_id ? String(String(agent.session_id)) : "None",
       codeStatus: agent.pairing_code_configured
         ? "控制码已生成"
@@ -235,6 +256,21 @@ function applyApiData(overview, identity, rawAgents, rawSessions, rawAudit) {
       const bindings = session.controller_bindings || [];
       const ai = bindings.find((binding) => binding.kind === "ai");
       const human = bindings.find((binding) => binding.kind === "human");
+      const controllerTypes = [];
+      if (ai) controllerTypes.push("AI (MCP)");
+      if (human) controllerTypes.push("Human");
+      const controllerNames = [];
+      if (ai) {
+        controllerNames.push(
+          `AI (${String(ai.controller_instance_id).slice(0, 8)})`,
+        );
+      }
+      if (human) {
+        controllerNames.push(
+          `Human (${String(human.controller_instance_id).slice(0, 8)})`,
+        );
+      }
+      const sessionState = normalizeConnectionState(session.state);
       const agent = agentById.get(String(session.agent_instance_id));
       const permissionMode = session.permission_mode || "approval_required";
       return {
@@ -244,18 +280,15 @@ function applyApiData(overview, identity, rawAgents, rawSessions, rawAudit) {
           agent?.mac_address || session.mac_address || "-",
         ),
         agentId: String(String(session.agent_instance_id)),
-        agentStatus: session.state === "online" ? "online" : "offline",
+        agentStatus: sessionState,
         hostname: String(session.hostname || "-"),
         os: String(session.operating_system || "-"),
         role: String(session.role || "default"),
-        controllerType: ai ? "AI (MCP)" : human ? "Human" : "None",
-        controllerName: String(
-          ai
-            ? `AI (${String(ai.controller_instance_id).slice(0, 8)})`
-            : human
-              ? `Human (${String(human.controller_instance_id).slice(0, 8)})`
-              : "None",
-        ),
+        controllerTypes,
+        controllerType:
+          controllerTypes.length > 0 ? controllerTypes.join(" + ") : "None",
+        controllerName:
+          controllerNames.length > 0 ? controllerNames.join(" / ") : "None",
         controllerHostname: String(
           ai?.hostname || ai?.controller_hostname || "-",
         ),
@@ -302,13 +335,15 @@ function applyApiData(overview, identity, rawAgents, rawSessions, rawAudit) {
         inflightRequests: session.in_flight_requests || 0,
         generation: session.connection_generation || 0,
         leaseExpire: formatApiDate(session.lease_expires_at),
-        isClosed: bindings.length === 0 && session.state !== "online",
+        isClosed: bindings.length === 0 && sessionState === "offline",
         status:
           bindings.length === 0
-            ? session.state === "online"
+            ? sessionState === "online"
               ? "WAITING"
-              : "CLOSED"
-            : session.state === "online"
+              : sessionState === "reconnecting"
+                ? "DEGRADED"
+                : "CLOSED"
+            : sessionState === "online"
               ? "ACTIVE"
               : "DEGRADED",
       };
@@ -464,6 +499,7 @@ async function confirmTerminateSession() {
       if (session) {
         session.isClosed = true;
         session.status = "CLOSED";
+        session.controllerTypes = [];
         session.controllerType = "None";
         session.controllerHostname = "-";
         session.controllerInstanceId = "-";
@@ -578,8 +614,7 @@ function filteredSessions() {
     return (
       matchesKeyword &&
       (state.filters.status === "ALL" || s.status === state.filters.status) &&
-      (state.filters.controllerType === "ALL" ||
-        s.controllerType === state.filters.controllerType) &&
+      matchesControllerTypeFilter(s, state.filters.controllerType) &&
       (state.filters.permissionMode === "ALL" ||
         s.permissionMode === state.filters.permissionMode)
     );
@@ -587,7 +622,12 @@ function filteredSessions() {
 }
 
 function hasBoundSessions() {
-  return sessions.some((s) => s.status === "ACTIVE" || s.status === "DEGRADED");
+  return sessions.some((s) => {
+    const hasBinding = Array.isArray(s.controllerTypes)
+      ? s.controllerTypes.length > 0
+      : Boolean(s.controllerType && s.controllerType !== "None");
+    return hasBinding && (s.status === "ACTIVE" || s.status === "DEGRADED");
+  });
 }
 
 function isControllerWaitingForPairing() {
@@ -702,7 +742,7 @@ async function confirmShutdownAgent() {
 
 async function confirmPurgeClosedSessions() {
   const clearable = sessions.filter(
-    (session) => session.isClosed && session.agentStatus !== "online",
+    (session) => session.isClosed && session.agentStatus === "offline",
   );
   if (clearable.length === 0) {
     closeModal();
@@ -730,14 +770,19 @@ async function confirmPurgeClosedSessions() {
 
 /** 生成 RFC 4122 v4 UUID，在非 HTTPS 内网环境下自动回退到 getRandomValues。 */
 function randomUuid() {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.randomUUID === "function"
+  ) {
     return crypto.randomUUID();
   }
   const bytes = new Uint8Array(16);
   crypto.getRandomValues(bytes);
   bytes[6] = (bytes[6] & 0x0f) | 0x40;
   bytes[8] = (bytes[8] & 0x3f) | 0x80;
-  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+  const hex = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join(
+    "",
+  );
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 

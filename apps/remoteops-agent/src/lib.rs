@@ -113,6 +113,7 @@ const MAX_FILE_UPLOAD_SESSIONS_PER_SESSION: usize = 4;
 const AGENT_CONFIG_FILE_NAME: &str = "agent-config.json";
 const DEFAULT_RETRY_SECONDS: u64 = 3;
 const AGENT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+const AGENT_STABLE_SESSION_THRESHOLD: Duration = Duration::from_secs(30);
 const AGENT_FRAME_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -685,6 +686,24 @@ impl std::fmt::Debug for BindingDisconnectTarget {
     }
 }
 
+/// 标识同一控制端配对绑定的稳定键（跨 Agent 闪断重连保持不变，不依赖 `agent_generation`）。
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct ControlBindingKey {
+    session_id: SessionId,
+    controller_id: ControllerInstanceId,
+    controller_generation: u64,
+}
+
+impl ControlBindingKey {
+    const fn from_state(state: &SessionControlState) -> Self {
+        Self {
+            session_id: state.session_id,
+            controller_id: state.controller_id,
+            controller_generation: state.controller_generation,
+        }
+    }
+}
+
 /// Agent 本地用户对当前进程选择的权限模式。
 #[derive(Clone, Debug)]
 pub struct AgentPermissionControl {
@@ -696,9 +715,11 @@ pub struct AgentPermissionControl {
     disconnect_supported: Arc<AtomicBool>,
     human_disconnect_supported: Arc<AtomicBool>,
     default_full: Arc<AtomicBool>,
-    auto_suppressed: Arc<AtomicBool>,
+    // 按绑定维度隔离自动完全控制抑制，避免单通道降级波及其他通道或新配对。
+    auto_suppressed_bindings: Arc<RwLock<BTreeSet<ControlBindingKey>>>,
     scoped_events: Arc<AtomicBool>,
-    locally_revoked: Arc<RwLock<Option<SessionControlState>>>,
+    // 按 `(session_id, controller_id)` 隔离本地在途撤销闸门，拦截旧修订号写请求。
+    locally_revoked: Arc<RwLock<BTreeMap<(SessionId, ControllerInstanceId), SessionControlState>>>,
 }
 
 impl AgentPermissionControl {
@@ -713,9 +734,9 @@ impl AgentPermissionControl {
             disconnect_supported: Arc::new(AtomicBool::new(false)),
             human_disconnect_supported: Arc::new(AtomicBool::new(false)),
             default_full: Arc::new(AtomicBool::new(false)),
-            auto_suppressed: Arc::new(AtomicBool::new(false)),
+            auto_suppressed_bindings: Arc::new(RwLock::new(BTreeSet::new())),
             scoped_events: Arc::new(AtomicBool::new(false)),
-            locally_revoked: Arc::new(RwLock::new(None)),
+            locally_revoked: Arc::new(RwLock::new(BTreeMap::new())),
         }
     }
 
@@ -738,13 +759,45 @@ impl AgentPermissionControl {
     pub fn set_default_full_control(&self, enabled: bool) {
         self.default_full.store(enabled, Ordering::SeqCst);
         if enabled {
-            // 用户显式重新开启默认完全控制时，清除此前降级导致的进程级自动授权抑制。
-            self.auto_suppressed.store(false, Ordering::SeqCst);
-            if let Ok(mut revoked) = self.locally_revoked.write() {
-                *revoked = None;
+            // 用户显式重新开启默认完全控制时，仅清除自动授权抑制；绝不清空在途写请求的本地撤销闸门。
+            if let Ok(mut suppressed) = self.auto_suppressed_bindings.write() {
+                suppressed.clear();
             }
         }
     }
+
+    fn suppress_auto_full_control(&self, state: &SessionControlState) {
+        if let Ok(mut suppressed) = self.auto_suppressed_bindings.write() {
+            suppressed.insert(ControlBindingKey::from_state(state));
+        }
+    }
+
+    fn clear_auto_full_control_suppression(&self, state: &SessionControlState) {
+        if let Ok(mut suppressed) = self.auto_suppressed_bindings.write() {
+            suppressed.remove(&ControlBindingKey::from_state(state));
+        }
+    }
+
+    fn is_auto_full_control_suppressed(&self, state: &SessionControlState) -> bool {
+        self.auto_suppressed_bindings
+            .read()
+            .is_ok_and(|suppressed| suppressed.contains(&ControlBindingKey::from_state(state)))
+    }
+
+    fn is_locally_revoked(&self, current: &SessionControlState) -> bool {
+        self.locally_revoked.read().is_ok_and(|revoked| {
+            revoked
+                .get(&(current.session_id, current.controller_id))
+                .is_some_and(|revoked| {
+                    revoked.session_id == current.session_id
+                        && revoked.controller_id == current.controller_id
+                        && revoked.agent_generation == current.agent_generation
+                        && revoked.controller_generation == current.controller_generation
+                        && current.revision <= revoked.revision
+                })
+        })
+    }
+
     /// 向运行中的 Agent 提交用户选中的 AI 绑定，结果由中继撤销通知确认。
     ///
     /// # Errors
@@ -767,23 +820,19 @@ impl AgentPermissionControl {
         {
             return false;
         }
+        let Some(state) = binding.control_state.as_ref() else {
+            return false;
+        };
+        if self.is_auto_full_control_suppressed(state) {
+            return false;
+        }
         if cfg!(feature = "managed-install-grant") {
-            return binding.installation_grant == Some(true)
-                && binding
-                    .control_state
-                    .as_ref()
-                    .is_some_and(|s| s.initialization_pending)
-                && self.locally_revoked.read().is_ok_and(|revoked| {
-                    revoked
-                        .as_ref()
-                        .is_none_or(|old| old.session_id != binding.session_id)
-                });
+            return binding.installation_grant == Some(true) && state.initialization_pending;
         }
         !cfg!(feature = "controller-approved-default")
-            && !self.auto_suppressed.load(Ordering::SeqCst)
     }
 
-    /// 提交现场变更；逐项确认立即抑制本进程自动授权。
+    /// 提交现场变更；逐项确认立即记录该绑定的自动授权抑制与在途撤销闸门，升回完全控制则解除抑制。
     ///
     /// # Errors
     ///
@@ -794,11 +843,20 @@ impl AgentPermissionControl {
         mode: ControllerControlMode,
     ) -> anyhow::Result<RequestId> {
         if mode == ControllerControlMode::StepByStep {
-            self.auto_suppressed.store(true, Ordering::SeqCst);
+            self.suppress_auto_full_control(&state);
             if let Ok(mut revoked) = self.locally_revoked.write() {
-                *revoked = Some(state.clone());
+                let key = (state.session_id, state.controller_id);
+                let replace = revoked.get(&key).is_none_or(|existing| {
+                    existing.agent_generation != state.agent_generation
+                        || existing.controller_generation != state.controller_generation
+                        || state.revision >= existing.revision
+                });
+                if replace {
+                    revoked.insert(key, state.clone());
+                }
             }
         }
+        let binding_key = ControlBindingKey::from_state(&state);
         let request_id = RequestId::new();
         self.control_requests
             .send(ControlStateRequest {
@@ -809,6 +867,11 @@ impl AgentPermissionControl {
                 source: Some(ControlSource::Local),
             })
             .map_err(|_| anyhow!("Agent 未连接"))?;
+        if mode == ControllerControlMode::FullAccess
+            && let Ok(mut suppressed) = self.auto_suppressed_bindings.write()
+        {
+            suppressed.remove(&binding_key);
+        }
         Ok(request_id)
     }
     /// 返回当前本地权限模式。
@@ -1683,7 +1746,7 @@ async fn run_agent_with_event_sink(
                 continue;
             }
         };
-        let connected_at = Instant::now();
+        let mut ready_at = None;
         let current_resume_token = resume_token.lock().await.clone();
         startup_timing(event_sender.as_ref(), "tls_connection", tls_started);
         startup_timing(
@@ -1733,15 +1796,18 @@ async fn run_agent_with_event_sink(
             credential_encryption.clone(),
             permission_control.subscribe(),
             event_sender.as_ref(),
+            &mut ready_at,
             connection_shutdown,
         ))
         .await
         {
             Ok(()) => break,
             Err(error) => {
-                if connected_at.elapsed() >= Duration::from_secs(30) {
-                    consecutive_failures = 0;
-                }
+                consecutive_failures = effective_failure_count_for_retry(
+                    consecutive_failures,
+                    ready_at,
+                    Instant::now(),
+                );
                 let retry_seconds = reconnect_backoff_seconds(
                     base_retry_seconds,
                     consecutive_failures,
@@ -1767,6 +1833,52 @@ async fn run_agent_with_event_sink(
     visual_preparation.abort();
     enrichment.abort();
     emit_agent_event(event_sender.as_ref(), AgentEvent::Stopped);
+    Ok(())
+}
+
+/// 仅当应用层注册确认后持续稳定在线达到阈值时，才重置连续失败计数。
+fn effective_failure_count_for_retry(
+    consecutive_failures: u32,
+    ready_at: Option<Instant>,
+    now: Instant,
+) -> u32 {
+    if ready_at
+        .is_some_and(|at| now.saturating_duration_since(at) >= AGENT_STABLE_SESSION_THRESHOLD)
+    {
+        0
+    } else {
+        consecutive_failures
+    }
+}
+
+/// 结合 Relay 下发的心跳间隔动态放宽帧读取空闲超时下界。
+fn agent_frame_idle_timeout(heartbeat_interval_seconds: u64) -> Duration {
+    Duration::from_secs(
+        heartbeat_interval_seconds
+            .saturating_mul(3)
+            .max(AGENT_FRAME_IDLE_TIMEOUT.as_secs()),
+    )
+}
+
+/// 校验 Relay 返回的登记模式、受管目标与控制码组合，拒绝静默降级。
+fn validate_welcome_pairing_mode(
+    pairing_mode: remoteops_protocol::PairingMode,
+    expected_target: Option<&str>,
+    welcome: &remoteops_protocol::AgentWelcome,
+) -> anyhow::Result<()> {
+    if welcome.pairing_mode != pairing_mode
+        || (pairing_mode == remoteops_protocol::PairingMode::LongPerBoot
+            && !welcome
+                .pairing_code
+                .as_ref()
+                .is_some_and(remoteops_domain::AccessCode::is_long))
+        || (pairing_mode.uses_managed_enrollment()
+            && welcome.managed_target_id.as_deref() != expected_target)
+        || (pairing_mode == remoteops_protocol::PairingMode::ManagedOnDemand
+            && welcome.pairing_code.is_some())
+    {
+        bail!("Relay 返回的登记模式或受管目标不匹配，拒绝降级");
+    }
     Ok(())
 }
 
@@ -1824,6 +1936,7 @@ async fn run_connection<S>(
     credential_encryption: Arc<CredentialEncryptionKeyPair>,
     mut permission_mode_updates: watch::Receiver<PermissionMode>,
     event_sender: Option<&AgentEventSink>,
+    ready_at: &mut Option<Instant>,
     mut shutdown: watch::Receiver<bool>,
 ) -> anyhow::Result<()>
 where
@@ -1904,17 +2017,7 @@ where
     {
         bail!("Relay 未确认测试控制码，请核对 Relay 是否支持该功能");
     }
-    if welcome.pairing_mode != pairing_mode
-        || (pairing_mode == remoteops_protocol::PairingMode::LongPerBoot
-            && !welcome
-                .pairing_code
-                .as_ref()
-                .is_some_and(remoteops_domain::AccessCode::is_long))
-        || (pairing_mode == remoteops_protocol::PairingMode::ManagedOnDemand
-            && (welcome.managed_target_id != expected_target || welcome.pairing_code.is_some()))
-    {
-        bail!("Relay 返回的登记模式或受管目标不匹配，拒绝降级");
-    }
+    validate_welcome_pairing_mode(pairing_mode, expected_target.as_deref(), &welcome)?;
     commit_agent_registration(
         &mut stream,
         agent_instance_id,
@@ -1923,6 +2026,7 @@ where
         &state_file,
     )
     .await?;
+    *ready_at = Some(Instant::now());
     startup_timing(
         event_sender,
         "registration_code_ready",
@@ -2062,6 +2166,7 @@ where
     let policy = DefaultPolicy::default();
     let heartbeat_sender = sender.clone();
     let heartbeat_seconds = welcome.heartbeat_interval_seconds.max(1);
+    let frame_idle_timeout = agent_frame_idle_timeout(welcome.heartbeat_interval_seconds);
     let heartbeat_task = tokio::spawn(async move {
         let mut heartbeat = interval(Duration::from_secs(heartbeat_seconds));
         loop {
@@ -2080,7 +2185,7 @@ where
 
     let mut graceful_shutdown = false;
     // 本地事件只能暂停读取，不能丢弃已经消费了部分帧的 future。
-    let mut incoming_future = Box::pin(read_agent_frame(reader));
+    let mut incoming_future = Box::pin(read_agent_frame(reader, frame_idle_timeout));
     let connection_error = loop {
         tcp_forwards.prune(&local_permission_policy, &controller_bindings);
         let incoming = tokio::select! {
@@ -2134,7 +2239,7 @@ where
         let Some((reader, incoming)) = incoming else {
             break None;
         };
-        incoming_future = Box::pin(read_agent_frame(reader));
+        incoming_future = Box::pin(read_agent_frame(reader, frame_idle_timeout));
         match incoming {
             Ok(
                 message @ (WireMessage::ToolCatalog { .. } | WireMessage::ToolPackageChunk { .. }),
@@ -2786,8 +2891,9 @@ where
 
 async fn read_agent_frame<R: AsyncRead + Unpin>(
     mut reader: R,
+    idle_timeout: Duration,
 ) -> (R, Result<WireMessage, remoteops_protocol::FrameError>) {
-    let message = match timeout(AGENT_FRAME_IDLE_TIMEOUT, read_frame(&mut reader)).await {
+    let message = match timeout(idle_timeout, read_frame(&mut reader)).await {
         Ok(message) => message,
         Err(_) => Err(remoteops_protocol::FrameError::Io(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -2812,22 +2918,22 @@ fn observe_control_transition(
     state: &SessionControlState,
     control: &AgentPermissionControl,
 ) {
-    // Only an authoritative, newer explicit downgrade of this binding is revocation.
-    // Expiry, initial synchronization, delayed events, and MCP self-downgrades are not local revocation.
-    if state.source == Some(ControlSource::Mcp) {
-        return;
-    }
-    if bindings
+    let Some(old) = bindings
         .values()
         .filter_map(|b| b.control_state.as_ref())
-        .any(|old| {
-            same_control_binding(Some(old), Some(state))
-                && state.revision > old.revision
-                && old.mode == ControllerControlMode::FullAccess
-                && state.mode == ControllerControlMode::StepByStep
-        })
+        .find(|old| same_control_binding(Some(old), Some(state)) && state.revision > old.revision)
+    else {
+        return;
+    };
+    if old.mode == ControllerControlMode::FullAccess
+        && state.mode == ControllerControlMode::StepByStep
     {
-        control.auto_suppressed.store(true, Ordering::SeqCst);
+        // 同一绑定显式降级为逐项确认（含 MCP 主动降级）时，按绑定维度抑制自动授权，
+        // 避免网络闪断重连后静默拉回完全控制；其他通道或新配对仍按默认偏好处理。
+        control.suppress_auto_full_control(state);
+    } else if state.mode == ControllerControlMode::FullAccess {
+        // 收到权威确认升级回完全控制时，清除该绑定对应的自动授权抑制，确保重连后保持完全控制。
+        control.clear_auto_full_control_suppression(state);
     }
 }
 
@@ -2880,16 +2986,7 @@ fn verify_control_proof(
     }
     if local_permission_policy
         .permission_control
-        .locally_revoked
-        .read()
-        .is_ok_and(|revoked| {
-            revoked.as_ref().is_some_and(|revoked| {
-                revoked.controller_id == current.controller_id
-                    && revoked.agent_generation == current.agent_generation
-                    && revoked.controller_generation == current.controller_generation
-                    && current.revision <= revoked.revision
-            })
-        })
+        .is_locally_revoked(current)
     {
         bail!("现场已撤销当前授权，请等待同步后重新确认");
     }
@@ -5393,10 +5490,13 @@ fn summary_line(text: &str) -> Option<String> {
 
 fn detect_elevated() -> Option<bool> {
     if cfg!(windows) {
-        let output = background_command("whoami.exe")
-            .args(["/groups", "/fo", "csv", "/nh"])
-            .output()
-            .ok()?;
+        let output = background_command(resolve_windows_system_executable(
+            r"System32\whoami.exe",
+            "whoami.exe",
+        ))
+        .args(["/groups", "/fo", "csv", "/nh"])
+        .output()
+        .ok()?;
         let groups = String::from_utf8_lossy(&output.stdout);
         Some(groups.contains("S-1-16-12288") || groups.contains("S-1-16-16384"))
     } else {
@@ -5506,7 +5606,7 @@ fn load_managed_enrollment(
     config: &AgentConfig,
     mode: remoteops_protocol::PairingMode,
 ) -> anyhow::Result<Option<remoteops_protocol::ManagedAgentEnrollment>> {
-    if mode != remoteops_protocol::PairingMode::ManagedOnDemand {
+    if !mode.uses_managed_enrollment() {
         return Ok(None);
     }
     let path = config
@@ -5589,7 +5689,7 @@ fn load_agent_state_for_mode(
     if let Ok(contents) = std::fs::read_to_string(path) {
         let state: AgentState = serde_json::from_str(&contents)
             .with_context(|| format!("Agent 状态文件格式无效：{}", path.display()))?;
-        if mode == remoteops_protocol::PairingMode::ManagedOnDemand
+        if mode.uses_managed_enrollment()
             && requested_instance_id.is_some_and(|requested| requested != state.agent_instance_id)
         {
             bail!("受管 Agent 不允许覆盖已有安装身份");
@@ -5611,7 +5711,7 @@ fn load_agent_state_for_mode(
                     path.display()
                 );
             }
-            if mode == remoteops_protocol::PairingMode::ManagedOnDemand {
+            if mode.uses_managed_enrollment() {
                 // 高熵部署凭据由 Relay 独立认证；初始登记重试必须使用已落盘的准确身份。
                 // 已完成登记的令牌丢失已在上方失败关闭，不允许借部署凭据降级恢复。
                 return Ok(state);
@@ -6458,7 +6558,7 @@ mod tests {
             write_frame(&mut encoded, &message).await.unwrap();
             let (mut relay, agent) = tokio::io::duplex(4096);
             relay.write_all(&encoded[..split]).await.unwrap();
-            let mut incoming = Box::pin(read_agent_frame(agent));
+            let mut incoming = Box::pin(read_agent_frame(agent, AGENT_FRAME_IDLE_TIMEOUT));
             for _ in 0..3 {
                 // 优先轮询读帧使其消费现有字节，再模拟本地权限事件胜出。
                 tokio::select! {
@@ -6471,7 +6571,13 @@ mod tests {
             let (agent, decoded) = incoming.await;
             assert_eq!(decoded.unwrap(), message);
             write_frame(&mut relay, &message).await.unwrap();
-            assert_eq!(read_agent_frame(agent).await.1.unwrap(), message);
+            assert_eq!(
+                read_agent_frame(agent, AGENT_FRAME_IDLE_TIMEOUT)
+                    .await
+                    .1
+                    .unwrap(),
+                message
+            );
         }
     }
 
@@ -6517,6 +6623,7 @@ mod tests {
                 .unwrap();
         let boundary = Arc::new(boundary);
         let connection_task = tokio::spawn(async move {
+            let mut ready_at = None;
             Box::pin(run_connection(
                 agent_stream,
                 agent_instance_id,
@@ -6547,6 +6654,7 @@ mod tests {
                 Arc::new(CredentialEncryptionKeyPair::generate()),
                 watch::channel(PermissionMode::FullAccess).1,
                 Some(&AgentEventSink::Legacy(log_sender)),
+                &mut ready_at,
                 shutdown_receiver,
             ))
             .await
@@ -7296,32 +7404,32 @@ mod tests {
         state.revision = 6;
         state.mode = ControllerControlMode::Expired;
         observe_control_transition(&bindings, &state, &control);
-        assert!(!control.auto_suppressed.load(Ordering::SeqCst));
+        assert!(!control.is_auto_full_control_suppressed(&state));
         state.mode = ControllerControlMode::StepByStep;
         state.revision = 4;
         observe_control_transition(&bindings, &state, &control);
-        assert!(!control.auto_suppressed.load(Ordering::SeqCst));
+        assert!(!control.is_auto_full_control_suppressed(&state));
         state.revision = 6;
         state.agent_generation += 1;
         observe_control_transition(&bindings, &state, &control);
-        assert!(!control.auto_suppressed.load(Ordering::SeqCst));
+        assert!(!control.is_auto_full_control_suppressed(&state));
         state.agent_generation = old.agent_generation;
-        // MCP 主动切回逐项确认不应永久抑制 Agent 本地默认完全控制偏好。
+        // MCP 主动切回逐项确认仅抑制同一绑定，不影响其他通道或新配对。
         let mut mcp_downgrade = state.clone();
         mcp_downgrade.source = Some(ControlSource::Mcp);
         observe_control_transition(&bindings, &mcp_downgrade, &control);
-        assert!(!control.auto_suppressed.load(Ordering::SeqCst));
+        assert!(control.is_auto_full_control_suppressed(&mcp_downgrade));
+        let other_state = test_control_state(SessionId::new(), ControllerInstanceId::new());
+        assert!(!control.is_auto_full_control_suppressed(&other_state));
+        control.set_default_full_control(true);
+        assert!(!control.is_auto_full_control_suppressed(&mcp_downgrade));
         observe_control_transition(&bindings, &state, &control);
-        assert!(control.auto_suppressed.load(Ordering::SeqCst));
+        assert!(control.is_auto_full_control_suppressed(&state));
         assert!(control.default_full_control());
         // 用户显式重新保存开启默认完全控制后，应清除此前抑制标记。
         control.set_default_full_control(true);
-        assert!(!control.auto_suppressed.load(Ordering::SeqCst));
-        assert!(
-            !AgentPermissionControl::default()
-                .auto_suppressed
-                .load(Ordering::SeqCst)
-        );
+        assert!(!control.is_auto_full_control_suppressed(&state));
+        assert!(!AgentPermissionControl::default().is_auto_full_control_suppressed(&state));
     }
 
     fn authorized_request(
@@ -7385,7 +7493,8 @@ mod tests {
     }
 
     #[test]
-    fn default_control_is_opt_in_and_revocation_survives_manual_regrant() {
+    fn default_control_is_opt_in_and_manual_regrant_clears_suppression_while_keeping_revocation_gate()
+     {
         let old: AgentFileConfig = serde_json::from_str("{}").unwrap();
         assert!(!old.default_full_control);
         let config = AgentConfig {
@@ -7398,11 +7507,14 @@ mod tests {
         control
             .request_control(state.clone(), ControllerControlMode::StepByStep)
             .unwrap();
-        assert!(control.auto_suppressed.load(Ordering::SeqCst));
+        assert!(control.is_auto_full_control_suppressed(&state));
+        assert!(control.is_locally_revoked(&state));
+        // 本地显式重新申请完全控制后应解除自动授权抑制，但旧修订号在途写请求仍受撤销闸门拦截。
         control
-            .request_control(state, ControllerControlMode::FullAccess)
+            .request_control(state.clone(), ControllerControlMode::FullAccess)
             .unwrap();
-        assert!(control.auto_suppressed.load(Ordering::SeqCst));
+        assert!(!control.is_auto_full_control_suppressed(&state));
+        assert!(control.is_locally_revoked(&state));
         assert!(control.default_full_control());
         assert_eq!(
             receiver.try_recv().unwrap().mode,
@@ -7413,9 +7525,280 @@ mod tests {
             Some(ControllerControlMode::FullAccess)
         );
         assert!(
-            !AgentPermissionControl::from_config(&config)
-                .auto_suppressed
-                .load(Ordering::SeqCst)
+            !AgentPermissionControl::from_config(&config).is_auto_full_control_suppressed(&state)
+        );
+    }
+
+    #[test]
+    fn channel_isolation_and_default_preference_preserves_in_flight_revocation_gate() {
+        let session_a = SessionId::new();
+        let controller_a = ControllerInstanceId::new();
+        let session_b = SessionId::new();
+        let controller_b = ControllerInstanceId::new();
+
+        let mut binding_a = binding(session_a, controller_a);
+        binding_a.permission_mode = PermissionMode::ControllerApproved;
+        binding_a.installation_grant = Some(true);
+        binding_a
+            .control_state
+            .as_mut()
+            .unwrap()
+            .initialization_pending = false;
+
+        let mut binding_b = binding(session_b, controller_b);
+        binding_b.permission_mode = PermissionMode::ControllerApproved;
+        binding_b.installation_grant = Some(true);
+        binding_b
+            .control_state
+            .as_mut()
+            .unwrap()
+            .initialization_pending = false;
+
+        let state_a = binding_a.control_state.clone().unwrap();
+        let state_b = binding_b.control_state.clone().unwrap();
+        let bindings = BTreeMap::from([(controller_a, binding_a), (controller_b, binding_b)]);
+        let policy = DefaultPolicy::default();
+        let local = LocalPermissionPolicy::default();
+        local.permission_control.set_default_full_control(true);
+
+        let mut req_a = authorized_request(
+            session_a,
+            controller_a,
+            RemoteOperation::RunCommand {
+                shell: ShellKind::WindowsPowerShell,
+                command: "Set-Content a.txt ok".into(),
+                readonly: false,
+            },
+            None,
+            ApprovalState::NotRequired,
+        );
+        req_a.authorization.permission_mode = PermissionMode::ControllerApproved;
+
+        let mut req_b = authorized_request(
+            session_b,
+            controller_b,
+            RemoteOperation::RunCommand {
+                shell: ShellKind::WindowsPowerShell,
+                command: "Set-Content b.txt ok".into(),
+                readonly: false,
+            },
+            None,
+            ApprovalState::NotRequired,
+        );
+        req_b.authorization.permission_mode = PermissionMode::ControllerApproved;
+
+        // 撤销通道 A，不得影响通道 B 的写请求或自动授权。
+        let _ = local
+            .permission_control
+            .request_control(state_a.clone(), ControllerControlMode::StepByStep);
+        assert!(verify_authorized_request(&policy, &local, &bindings, req_a.clone()).is_err());
+        assert!(verify_authorized_request(&policy, &local, &bindings, req_b).is_ok());
+        assert!(
+            local
+                .permission_control
+                .is_auto_full_control_suppressed(&state_a)
+        );
+        assert!(
+            !local
+                .permission_control
+                .is_auto_full_control_suppressed(&state_b)
+        );
+
+        // 即使再次调用 set_default_full_control(true)，也只能清除自动授权抑制，绝不能清空通道 A 的在途撤销闸门。
+        local.permission_control.set_default_full_control(true);
+        assert!(
+            !local
+                .permission_control
+                .is_auto_full_control_suppressed(&state_a)
+        );
+        assert!(local.permission_control.is_locally_revoked(&state_a));
+        assert!(verify_authorized_request(&policy, &local, &bindings, req_a).is_err());
+    }
+
+    #[test]
+    fn reconnect_preserves_mcp_downgrade_suppression_and_local_regrant_full_access() {
+        let control = AgentPermissionControl::default();
+        control.set_default_full_control(true);
+        let _receiver = control.control_requests.subscribe();
+
+        // 场景 1：MCP 主动降级后，同一绑定闪断重连（agent_generation 递增）不得静默拉回完全控制；
+        // 但不同 controller_id 或不同 controller_generation 的新配对仍按默认偏好走。
+        let session = SessionId::new();
+        let controller = ControllerInstanceId::new();
+        let mut current = binding(session, controller);
+        current.installation_grant = Some(true);
+        let mut full_state = current.control_state.clone().unwrap();
+        full_state.mode = ControllerControlMode::FullAccess;
+        full_state.revision = 2;
+        current.control_state = Some(full_state.clone());
+        let bindings = BTreeMap::from([(controller, current.clone())]);
+
+        let mut mcp_step = full_state;
+        mcp_step.revision = 3;
+        mcp_step.mode = ControllerControlMode::StepByStep;
+        mcp_step.source = Some(ControlSource::Mcp);
+        observe_control_transition(&bindings, &mcp_step, &control);
+
+        let mut reconnected_same = current.clone();
+        let mut reconnected_state = mcp_step.clone();
+        reconnected_state.agent_generation += 1;
+        reconnected_state.initialization_pending = true;
+        reconnected_same.control_state = Some(reconnected_state);
+        assert!(!control.requests_full_on_pair(&reconnected_same));
+
+        let mut new_controller_gen = reconnected_same.clone();
+        new_controller_gen
+            .control_state
+            .as_mut()
+            .unwrap()
+            .controller_generation += 1;
+        if !cfg!(feature = "controller-approved-default") {
+            assert!(control.requests_full_on_pair(&new_controller_gen));
+        }
+
+        let mut new_controller = binding(SessionId::new(), ControllerInstanceId::new());
+        new_controller.installation_grant = Some(true);
+        new_controller
+            .control_state
+            .as_mut()
+            .unwrap()
+            .initialization_pending = true;
+        if !cfg!(feature = "controller-approved-default") {
+            assert!(control.requests_full_on_pair(&new_controller));
+        }
+
+        // 场景 2：收到权威确认升级回 FullAccess 后清除该绑定抑制，闪断重连可保持完全控制。
+        let mut downgraded_binding = current;
+        downgraded_binding.control_state = Some(mcp_step.clone());
+        let downgraded_bindings = BTreeMap::from([(controller, downgraded_binding)]);
+        let mut upgraded = mcp_step;
+        upgraded.revision = 4;
+        upgraded.mode = ControllerControlMode::FullAccess;
+        upgraded.source = Some(ControlSource::Local);
+        observe_control_transition(&downgraded_bindings, &upgraded, &control);
+        assert!(!control.is_auto_full_control_suppressed(&upgraded));
+        if !cfg!(feature = "controller-approved-default") {
+            assert!(control.requests_full_on_pair(&reconnected_same));
+        }
+    }
+
+    #[test]
+    fn hybrid_managed_mode_validates_enrollment_state_and_welcome_with_native_code() {
+        let directory = tempfile::tempdir().unwrap();
+        let credential = directory.path().join("hybrid-enrollment.json");
+        let mut config = AgentConfig::default();
+        assert!(
+            validate_managed_enrollment(&config, remoteops_protocol::PairingMode::HybridManaged)
+                .is_err()
+        );
+        let contents = serde_json::json!({
+            "target_id": "hybrid-target",
+            "token": "nonproduction-hybrid-secret-32-chars"
+        });
+        fs::write(&credential, serde_json::to_vec(&contents).unwrap()).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&credential, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        config.managed_enrollment_file = Some(credential);
+        let enrollment =
+            load_managed_enrollment(&config, remoteops_protocol::PairingMode::HybridManaged)
+                .unwrap()
+                .unwrap();
+        assert_eq!(enrollment.target_id, "hybrid-target");
+
+        // HybridManaged 首次登记重试同样复用落盘身份，拒绝覆盖已有安装身份。
+        let state_path = directory.path().join("hybrid-state.json");
+        let first = load_agent_state_for_mode(
+            &state_path,
+            None,
+            remoteops_protocol::PairingMode::HybridManaged,
+        )
+        .unwrap();
+        let second = load_agent_state_for_mode(
+            &state_path,
+            None,
+            remoteops_protocol::PairingMode::HybridManaged,
+        )
+        .unwrap();
+        assert_eq!(first.agent_instance_id, second.agent_instance_id);
+        assert!(
+            load_agent_state_for_mode(
+                &state_path,
+                Some(AgentInstanceId::new()),
+                remoteops_protocol::PairingMode::HybridManaged,
+            )
+            .is_err()
+        );
+
+        let native_code = AccessCode::parse("123456789").unwrap();
+        let mut welcome = AgentWelcome {
+            allow_agent_ai_disconnect: false,
+            allow_agent_human_disconnect: false,
+            release_catalog: None,
+            test_key_accepted: false,
+            pairing_code: Some(native_code),
+            pairing_mode: remoteops_protocol::PairingMode::HybridManaged,
+            managed_target_id: Some("hybrid-target".into()),
+            lease_expires_at: Utc::now() + chrono::Duration::minutes(1),
+            resume_token: "test-resume-token".into(),
+            connection_generation: 1,
+            heartbeat_interval_seconds: 15,
+        };
+        assert!(
+            validate_welcome_pairing_mode(
+                remoteops_protocol::PairingMode::HybridManaged,
+                Some("hybrid-target"),
+                &welcome,
+            )
+            .is_ok()
+        );
+        // 受管目标不匹配时必须拒绝。
+        assert!(
+            validate_welcome_pairing_mode(
+                remoteops_protocol::PairingMode::HybridManaged,
+                Some("other-target"),
+                &welcome,
+            )
+            .is_err()
+        );
+        // 纯 ManagedOnDemand 仍拒绝同时签发原生控制码。
+        welcome.pairing_mode = remoteops_protocol::PairingMode::ManagedOnDemand;
+        assert!(
+            validate_welcome_pairing_mode(
+                remoteops_protocol::PairingMode::ManagedOnDemand,
+                Some("hybrid-target"),
+                &welcome,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn backoff_resets_only_after_stable_ready_session_duration() {
+        let now = Instant::now();
+        // 握手阶段（30s 超时且尚未进入应用层就绪）不得重置失败计数。
+        assert_eq!(effective_failure_count_for_retry(4, None, now), 4);
+        let short_ready = now.checked_sub(Duration::from_secs(29));
+        if let Some(ready_at) = short_ready {
+            assert_eq!(effective_failure_count_for_retry(4, Some(ready_at), now), 4);
+        }
+        let stable_ready = now.checked_sub(Duration::from_secs(30));
+        if let Some(ready_at) = stable_ready {
+            assert_eq!(effective_failure_count_for_retry(4, Some(ready_at), now), 0);
+        }
+    }
+
+    #[test]
+    fn agent_frame_idle_timeout_scales_with_heartbeat_interval() {
+        assert_eq!(agent_frame_idle_timeout(1), AGENT_FRAME_IDLE_TIMEOUT);
+        assert_eq!(agent_frame_idle_timeout(30), AGENT_FRAME_IDLE_TIMEOUT);
+        assert_eq!(agent_frame_idle_timeout(45), Duration::from_secs(135));
+        assert_eq!(agent_frame_idle_timeout(60), Duration::from_mins(3));
+        assert_eq!(
+            agent_frame_idle_timeout(u64::MAX),
+            Duration::from_secs(u64::MAX)
         );
     }
 

@@ -16,10 +16,10 @@
 | 组件 | 当前版本 | 内容与更新范围 |
 | --- | --- | --- |
 | MCP | `0.2.0-preview.39` | MCP EXE、密码辅助程序 `.8`、安装/自检脚本及许可证；不含 Skill |
-| Skill | `0.1.11` | 操作流程、交换机 SSH 排障和工具中心指引；最低 MCP 为 `.31`，协议 20 |
+| Skill | `0.1.12` | 操作流程、交换机 SSH 排障和工具中心指引；最低 MCP 为 `.31`，协议 20 |
 
 首次部署建议下载完整安装包，或分别解压 `RemoteOps-MCP-Windows-x64-0.2.0-preview.39.zip`
-与 `RemoteOps-Skill-0.1.11.zip`。先按本文安装 MCP，再进入 Skill 包执行其独立安装器。
+与 `RemoteOps-Skill-0.1.12.zip`。先按本文安装 MCP，再进入 Skill 包执行其独立安装器。
 完整包中的两个目录为 `MCP` 与 `Skill`；在 `MCP` 目录完成安装后可执行：
 
 ```powershell

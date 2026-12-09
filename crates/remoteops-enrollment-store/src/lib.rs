@@ -332,6 +332,7 @@ impl EnrollmentStore {
     /// # Errors
     /// Fails if stored settings cannot be read or validated.
     pub fn settings(&self) -> Result<Option<AdvertisedEndpoints>, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         read_settings(&*self.connection()?)
     }
 
@@ -344,6 +345,7 @@ impl EnrollmentStore {
         reason = "Owned requests are the host-facing store API"
     )]
     pub fn set_settings(&self, endpoints: AdvertisedEndpoints) -> Result<(), StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         endpoints
             .validate()
             .map_err(|_| StoreError::InvalidInput("invalid advertised endpoints".into()))?;
@@ -365,6 +367,7 @@ impl EnrollmentStore {
     /// # Errors
     /// 策略值无效或存储不可用时返回错误，调用方应拒绝旧 Token 接入。
     pub fn allow_legacy_token(&self) -> Result<bool, StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         read_allow_legacy_token(&*self.connection()?)
     }
 
@@ -373,6 +376,7 @@ impl EnrollmentStore {
     /// # Errors
     /// 存储不可用时返回错误，事务失败不改变原策略。
     pub fn set_allow_legacy_token(&self, allow: bool) -> Result<(), StoreError> {
+        self.require_kind(StoreKind::Mcp)?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(

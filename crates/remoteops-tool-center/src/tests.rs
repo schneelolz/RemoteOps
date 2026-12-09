@@ -585,6 +585,50 @@ fn external_addresses_reject_private_loopback_and_metadata_ranges() {
     ));
 }
 
+#[test]
+fn external_addresses_reject_ipv6_transition_and_reserved_ranges() {
+    for address in [
+        "::",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::93.184.216.34",
+        "64:ff9b:1::1",
+        "::127.0.0.1",
+        "::93.184.216.34",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:93.184.216.34",
+        "100::1",
+        "fec0::1",
+        "feff::1",
+        "ff02::1",
+        "2002:7f00:1::1",
+        "2002:5db8:d822::1",
+        "2001::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:1f::1",
+        "2001:20::1",
+        "2001:2f::1",
+        "3fff::1",
+        "3fff:0fff::1",
+    ] {
+        assert!(
+            packages::is_blocked_external_ip(address.parse().unwrap()),
+            "{address}"
+        );
+    }
+    for address in [
+        "2606:2800:220:1:248:1893:25c8:1946",
+        "2001:4860:4860::8888",
+        "::ffff:93.184.216.34",
+    ] {
+        assert!(
+            !packages::is_blocked_external_ip(address.parse().unwrap()),
+            "{address}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn external_import_rejects_bracketed_ipv6_loopback_and_mapped_literals() {
     let dir = tempfile::tempdir().unwrap();
@@ -820,6 +864,43 @@ async fn authorization_revoked_while_waiting_for_database_prevents_commit() {
     assert!(!center.snapshot().unwrap().enabled);
     assert_eq!(center.cached_catalog().revision, 0);
     assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn authorization_revoked_while_waiting_for_import_semaphore_is_denied() {
+    use std::{
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let center = Arc::new(ToolCenter::open(root.path()).unwrap());
+    let permits = center.import_semaphore().acquire_many(2).await.unwrap();
+    let token = Arc::new(RwLock::new(true));
+    let authorization = Arc::clone(&token);
+    let active = Arc::clone(&center);
+    let operation = tokio::spawn(async move {
+        active
+            .execute_authorized(
+                "mcp:test",
+                request(
+                    0,
+                    ToolCenterCommand::FinishUpload {
+                        upload_id: "missing-upload".into(),
+                    },
+                ),
+                authorization,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!operation.is_finished());
+    *token.write().unwrap() = false;
+    drop(permits);
+    assert_eq!(
+        operation.await.unwrap().error.unwrap().code,
+        "tool_management_denied"
+    );
 }
 
 #[tokio::test]

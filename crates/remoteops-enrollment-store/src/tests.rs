@@ -1249,6 +1249,19 @@ fn mcp_and_human_stores_reject_cross_kind_operations() {
         human.authenticate_token("roc1.invalid", now),
         Err(StoreError::InvalidInput(_))
     ));
+    assert!(matches!(human.settings(), Err(StoreError::InvalidInput(_))));
+    assert!(matches!(
+        human.set_settings(endpoints()),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        human.allow_legacy_token(),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        human.set_allow_legacy_token(false),
+        Err(StoreError::InvalidInput(_))
+    ));
     assert!(matches!(
         mcp.create_human_grant(grant_req(), now, None, endpoints()),
         Err(StoreError::InvalidInput(_))

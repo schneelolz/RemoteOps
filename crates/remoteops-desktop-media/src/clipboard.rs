@@ -37,6 +37,9 @@ impl Clipboard {
             return Err("本机剪贴板不可用");
         }
         let len = usize::try_from(n).map_err(|_| "本机剪贴板不可用")?;
+        if len > self.buffer.len() {
+            return Err("本机剪贴板不可用");
+        }
         Ok((len > 0).then(|| &self.buffer[..len]))
     }
     /// 接收已通过身份、租约和摘要校验的对端事件。

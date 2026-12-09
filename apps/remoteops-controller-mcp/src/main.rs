@@ -2057,6 +2057,7 @@ impl RemoteOpsMcp {
         Ok(elicitation_confirmed(
             &response.action,
             response.content.as_ref(),
+            full_session,
         ))
     }
 
@@ -2395,8 +2396,7 @@ impl RemoteOpsMcp {
             return Err("MCP 启动配置限制了会话权限，不能切换完全控制".into());
         }
         let expected = self
-            .client
-            .query_control_state(session_id)
+            .query_settled_control_state(session_id)
             .await
             .map_err(application_error)?;
         let mode = match input.mode {
@@ -5017,12 +5017,23 @@ fn elicitation_accepted(action: &ElicitationAction) -> bool {
     matches!(action, ElicitationAction::Accept)
 }
 
-fn elicitation_confirmed(action: &ElicitationAction, content: Option<&serde_json::Value>) -> bool {
-    elicitation_accepted(action)
-        && content
-            .and_then(|value| value.get("confirmed"))
-            .and_then(serde_json::Value::as_bool)
-            == Some(true)
+fn elicitation_confirmed(
+    action: &ElicitationAction,
+    content: Option<&serde_json::Value>,
+    full_session: bool,
+) -> bool {
+    if !elicitation_accepted(action) {
+        return false;
+    }
+    match content {
+        None => !full_session,
+        Some(serde_json::Value::Object(map)) => match map.get("confirmed") {
+            Some(serde_json::Value::Bool(value)) => *value,
+            Some(_) => false,
+            None => !full_session,
+        },
+        Some(_) => false,
+    }
 }
 
 fn elicitation_unavailable_error(error: &str) -> String {
@@ -6045,24 +6056,110 @@ mod tests {
         assert!(elicitation_accepted(&ElicitationAction::Accept));
         assert!(!elicitation_accepted(&ElicitationAction::Decline));
         assert!(!elicitation_accepted(&ElicitationAction::Cancel));
-    }
-
-    #[test]
-    fn one_time_confirmation_requires_true_boolean() {
-        let declined = serde_json::json!({"confirmed": false});
-        let accepted = serde_json::json!({"confirmed": true});
-        assert!(!elicitation_confirmed(
+        // 单次确认允许 Codex 省略默认布尔表单值，但仍要求显式 Accept。
+        let empty = serde_json::json!({});
+        assert!(elicitation_confirmed(
             &ElicitationAction::Accept,
-            Some(&declined)
+            None,
+            false
         ));
         assert!(elicitation_confirmed(
             &ElicitationAction::Accept,
-            Some(&accepted)
+            Some(&empty),
+            false
         ));
-        assert!(!elicitation_confirmed(&ElicitationAction::Accept, None));
         assert!(!elicitation_confirmed(
             &ElicitationAction::Decline,
-            Some(&accepted)
+            None,
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Cancel,
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn one_time_confirmation_rejects_false_and_non_boolean_content() {
+        let declined = serde_json::json!({"confirmed": false});
+        let accepted = serde_json::json!({"confirmed": true});
+        let wrong_type = serde_json::json!({"confirmed": "true"});
+        let null_field = serde_json::json!({"confirmed": null});
+        let non_object = serde_json::json!(true);
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&declined),
+            false
+        ));
+        assert!(elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&accepted),
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&wrong_type),
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&null_field),
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&non_object),
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Decline,
+            Some(&accepted),
+            false
+        ));
+    }
+
+    #[test]
+    fn full_session_confirmation_requires_explicit_true_boolean() {
+        let declined = serde_json::json!({"confirmed": false});
+        let accepted = serde_json::json!({"confirmed": true});
+        let empty = serde_json::json!({});
+        let wrong_type = serde_json::json!({"confirmed": "true"});
+        let non_object = serde_json::json!(true);
+        assert!(elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&accepted),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            None,
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&empty),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&declined),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&wrong_type),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&non_object),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Decline,
+            Some(&accepted),
+            true
         ));
     }
 

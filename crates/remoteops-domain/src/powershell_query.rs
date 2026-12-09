@@ -56,6 +56,8 @@ fn is_simple_powershell_invocation(command: &str) -> bool {
         return false;
     }
     let mut quote = None;
+    let mut can_start_parameter = true;
+    let mut current_parameter: Option<String> = None;
     let mut chars = command.chars().peekable();
     while let Some(character) = chars.next() {
         match quote {
@@ -64,11 +66,22 @@ fn is_simple_powershell_invocation(command: &str) -> bool {
                     let _ = chars.next();
                 } else {
                     quote = None;
+                    can_start_parameter = true;
                 }
             }
-            Some('"') if character == '"' => quote = None,
+            Some('"') if character == '"' => {
+                quote = None;
+                can_start_parameter = true;
+            }
             Some('"') if matches!(character, '$' | '`') => return false,
-            None if matches!(character, '\'' | '"') => quote = Some(character),
+            Some(_) => {}
+            None if matches!(character, '\'' | '"') => {
+                if !finish_parameter_token(&mut current_parameter) {
+                    return false;
+                }
+                quote = Some(character);
+                can_start_parameter = false;
+            }
             None if matches!(
                 character,
                 '(' | ')' | '{' | '}' | '[' | ']' | '$' | '@' | '='
@@ -76,29 +89,54 @@ fn is_simple_powershell_invocation(command: &str) -> bool {
             {
                 return false;
             }
-            None if character == ':' && chars.peek() == Some(&':') => return false,
-            Some(_) | None => {}
+            None if character == ':' => {
+                if chars.peek() == Some(&':') {
+                    return false;
+                }
+                if !finish_parameter_token(&mut current_parameter) {
+                    return false;
+                }
+                can_start_parameter = false;
+            }
+            None if character.is_whitespace() => {
+                if !finish_parameter_token(&mut current_parameter) {
+                    return false;
+                }
+                can_start_parameter = true;
+            }
+            None if character == '-' => {
+                if let Some(parameter) = &mut current_parameter {
+                    parameter.push(character);
+                } else if can_start_parameter {
+                    current_parameter = Some(String::from('-'));
+                    can_start_parameter = false;
+                }
+            }
+            None => {
+                if let Some(parameter) = &mut current_parameter {
+                    parameter.push(character);
+                }
+                can_start_parameter = false;
+            }
         }
     }
     if quote.is_some() {
         return false;
     }
+    finish_parameter_token(&mut current_parameter)
+}
 
-    !command.split_whitespace().any(|argument| {
-        if !argument.starts_with('-') {
-            return false;
-        }
-        let parameter = argument
-            .split_once(':')
-            .map_or(argument, |(name, _)| name)
-            .trim_start_matches('-')
-            .to_ascii_lowercase();
-        is_side_effect_common_parameter(&parameter)
-    })
+fn finish_parameter_token(current_parameter: &mut Option<String>) -> bool {
+    let Some(token) = current_parameter.take() else {
+        return true;
+    };
+    let parameter = token.trim_start_matches('-').to_ascii_lowercase();
+    !is_side_effect_common_parameter(&parameter)
 }
 
 fn is_side_effect_common_parameter(parameter: &str) -> bool {
-    if matches!(parameter, "ov" | "ev" | "wv" | "iv" | "pv") {
+    // PowerShell 5.1 中单字母 `-p` 对缺少其他 p* 参数的 cmdlet 可能唯一绑定 `-PipelineVariable`。
+    if matches!(parameter, "p" | "ov" | "ev" | "wv" | "iv" | "pv") {
         return true;
     }
     [
@@ -133,6 +171,8 @@ mod tests {
             "Get-Process -PipelineVar pipe",
             "Get-Process -pi pipe",
             "Get-Process -pv pipe",
+            "Get-Process -p pipe",
+            "Get-Process -p:pipe",
         ] {
             assert!(PowerShellQuery::parse(command).is_none(), "{command}");
         }
@@ -142,6 +182,26 @@ mod tests {
             "Get-Process -OutBuffer 10",
             "Get-Service -Name EventLog",
             "Get-ChildItem -Path C:\\Windows",
+        ] {
+            assert!(PowerShellQuery::parse(command).is_some(), "{command}");
+        }
+    }
+
+    #[test]
+    fn distinguishes_quoted_literals_from_adjacent_side_effect_parameters() {
+        for command in [
+            "Get-Process \"explorer\"-ov leaked",
+            "Get-Date -Format 'yyyy'-OutVariable leaked",
+            "Get-Process \"explorer\"-ov:leaked",
+            "Get-Process -Name 'a''b'-p leaked",
+            "Get-Process -ov\"leaked\"",
+        ] {
+            assert!(PowerShellQuery::parse(command).is_none(), "{command}");
+        }
+        for command in [
+            "Select-String -Path C:\\app.log -Pattern \"foo -ov bar\"",
+            "Select-String -Path C:\\app.log -Pattern 'foo -OutVariable bar'",
+            "Select-String -Path C:\\app.log -Pattern \"-p leaked\"",
         ] {
             assert!(PowerShellQuery::parse(command).is_some(), "{command}");
         }

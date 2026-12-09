@@ -225,10 +225,11 @@ impl JsonlAuditStore {
     }
 
     fn read_session_unlocked(&self, session_id: SessionId) -> io::Result<Vec<AuditEvent>> {
+        reject_symlink(&self.path)?;
         if !self.path.exists() {
             return Ok(Vec::new());
         }
-        let file = File::open(&self.path)?;
+        let file = open_private_read(&self.path)?;
         let reader = BufReader::new(file);
         let mut events = Vec::new();
         for (index, line) in reader.lines().enumerate() {
@@ -254,7 +255,9 @@ fn ensure_parent(path: &Path) -> io::Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
+        reject_symlink(parent)?;
         std::fs::create_dir_all(parent)?;
+        reject_symlink(parent)?;
         set_private_directory_permissions(parent)?;
     }
     Ok(())
@@ -262,14 +265,30 @@ fn ensure_parent(path: &Path) -> io::Result<()> {
 
 fn reject_symlink(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "审计路径不允许使用符号链接",
-        )),
-        Ok(_) => Ok(()),
+        Ok(metadata) => {
+            if metadata.file_type().is_symlink() || is_windows_reparse_point(&metadata) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "审计路径不允许使用符号链接或重解析点",
+                ));
+            }
+            Ok(())
+        }
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(windows)]
+fn is_windows_reparse_point(metadata: &std::fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    metadata.file_attributes() & 0x400 != 0
+}
+
+#[cfg(not(windows))]
+fn is_windows_reparse_point(_metadata: &std::fs::Metadata) -> bool {
+    false
 }
 
 fn normalized_compare_path(path: &Path) -> io::Result<PathBuf> {
@@ -285,12 +304,52 @@ fn normalized_compare_path(path: &Path) -> io::Result<PathBuf> {
     Ok(absolute)
 }
 
+#[cfg(windows)]
+fn compare_normalized_paths(left: &Path, right: &Path) -> bool {
+    fn fold_windows_path(path: &Path) -> String {
+        let raw = path.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        stripped.replace('/', r"\").to_lowercase()
+    }
+    fold_windows_path(left) == fold_windows_path(right)
+}
+
+#[cfg(not(windows))]
+fn compare_normalized_paths(left: &Path, right: &Path) -> bool {
+    left == right
+}
+
 fn paths_refer_to_same_target(source: &Path, destination: &Path) -> io::Result<bool> {
     if destination == source {
         return Ok(true);
     }
     reject_symlink(destination)?;
-    Ok(normalized_compare_path(source)? == normalized_compare_path(destination)?)
+    let normalized_source = normalized_compare_path(source)?;
+    let normalized_destination = normalized_compare_path(destination)?;
+    Ok(compare_normalized_paths(
+        &normalized_source,
+        &normalized_destination,
+    ))
+}
+
+fn ensure_regular_file(file: &File) -> io::Result<()> {
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "审计路径必须是普通文件",
+        ));
+    }
+    Ok(())
+}
+
+fn open_private_read(path: &Path) -> io::Result<File> {
+    reject_symlink(path)?;
+    let mut options = OpenOptions::new();
+    options.read(true);
+    apply_unix_no_follow(&mut options);
+    let file = options.open(path)?;
+    ensure_regular_file(&file)?;
+    Ok(file)
 }
 
 fn open_private_append(path: &Path) -> io::Result<File> {
@@ -299,6 +358,7 @@ fn open_private_append(path: &Path) -> io::Result<File> {
     options.create(true).append(true);
     set_private_create_mode(&mut options);
     let file = options.open(path)?;
+    ensure_regular_file(&file)?;
     set_private_file_permissions(&file)?;
     Ok(file)
 }
@@ -309,15 +369,77 @@ fn create_private_file(path: &Path) -> io::Result<File> {
     options.create(true).truncate(true).write(true);
     set_private_create_mode(&mut options);
     let file = options.open(path)?;
+    ensure_regular_file(&file)?;
     set_private_file_permissions(&file)?;
     Ok(file)
 }
+
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "riscv32",
+        target_arch = "riscv64",
+        target_arch = "loongarch64"
+    )
+))]
+const UNIX_O_NOFOLLOW: i32 = 0o400_000;
+
+#[cfg(all(target_os = "linux", any(target_arch = "arm", target_arch = "aarch64")))]
+const UNIX_O_NOFOLLOW: i32 = 0o100_000;
+
+#[cfg(any(
+    target_os = "macos",
+    target_os = "ios",
+    target_os = "freebsd",
+    target_os = "openbsd",
+    target_os = "netbsd",
+    target_os = "dragonfly"
+))]
+const UNIX_O_NOFOLLOW: i32 = 0x0100;
+
+#[cfg(all(
+    unix,
+    not(any(
+        all(
+            target_os = "linux",
+            any(
+                target_arch = "x86",
+                target_arch = "x86_64",
+                target_arch = "riscv32",
+                target_arch = "riscv64",
+                target_arch = "loongarch64",
+                target_arch = "arm",
+                target_arch = "aarch64"
+            )
+        ),
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const UNIX_O_NOFOLLOW: i32 = 0;
+
+#[cfg(unix)]
+fn apply_unix_no_follow(options: &mut OpenOptions) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    options.custom_flags(UNIX_O_NOFOLLOW);
+}
+
+#[cfg(not(unix))]
+fn apply_unix_no_follow(_options: &mut OpenOptions) {}
 
 #[cfg(unix)]
 fn set_private_create_mode(options: &mut OpenOptions) {
     use std::os::unix::fs::OpenOptionsExt;
 
     options.mode(0o600);
+    apply_unix_no_follow(options);
 }
 
 #[cfg(not(unix))]
@@ -492,6 +614,74 @@ mod tests {
             .unwrap();
         let alias = test_root.join(".").join("audit.jsonl");
         assert!(store.export_session(session_id, alias).is_err());
+        let _ = std::fs::remove_dir_all(test_root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rejects_case_insensitive_same_target_for_missing_files_on_windows() {
+        let test_root = std::env::temp_dir().join(format!(
+            "remoteops-audit-case-{}",
+            remoteops_domain::SessionId::new()
+        ));
+        let source = test_root.join("audit.jsonl");
+        let upper = test_root.join("AUDIT.JSONL");
+        let other = test_root.join("export.json");
+
+        assert!(paths_refer_to_same_target(&source, &upper).expect("路径比较应成功"));
+        assert!(!paths_refer_to_same_target(&source, &other).expect("不同文件应区分"));
+
+        let store = JsonlAuditStore::new(&source);
+        assert!(store.export_session(SessionId::new(), &upper).is_err());
+
+        std::fs::create_dir_all(&test_root).expect("应创建临时目录");
+        reject_symlink(&test_root).expect("普通目录不应被误判为重解析点");
+        let _ = std::fs::remove_dir_all(test_root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_file_and_parent_directory_on_unix() {
+        use std::os::unix::fs::symlink;
+
+        let test_root = std::env::temp_dir().join(format!(
+            "remoteops-audit-symlink-{}",
+            remoteops_domain::SessionId::new()
+        ));
+        std::fs::create_dir_all(&test_root).expect("应创建临时目录");
+        let real_file = test_root.join("real.jsonl");
+        std::fs::write(&real_file, "").expect("应创建真实文件");
+        let link_file = test_root.join("link.jsonl");
+        symlink(&real_file, &link_file).expect("应创建文件符号链接");
+
+        let link_store = JsonlAuditStore::new(&link_file);
+        assert!(
+            link_store
+                .export_session(SessionId::new(), test_root.join("out.json"))
+                .is_err()
+        );
+        assert!(
+            link_store
+                .append(&AuditEvent {
+                    session_id: SessionId::new(),
+                    request_id: None,
+                    owner_id: None,
+                    controller_instance_id: None,
+                    source: EventSource::Ai,
+                    action: "check".into(),
+                    result: "ok".into(),
+                    approval: ApprovalState::NotRequired,
+                    permission_mode: PermissionMode::ReadOnly,
+                    occurred_at: Utc::now(),
+                })
+                .is_err()
+        );
+
+        let real_dir = test_root.join("real_dir");
+        std::fs::create_dir_all(&real_dir).expect("应创建真实目录");
+        let link_dir = test_root.join("link_dir");
+        symlink(&real_dir, &link_dir).expect("应创建目录符号链接");
+        assert!(ensure_parent(&link_dir.join("audit.jsonl")).is_err());
         let _ = std::fs::remove_dir_all(test_root);
     }
 }

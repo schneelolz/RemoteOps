@@ -21,10 +21,39 @@ if ([string]::IsNullOrWhiteSpace($ServiceExecutable)) {
 if ($ServiceName -ne 'RemoteOpsAgent' -and (-not $PSBoundParameters.ContainsKey('InstallRoot') -or -not $PSBoundParameters.ContainsKey('DataRoot'))) {
     throw '定制服务必须显式指定独立 InstallRoot 与 DataRoot，避免覆盖通用服务目录'
 }
+function Assert-NoReparsePointInPath {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Purpose
+    )
+    $current = [System.IO.Path]::GetFullPath($Path)
+    $rootPath = [System.IO.Path]::GetPathRoot($current)
+    if ($current.Length -gt $rootPath.Length) {
+        $current = $current.TrimEnd('\', '/')
+    }
+    while (-not [string]::IsNullOrEmpty($current)) {
+        $item = Get-Item -LiteralPath $current -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item -and ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+            throw "拒绝${Purpose}包含符号链接或挂载点的路径：$current"
+        }
+        $parent = Split-Path -Parent $current
+        if ([string]::IsNullOrEmpty($parent) -or $parent.Equals($current, [System.StringComparison]::OrdinalIgnoreCase)) {
+            break
+        }
+        $current = $parent
+    }
+}
+
 $resolvedExecutable = [System.IO.Path]::GetFullPath((Resolve-Path -LiteralPath $ServiceExecutable).Path)
 $resolvedConfig = [System.IO.Path]::GetFullPath((Resolve-Path -LiteralPath $ConfigPath).Path)
 $resolvedInstallRoot = [System.IO.Path]::GetFullPath($InstallRoot)
 $resolvedDataRoot = [System.IO.Path]::GetFullPath($DataRoot)
+$installedExecutable = [System.IO.Path]::GetFullPath((Join-Path $resolvedInstallRoot 'remoteops-agent-service.exe'))
+$installedConfig = [System.IO.Path]::GetFullPath((Join-Path $resolvedDataRoot 'agent-config.json'))
+$statusFile = [System.IO.Path]::GetFullPath((Join-Path $resolvedDataRoot 'runtime-status.json'))
+
+Assert-NoReparsePointInPath -Path $installedExecutable -Purpose '安装程序目录及目标文件'
+Assert-NoReparsePointInPath -Path $installedConfig -Purpose '配置数据目录及目标文件'
 
 $existing = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 if ($null -ne $existing -and $existing.Status -ne 'Stopped') {
@@ -33,11 +62,6 @@ if ($null -ne $existing -and $existing.Status -ne 'Stopped') {
 }
 
 New-Item -ItemType Directory -Path $resolvedInstallRoot, $resolvedDataRoot -Force | Out-Null
-$installedExecutable = Join-Path $resolvedInstallRoot 'remoteops-agent-service.exe'
-$installedConfig = Join-Path $resolvedDataRoot 'agent-config.json'
-$statusFile = Join-Path $resolvedDataRoot 'runtime-status.json'
-Copy-Item -LiteralPath $resolvedExecutable -Destination $installedExecutable -Force
-Copy-Item -LiteralPath $resolvedConfig -Destination $installedConfig -Force
 
 $installAclArgs = @(
     $resolvedInstallRoot, '/inheritance:r', '/grant:r',
@@ -64,6 +88,26 @@ if (-not $AllowLocalSystem) {
 & icacls.exe @dataAclArgs | Out-Null
 if ($LASTEXITCODE -ne 0) {
     throw "无法设置 Agent 服务数据目录 ACL：$resolvedDataRoot"
+}
+
+if (-not $resolvedExecutable.Equals($installedExecutable, [System.StringComparison]::OrdinalIgnoreCase)) {
+    Copy-Item -LiteralPath $resolvedExecutable -Destination $installedExecutable -Force
+}
+if (-not $resolvedConfig.Equals($installedConfig, [System.StringComparison]::OrdinalIgnoreCase)) {
+    Copy-Item -LiteralPath $resolvedConfig -Destination $installedConfig -Force
+}
+
+$configAclArgs = @(
+    $installedConfig, '/inheritance:r', '/grant:r',
+    '*S-1-5-18:(F)',
+    '*S-1-5-32-544:(F)'
+)
+if (-not $AllowLocalSystem) {
+    $configAclArgs += '*S-1-5-19:(M)'
+}
+& icacls.exe @configAclArgs | Out-Null
+if ($LASTEXITCODE -ne 0) {
+    throw "无法设置 Agent 服务配置文件 ACL：$installedConfig"
 }
 
 $account = if ($AllowLocalSystem) { 'LocalSystem' } else { 'NT AUTHORITY\LocalService' }

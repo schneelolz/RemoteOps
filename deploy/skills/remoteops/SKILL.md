@@ -2,7 +2,7 @@
 name: remoteops
 description: 仅在用户明确提到 RemoteOps、Relay、RemoteOps Agent、控制码/配对码，或明确要求使用 RemoteOps 时，使用 RemoteOps MCP 连接和诊断现场 Agent。普通服务器、云主机、跳板机、SSH、Shell 或其他远程运维请求不触发本 Skill；看不到 RemoteOps MCP 工具时必须报告当前任务未加载 RemoteOps MCP，禁止改用 Computer Use 或声称已操作远端。
 metadata:
-  version: "0.1.11"
+  version: "0.1.12"
 ---
 
 # RemoteOps 远程诊断
@@ -66,7 +66,7 @@ metadata:
 
 ## 工具中心管理（协议 20）
 
-完整字段、默认值、服务端维护字段、CLI 参数映射及 external／hosted 登记示例见 [工具中心请求契约](references/tool-center-contract.md)。Skill `0.1.10` 最低兼容 MCP `0.2.0-preview.31`；显式浏览器适配与 RemoteOps 全局指引需配套新版 Relay／Agent，详见契约中的兼容要求。
+完整字段、默认值、服务端维护字段、CLI 参数映射及 external／hosted 登记示例见 [工具中心请求契约](references/tool-center-contract.md)。Skill `0.1.12` 最低兼容 MCP `0.2.0-preview.31`；显式浏览器适配与 RemoteOps 全局指引需配套新版 Relay／Agent，详见契约中的兼容要求。
 
 - 工具管理与现场 Agent 会话独立；先调用 `manage_relay_tools` 的 `snapshot` 核对实际目录、策略和修订。Relay 必须为当前安装身份单独授予 `tool_management`，完全控制或旧共享 Token 不能代替该权限。无权限时报告拒绝，不切换控制模式绕过。
 - 每个管理请求使用稳定 `request_id` 和当前 `expected_revision`。修订冲突先重新读取；断线或回执未知时报告未知，不自动重新上传或重放变更。
@@ -75,7 +75,7 @@ metadata:
 - 全局功能及新工具默认关闭。只有用户明确要求启用时才修改相应开关；升级接入或授予管理权限不包含上传现有包、自动启用或执行工具。
 - Agent 工具由已连接中继统一管理；旧本地资源站不是运行入口。按真实确认状态报告目录同步；停用、断线或无法确认的在途执行结果保留 `result_unknown`，不自动重放。
 - 已安装 MCP 升级复用原 `controller-config.json` 和凭据，不重新登记。Codex 须完全退出后重开；pi 须重开或 `/reload`，单独 reconnect 不会重新读取 MCP 程序路径。
-- Skill `0.1.10` 最低 MCP 为 `0.2.0-preview.31`。连接后优先调用 `refresh_global_guide` 获取 Relay 维护的 RemoteOps 全局操作指引。该指引只提供建议，不能授予权限或改变安全策略。更新程序不自动修正旧登记；浏览器启动前按 [浏览器启动契约](references/browser-startup.md) 核对显式适配模式和目录同步。工具中心的 `guide_markdown` 仍只用于工具选择，管理者通过 `set_guide{guide_markdown}` 更新工具中心说明，最多 32 KiB UTF-8。
+- Skill `0.1.12` 最低 MCP 为 `0.2.0-preview.31`。连接后优先调用 `refresh_global_guide` 获取 Relay 维护的 RemoteOps 全局操作指引。该指引只提供建议，不能授予权限或改变安全策略。更新程序不自动修正旧登记；浏览器启动前按 [浏览器启动契约](references/browser-startup.md) 核对显式适配模式和目录同步。工具中心的 `guide_markdown` 仍只用于工具选择，管理者通过 `set_guide{guide_markdown}` 更新工具中心说明，最多 32 KiB UTF-8。
 - 持续 TCP 转发需要 MCP preview.28、Relay preview.20、Agent preview.39 及转发扩展 v2。先用 `get_remoteops_info` 核对本机版本，再用 `get_tcp_forward_policy(session_id)` 读取当前现场和安装身份适用的目标规则、申请入口及字段。目标未批准时按返回的管理员入口申请，不能反复重试或绕过策略。管理员在后台“TCP 转发策略”在线保存后立即生效，无需重启 Relay。临时规则应限制现场、安装身份和有效期，验收后移除。
 - 获准后使用 `create_tcp_forward` 创建回环监听，通过 `list_tcp_forwards` 查看状态和流量，结束时调用 `close_tcp_forward`。本地客户端访问返回的地址。浏览器的 Host、重定向和证书名称，SSH 主机密钥，RDP 的证书及 NLA 结果分别验证。该能力仅连通固定目标，不修改路由表。
 - 配对返回 `sync_status=initializing` 时等待现场默认权限同步，并重新读取 `get_control_mode`。只有 `synced` 才按有效模式继续。`local_default` 表示现场保存的默认授权，返回消息会明确告知。`run_readonly_command` 只用于一次性 Shell 查询，必须传 `shell`；需要保持目录、变量或模块状态的持久 Shell 统一使用 `run_command`。

@@ -10,7 +10,9 @@ mod tcp;
 mod tools;
 #[path = "relay_visual_context.rs"]
 mod visual_context;
-use control::{broadcast_control_state, refresh_control_state};
+use control::broadcast_control_state;
+#[cfg(test)]
+use control::refresh_control_state;
 use remoteops_protocol::{
     ControlBasis, ControlSource, ControlStateRequest, ControlStateResult, SessionControlState,
 };
@@ -208,18 +210,55 @@ struct SessionBinding {
     control_state: Option<SessionControlState>,
 }
 
+/// 会话内的 3 个独立控制通道槽位：每个通道最多允许 1 个活跃连接且权限互相独立。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum BindingSlot {
+    /// 通道 1：RemoteOps 原生控制码（含测试码/长码）接入的 AI MCP 通道。
+    NativeAi,
+    /// 通道 2：OpsCenter 门户控制码接入的受管控制通道（WebAPI / MCP）。
+    PortalAi,
+    /// 通道 3：人工运维远程桌面通道。
+    Human,
+}
+
+impl BindingSlot {
+    pub(super) const AI_SLOTS: [Self; 2] = [Self::NativeAi, Self::PortalAi];
+
+    pub(super) const fn is_ai(self) -> bool {
+        matches!(self, Self::NativeAi | Self::PortalAi)
+    }
+}
+
+/// 人工显式接管期间单个 AI 通道的挂起状态。
+#[derive(Clone, Debug, Default)]
+pub(super) enum TakeoverSuspension {
+    /// 未被接管挂起；显式设置的只读状态不会被自动提权。
+    #[default]
+    None,
+    /// 接管前处于非只读模式，解除接管后按快照恢复。
+    Restorable(SessionControlState),
+    /// 在人工接管期间新配对，解除接管后按基础权限恢复默认模式。
+    PairedDuringTakeover,
+}
+
 #[derive(Default)]
 struct SessionBindings {
     owner_id: Option<ControllerOwnerId>,
     /// Agent 本地用户选择的权限上限。
     agent_permission_mode: PermissionMode,
+    /// 通道 3：人工运维远程桌面绑定。
     human: Option<SessionBinding>,
+    /// 通道 1：原生控制码 AI MCP 绑定。
     ai: Option<SessionBinding>,
+    /// 通道 2：OpsCenter 门户控制码绑定。
+    portal_ai: Option<SessionBinding>,
     human_takeover: bool,
     // 桌面输入授权由当前媒体流持有，流关闭时独立释放。
     desktop_takeover: bool,
-    // 人工显式接管期间暂停的 AI 会话级授权，解除接管后按当前有效性恢复。
-    suspended_ai_control_state: Option<SessionControlState>,
+    // 人工显式接管期间暂停的原生 AI 会话级授权，解除接管后按当前有效性恢复。
+    suspended_ai_control_state: TakeoverSuspension,
+    // 人工显式接管期间暂停的门户 AI 会话级授权，与原生 AI 完全独立。
+    suspended_portal_ai_control_state: TakeoverSuspension,
     // 人工交还后，AI 必须在本次绑定中取得一份新的现场观察。
     visual_handoff: VisualHandoff,
     managed_connection_id: Option<Uuid>,
@@ -239,71 +278,164 @@ impl SessionBindings {
         self.human_takeover
     }
 
-    fn base_permission_mode_for(&self, kind: ControllerKind) -> PermissionMode {
-        self.get(kind)
+    fn base_permission_mode_for_slot(&self, slot: BindingSlot) -> PermissionMode {
+        self.get_slot(slot)
             .map_or(PermissionMode::ApprovalRequired, |binding| {
                 minimum_permission_mode(binding.permission_mode, self.agent_permission_mode)
             })
     }
 
-    fn permission_mode(&self) -> PermissionMode {
-        self.active_controller_kind()
-            .map_or(self.agent_permission_mode, |kind| {
-                self.permission_mode_for(kind)
-            })
-    }
-
-    fn permission_mode_for(&self, kind: ControllerKind) -> PermissionMode {
-        let permission_mode = self.base_permission_mode_for(kind);
-        if kind == ControllerKind::Ai && self.taken_over() {
+    fn permission_mode_for_slot(&self, slot: BindingSlot) -> PermissionMode {
+        let permission_mode = self.base_permission_mode_for_slot(slot);
+        if slot.is_ai() && self.taken_over() {
             PermissionMode::ReadOnly
         } else {
             permission_mode
         }
     }
 
-    fn active_controller_kind(&self) -> Option<ControllerKind> {
+    fn permission_mode(&self) -> PermissionMode {
+        self.active_slot()
+            .map_or(self.agent_permission_mode, |slot| {
+                self.permission_mode_for_slot(slot)
+            })
+    }
+
+    fn permission_mode_for(&self, kind: ControllerKind) -> PermissionMode {
+        match kind {
+            ControllerKind::Human => self.permission_mode_for_slot(BindingSlot::Human),
+            ControllerKind::Ai => {
+                let slot = if self.ai.is_some() {
+                    BindingSlot::NativeAi
+                } else {
+                    BindingSlot::PortalAi
+                };
+                self.permission_mode_for_slot(slot)
+            }
+        }
+    }
+
+    fn active_slot(&self) -> Option<BindingSlot> {
         if self.taken_over() && self.human.is_some() {
-            Some(ControllerKind::Human)
+            Some(BindingSlot::Human)
         } else if self.ai.is_some() {
-            Some(ControllerKind::Ai)
+            Some(BindingSlot::NativeAi)
+        } else if self.portal_ai.is_some() {
+            Some(BindingSlot::PortalAi)
         } else if self.human.is_some() {
-            Some(ControllerKind::Human)
+            Some(BindingSlot::Human)
         } else {
             None
         }
     }
 
-    fn role(&self) -> SessionRole {
-        match self.active_controller_kind() {
-            Some(ControllerKind::Ai)
-                if self.permission_mode_for(ControllerKind::Ai) == PermissionMode::ReadOnly =>
-            {
-                SessionRole::AiReadOnly
+    fn role_for_slot(&self, slot: BindingSlot) -> SessionRole {
+        match slot {
+            BindingSlot::Human => SessionRole::HumanControl,
+            BindingSlot::NativeAi | BindingSlot::PortalAi => {
+                if self.permission_mode_for_slot(slot) == PermissionMode::ReadOnly {
+                    SessionRole::AiReadOnly
+                } else {
+                    SessionRole::AiControl
+                }
             }
-            Some(ControllerKind::Ai) => SessionRole::AiControl,
-            Some(ControllerKind::Human) | None => SessionRole::HumanControl,
         }
     }
 
-    fn get(&self, kind: ControllerKind) -> Option<&SessionBinding> {
-        match kind {
-            ControllerKind::Human => self.human.as_ref(),
-            ControllerKind::Ai => self.ai.as_ref(),
+    fn role(&self) -> SessionRole {
+        self.active_slot()
+            .map_or(SessionRole::HumanControl, |slot| self.role_for_slot(slot))
+    }
+
+    fn get_slot(&self, slot: BindingSlot) -> Option<&SessionBinding> {
+        match slot {
+            BindingSlot::Human => self.human.as_ref(),
+            BindingSlot::NativeAi => self.ai.as_ref(),
+            BindingSlot::PortalAi => self.portal_ai.as_ref(),
         }
     }
 
-    fn get_mut(&mut self, kind: ControllerKind) -> Option<&mut SessionBinding> {
-        match kind {
-            ControllerKind::Human => self.human.as_mut(),
-            ControllerKind::Ai => self.ai.as_mut(),
+    fn get_slot_mut(&mut self, slot: BindingSlot) -> Option<&mut SessionBinding> {
+        match slot {
+            BindingSlot::Human => self.human.as_mut(),
+            BindingSlot::NativeAi => self.ai.as_mut(),
+            BindingSlot::PortalAi => self.portal_ai.as_mut(),
         }
     }
 
-    fn insert(&mut self, binding: SessionBinding) {
-        match binding.controller_kind {
-            ControllerKind::Human => self.human = Some(binding),
-            ControllerKind::Ai => self.ai = Some(binding),
+    fn suspended_state_mut(&mut self, slot: BindingSlot) -> Option<&mut TakeoverSuspension> {
+        match slot {
+            BindingSlot::NativeAi => Some(&mut self.suspended_ai_control_state),
+            BindingSlot::PortalAi => Some(&mut self.suspended_portal_ai_control_state),
+            BindingSlot::Human => None,
+        }
+    }
+
+    fn slot_for_controller(
+        &self,
+        controller_id: ControllerInstanceId,
+        controller_generation: u64,
+    ) -> Option<BindingSlot> {
+        self.all_with_slots().find_map(|(slot, binding)| {
+            (binding.controller_id == controller_id
+                && binding.controller_generation == controller_generation)
+                .then_some(slot)
+        })
+    }
+
+    fn slot_for_controller_id(&self, controller_id: ControllerInstanceId) -> Option<BindingSlot> {
+        self.all_with_slots()
+            .find_map(|(slot, binding)| (binding.controller_id == controller_id).then_some(slot))
+    }
+
+    fn get_owned(
+        &self,
+        kind: ControllerKind,
+        controller_id: ControllerInstanceId,
+        controller_generation: u64,
+    ) -> Option<(BindingSlot, &SessionBinding)> {
+        self.all_with_slots().find(|(_, binding)| {
+            binding.controller_kind == kind
+                && binding.controller_id == controller_id
+                && binding.controller_generation == controller_generation
+        })
+    }
+
+    fn insert_slot(&mut self, slot: BindingSlot, binding: SessionBinding) {
+        match slot {
+            BindingSlot::Human => self.human = Some(binding),
+            BindingSlot::NativeAi => self.ai = Some(binding),
+            BindingSlot::PortalAi => self.portal_ai = Some(binding),
+        }
+    }
+
+    fn remove_slot(
+        &mut self,
+        slot: BindingSlot,
+        controller_id: ControllerInstanceId,
+        controller_generation: u64,
+    ) -> Option<SessionBinding> {
+        let target = match slot {
+            BindingSlot::Human => &mut self.human,
+            BindingSlot::NativeAi => &mut self.ai,
+            BindingSlot::PortalAi => &mut self.portal_ai,
+        };
+        if target.as_ref().is_some_and(|binding| {
+            binding.controller_id == controller_id
+                && binding.controller_generation == controller_generation
+        }) {
+            let removed = target.take();
+            match slot {
+                BindingSlot::NativeAi => self.suspended_ai_control_state = TakeoverSuspension::None,
+                BindingSlot::PortalAi => {
+                    self.suspended_portal_ai_control_state = TakeoverSuspension::None;
+                    self.managed_connection_id = None;
+                }
+                BindingSlot::Human => {}
+            }
+            removed
+        } else {
+            None
         }
     }
 
@@ -312,27 +444,44 @@ impl SessionBindings {
         kind: ControllerKind,
         controller_id: ControllerInstanceId,
         controller_generation: u64,
-    ) -> Option<SessionBinding> {
-        let slot = match kind {
-            ControllerKind::Human => &mut self.human,
-            ControllerKind::Ai => &mut self.ai,
+    ) -> Option<(BindingSlot, SessionBinding)> {
+        let slots: &[BindingSlot] = match kind {
+            ControllerKind::Human => &[BindingSlot::Human],
+            ControllerKind::Ai => &BindingSlot::AI_SLOTS,
         };
-        if slot.as_ref().is_some_and(|binding| {
-            binding.controller_id == controller_id
-                && binding.controller_generation == controller_generation
-        }) {
-            slot.take()
-        } else {
-            None
+        for &slot in slots {
+            if let Some(binding) = self.remove_slot(slot, controller_id, controller_generation) {
+                return Some((slot, binding));
+            }
         }
+        None
     }
 
     fn is_empty(&self) -> bool {
-        self.human.is_none() && self.ai.is_none()
+        self.human.is_none() && self.ai.is_none() && self.portal_ai.is_none()
+    }
+
+    fn all_with_slots(&self) -> impl Iterator<Item = (BindingSlot, &SessionBinding)> {
+        [
+            self.human.as_ref().map(|b| (BindingSlot::Human, b)),
+            self.ai.as_ref().map(|b| (BindingSlot::NativeAi, b)),
+            self.portal_ai.as_ref().map(|b| (BindingSlot::PortalAi, b)),
+        ]
+        .into_iter()
+        .flatten()
     }
 
     fn all(&self) -> impl Iterator<Item = &SessionBinding> {
-        self.human.iter().chain(self.ai.iter())
+        self.all_with_slots().map(|(_, binding)| binding)
+    }
+
+    fn ai_bindings_mut(&mut self) -> impl Iterator<Item = (BindingSlot, &mut SessionBinding)> {
+        [
+            self.ai.as_mut().map(|b| (BindingSlot::NativeAi, b)),
+            self.portal_ai.as_mut().map(|b| (BindingSlot::PortalAi, b)),
+        ]
+        .into_iter()
+        .flatten()
     }
 }
 
@@ -403,7 +552,7 @@ struct RelayState {
 }
 
 /// 管理页面密码哈希。`algorithm` 缺省时表示可迁移的旧 SHA-256 格式；新值使用 Argon2id。
-#[derive(Clone, Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub(crate) struct AdminPasswordHash {
     #[serde(default)]
     algorithm: Option<String>,
@@ -614,11 +763,22 @@ impl Relay {
             .agents
             .values()
             .map(|agent| {
-                let mcp_control_mode = state
-                    .session_bindings
-                    .get(&agent.session_id)
-                    .and_then(|bindings| bindings.ai.as_ref())
-                    .and_then(|binding| binding.controller_control_mode);
+                let mcp_control_mode =
+                    state
+                        .session_bindings
+                        .get(&agent.session_id)
+                        .and_then(|bindings| {
+                            bindings
+                                .ai
+                                .as_ref()
+                                .and_then(|binding| binding.controller_control_mode)
+                                .or_else(|| {
+                                    bindings
+                                        .portal_ai
+                                        .as_ref()
+                                        .and_then(|binding| binding.controller_control_mode)
+                                })
+                        });
                 AdminAgent {
                     agent_instance_id: agent.hello.agent_instance_id,
                     session_id: agent.session_id,
@@ -666,13 +826,12 @@ impl Relay {
                 let controller_bindings = bindings
                     .map(|bindings| {
                         bindings
-                            .all()
-                            .map(|binding| AdminControllerBinding {
+                            .all_with_slots()
+                            .map(|(slot, binding)| AdminControllerBinding {
                                 controller_instance_id: binding.controller_id,
                                 kind: format!("{:?}", binding.controller_kind).to_lowercase(),
                                 owner_id: binding.owner_id,
-                                permission_mode: bindings
-                                    .permission_mode_for(binding.controller_kind),
+                                permission_mode: bindings.permission_mode_for_slot(slot),
                                 mcp_control_mode: binding.controller_control_mode,
                                 controller_hostname: state
                                     .controllers
@@ -1007,7 +1166,11 @@ impl Relay {
                     message: "Session 没有活动 Controller 绑定".to_owned(),
                 };
             };
-            let Some(binding) = bindings.all().next().cloned() else {
+            let Some((slot, binding)) = bindings
+                .all_with_slots()
+                .next()
+                .map(|(slot, binding)| (slot, binding.clone()))
+            else {
                 return AdminActionOutcome {
                     success: false,
                     changed: false,
@@ -1030,7 +1193,7 @@ impl Relay {
                     controller_instance_id: binding.controller_id,
                     owner_id: binding.owner_id,
                     controller_kind: binding.controller_kind,
-                    permission_mode: bindings.permission_mode_for(binding.controller_kind),
+                    permission_mode: bindings.permission_mode_for_slot(slot),
                     binding_token: binding.binding_token.clone(),
                     approval: ApprovalState::NotRequired,
                 },
@@ -1465,6 +1628,13 @@ impl Relay {
             };
         };
         let mut state = self.state.lock().await;
+        if state.admin_password_hash != stored {
+            return AdminActionOutcome {
+                success: false,
+                changed: false,
+                message: "管理密码已被并发修改，请重试".to_owned(),
+            };
+        }
         state.admin_password_hash = Some(new_hash);
         append_audit(
             &mut state,
@@ -1475,6 +1645,7 @@ impl Relay {
             "管理页面密码已修改，所有登录 Session 已失效",
         );
         if let Err(error) = self.persist_state_locked(&state) {
+            state.admin_password_hash = stored;
             warn!(error = %error, "无法持久化管理密码修改");
             return AdminActionOutcome {
                 success: false,
@@ -1581,22 +1752,12 @@ impl Relay {
         } {
             bail!("Agent 协议版本不兼容：{}", hello.protocol_version);
         }
-        if hello.resume_token.is_none()
-            && hello.managed_enrollment.is_none()
-            && let Some(peer_ip) = peer
-            && !self.allow_new_agent_registration(peer_ip).await
-        {
-            let _ = sender.send(WireMessage::Error {
-                code: "agent_registration_rate_limited".to_owned(),
-                message: "新建 Agent 注册过于频繁，请稍后重试".to_owned(),
-                request_id: None,
-            });
-            bail!("来源 {peer_ip} 的新建 Agent 注册触发速率限制");
-        }
         let agent_id = hello.agent_instance_id;
         let central_tools = hello.protocol_version >= 19;
         let package_busy = Arc::new(tokio::sync::Semaphore::new(1));
-        let registration = self.register_agent(hello, sender.clone()).await?;
+        let registration = self
+            .register_agent_from(hello, sender.clone(), peer)
+            .await?;
         let connection_generation = registration.connection_generation;
         sender
             .send(WireMessage::AgentWelcome(registration.welcome))
@@ -1606,6 +1767,11 @@ impl Relay {
             connection_generation,
             "Agent 已注册，等待恢复令牌确认"
         );
+        let idle_timeout = time::Duration::from_secs(
+            self.heartbeat_seconds
+                .saturating_mul(3)
+                .max(AGENT_READ_IDLE_TIMEOUT.as_secs()),
+        );
 
         loop {
             let message = tokio::select! {
@@ -1614,8 +1780,16 @@ impl Relay {
                     warn!(agent_instance_id = %agent_id, "Agent 写连接已关闭或消费过慢");
                     break;
                 }
-                result = time::timeout(AGENT_READ_IDLE_TIMEOUT, read_frame::<WireMessage, _>(reader)) => {
-                    result.context("Agent 连接空闲超时")?
+                result = time::timeout(idle_timeout, read_frame::<WireMessage, _>(reader)) => {
+                    let Ok(frame) = result else {
+                        warn!(
+                            agent_instance_id = %agent_id,
+                            idle_timeout_seconds = idle_timeout.as_secs(),
+                            "Agent 连接空闲超时，开始执行断线清理"
+                        );
+                        break;
+                    };
+                    frame
                 },
             };
             match message {
@@ -2358,23 +2532,23 @@ impl Relay {
         }
         let controller_kind = controller.kind;
         let controller_owner_id = controller.owner_id;
-        refresh_control_state(&mut state, request.session_id);
-        let Some(binding) = state
-            .session_bindings
-            .get(&request.session_id)
-            .and_then(|bindings| bindings.get(controller_kind))
+        control::refresh_all_control_states(&mut state, request.session_id);
+        let Some((slot, binding)) =
+            state
+                .session_bindings
+                .get(&request.session_id)
+                .and_then(|bindings| {
+                    bindings.get_owned(controller_kind, controller_id, controller_generation)
+                })
         else {
             return approval_failure(
                 request.request_id,
                 request.session_id,
                 request.operation,
-                "Controller 的角色绑定不存在",
+                "Controller 的角色绑定不存在或已经被替换",
             );
         };
-        if binding.controller_id != controller_id
-            || binding.controller_generation != controller_generation
-            || binding.owner_id != controller_owner_id
-        {
+        if binding.owner_id != controller_owner_id {
             return approval_failure(
                 request.request_id,
                 request.session_id,
@@ -2388,7 +2562,7 @@ impl Relay {
             .session_bindings
             .get(&request.session_id)
             .map_or(PermissionMode::ApprovalRequired, |bindings| {
-                bindings.permission_mode_for(controller_kind)
+                bindings.permission_mode_for_slot(slot)
             });
         if controller_kind == ControllerKind::Ai
             && state
@@ -2503,7 +2677,7 @@ impl Relay {
         let human_binding_matches = state
             .session_bindings
             .get(&decision.session_id)
-            .and_then(|bindings| bindings.get(ControllerKind::Human))
+            .and_then(|bindings| bindings.get_slot(BindingSlot::Human))
             .is_some_and(|binding| {
                 binding.controller_id == controller_id
                     && binding.controller_generation == controller_generation
@@ -2570,11 +2744,21 @@ impl Relay {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[cfg(test)]
     async fn register_agent(
         &self,
         hello: AgentHello,
         sender: Sender,
+    ) -> anyhow::Result<AgentRegistration> {
+        self.register_agent_from(hello, sender, None).await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn register_agent_from(
+        &self,
+        hello: AgentHello,
+        sender: Sender,
+        peer: Option<IpAddr>,
     ) -> anyhow::Result<AgentRegistration> {
         let now = Utc::now();
         let mut state = self.state.lock().await;
@@ -2675,10 +2859,12 @@ impl Relay {
                 token: proposed_resume_token.clone(),
                 authenticated_token: replacement.hello.resume_token.clone(),
             });
+            let allow_agent_disconnect = replacement.managed_target_id.is_none()
+                || replacement.hello.pairing_mode == PairingMode::HybridManaged;
             let welcome = AgentWelcome {
                 release_catalog: self.release_catalog.clone(),
-                allow_agent_ai_disconnect: replacement.managed_target_id.is_none(),
-                allow_agent_human_disconnect: replacement.managed_target_id.is_none(),
+                allow_agent_ai_disconnect: allow_agent_disconnect,
+                allow_agent_human_disconnect: allow_agent_disconnect,
                 test_key_accepted: replacement.hello.test_key_fingerprint.is_some(),
                 pairing_code: replacement.lease.pairing_code.clone(),
                 pairing_mode: replacement.hello.pairing_mode,
@@ -2730,6 +2916,18 @@ impl Relay {
                 connection_generation,
             });
         }
+        // 仅在真正进入未知 Agent 新建分支时做每 IP 限流，防止伪造 resume_token 绕过限流。
+        if hello.managed_enrollment.is_none()
+            && let Some(peer_ip) = peer
+            && !self.allow_new_agent_registration(peer_ip).await
+        {
+            let _ = sender.send(WireMessage::Error {
+                code: "agent_registration_rate_limited".to_owned(),
+                message: "新建 Agent 注册过于频繁，请稍后重试".to_owned(),
+                request_id: None,
+            });
+            bail!("来源 {peer_ip} 的新建 Agent 注册触发速率限制");
+        }
         ensure_agent_capacity(state.agents.len())?;
         // 新登记没有旧设备的恢复凭据，不能继承曾使用同一 UUID 的设备授权。
         if let Some(store) = &self.enrollment_store {
@@ -2738,10 +2936,12 @@ impl Relay {
         let managed_target_id = self.validate_managed_agent(&hello)?;
         let (lease, test_pairing) = self.lease_for_start(&state, &hello, None, now)?;
         let resume_token = new_secret_token();
+        let allow_agent_disconnect =
+            managed_target_id.is_none() || hello.pairing_mode == PairingMode::HybridManaged;
         let welcome = AgentWelcome {
             release_catalog: self.release_catalog.clone(),
-            allow_agent_ai_disconnect: managed_target_id.is_none(),
-            allow_agent_human_disconnect: managed_target_id.is_none(),
+            allow_agent_ai_disconnect: allow_agent_disconnect,
+            allow_agent_human_disconnect: allow_agent_disconnect,
             test_key_accepted: test_pairing.is_some(),
             pairing_code: lease.pairing_code.clone(),
             pairing_mode: hello.pairing_mode,
@@ -2827,13 +3027,7 @@ impl Relay {
     ) -> anyhow::Result<PairingLease> {
         let agent_id = hello.agent_instance_id;
         let mode = hello.pairing_mode;
-        if mode == PairingMode::ManagedOnDemand {
-            Ok(PairingLease::without_code(
-                agent_id,
-                now,
-                self.lease_lifetime,
-            ))
-        } else {
+        if mode.issues_native_code() {
             Ok(PairingLease::new(
                 agent_id,
                 if mode == PairingMode::LongPerBoot {
@@ -2845,6 +3039,12 @@ impl Relay {
                         hello.supports_mixed_pairing_code,
                     )?
                 },
+                now,
+                self.lease_lifetime,
+            ))
+        } else {
+            Ok(PairingLease::without_code(
+                agent_id,
                 now,
                 self.lease_lifetime,
             ))
@@ -2943,11 +3143,11 @@ impl Relay {
                 .get(&agent_id)
                 .and_then(|agent| agent.sender.as_ref())
             {
-                for binding in bindings.all() {
+                for (slot, binding) in bindings.all_with_slots() {
                     let _ = sender.send(WireMessage::ControllerBinding(controller_binding(
                         session_id,
                         binding,
-                        bindings.permission_mode_for(binding.controller_kind),
+                        bindings.permission_mode_for_slot(slot),
                     )));
                 }
             }
@@ -2980,21 +3180,18 @@ impl Relay {
             .and_then(|bindings| {
                 let ai = bindings.ai.as_ref()?;
                 Some(supports_grants.then(|| {
-                    bindings.managed_connection_id.is_none()
-                        && state
-                            .controllers
-                            .get(&ai.controller_id)
-                            .filter(|controller| {
-                                controller.connection_generation == ai.controller_generation
-                            })
-                            .and_then(|controller| controller.installation_id)
-                            .is_some_and(|id| {
-                                self.enrollment_store()
-                                    .and_then(|store| {
-                                        store.has_device_grant(id, agent_id.as_uuid())
-                                    })
-                                    .unwrap_or(false)
-                            })
+                    state
+                        .controllers
+                        .get(&ai.controller_id)
+                        .filter(|controller| {
+                            controller.connection_generation == ai.controller_generation
+                        })
+                        .and_then(|controller| controller.installation_id)
+                        .is_some_and(|id| {
+                            self.enrollment_store()
+                                .and_then(|store| store.has_device_grant(id, agent_id.as_uuid()))
+                                .unwrap_or(false)
+                        })
                 }))
             });
         if let Some(grant) = ai_installation_grant
@@ -3003,15 +3200,20 @@ impl Relay {
         {
             ai.installation_grant = grant;
         }
-        refresh_control_state(state, session_id);
+        control::refresh_all_control_states(state, session_id);
         if initializes_control
             && let Some(bindings) = state.session_bindings.get_mut(&session_id)
             && !bindings.taken_over()
-            && let Some(ai) = bindings.ai.as_mut()
-            && let Some(control_state) = ai.control_state.as_mut()
-            && control_state.mode == ControllerControlMode::StepByStep
         {
-            control_state.initialization_pending = true;
+            for slot in BindingSlot::AI_SLOTS {
+                if let Some(control_state) = bindings
+                    .get_slot_mut(slot)
+                    .and_then(|binding| binding.control_state.as_mut())
+                    && control_state.mode == ControllerControlMode::StepByStep
+                {
+                    control_state.initialization_pending = true;
+                }
+            }
         }
     }
 
@@ -3229,18 +3431,38 @@ impl Relay {
                         .unwrap_or(false)
                 })
         });
+        let target_slot = match controller_kind {
+            ControllerKind::Human => BindingSlot::Human,
+            ControllerKind::Ai if managed_connection_id.is_some() => BindingSlot::PortalAi,
+            ControllerKind::Ai => BindingSlot::NativeAi,
+        };
         let (binding_messages, replaced_binding) = {
             let bindings = state.session_bindings.entry(session_id).or_default();
+            if bindings
+                .slot_for_controller_id(controller_id)
+                .is_some_and(|existing_slot| existing_slot != target_slot)
+            {
+                return PairResult {
+                    request_id: request.request_id,
+                    connection: None,
+                    connection_resume_token: None,
+                    error: Some("同一控制端不能在同一会话重复占用多个通道".into()),
+                    error_code: Some(PairingErrorCode::Rejected),
+                };
+            }
             if managed_connection_id.is_some() {
-                if bindings.all().any(|binding| {
-                    binding.controller_id != controller_id
-                        || binding.controller_kind != ControllerKind::Ai
-                }) {
+                // 通道 2（OpsCenter 门户控制通道）只与同通道内其他连接互斥，
+                // 不阻塞通道 1（原生 AI MCP）与通道 3（人工运维远程桌面）。
+                if bindings
+                    .portal_ai
+                    .as_ref()
+                    .is_some_and(|binding| binding.controller_id != controller_id)
+                {
                     return PairResult {
                         request_id: request.request_id,
                         connection: None,
                         connection_resume_token: None,
-                        error: Some("受管目标已有其他控制连接".into()),
+                        error: Some("受管目标门户通道已有其他控制连接".into()),
                         error_code: Some(PairingErrorCode::Rejected),
                     };
                 }
@@ -3264,7 +3486,7 @@ impl Relay {
             }
 
             let replaced_binding = bindings
-                .get(controller_kind)
+                .get_slot(target_slot)
                 .filter(|existing| {
                     existing.controller_id != controller_id
                         || existing.controller_generation != controller_generation
@@ -3272,48 +3494,53 @@ impl Relay {
                 })
                 .cloned();
             if let Some(existing) = &replaced_binding {
-                let _ = bindings.remove_owned(
-                    controller_kind,
+                let _ = bindings.remove_slot(
+                    target_slot,
                     existing.controller_id,
                     existing.controller_generation,
                 );
+                if target_slot == BindingSlot::PortalAi {
+                    bindings.managed_connection_id = managed_connection_id;
+                }
             }
-            let new_binding = bindings.get(controller_kind).is_none();
+            let new_binding = bindings.get_slot(target_slot).is_none();
             if new_binding {
-                bindings.insert(SessionBinding {
-                    installation_grant,
-                    controller_id,
-                    owner_id,
-                    controller_kind,
-                    controller_generation,
-                    permission_mode: request.permission_mode,
-                    binding_token: new_secret_token(),
-                    controller_control_mode: None,
-                    control_state: None,
-                });
-            } else if let Some(binding) = bindings.get_mut(controller_kind) {
+                bindings.insert_slot(
+                    target_slot,
+                    SessionBinding {
+                        installation_grant,
+                        controller_id,
+                        owner_id,
+                        controller_kind,
+                        controller_generation,
+                        permission_mode: request.permission_mode,
+                        binding_token: new_secret_token(),
+                        controller_control_mode: None,
+                        control_state: None,
+                    },
+                );
+            } else if let Some(binding) = bindings.get_slot_mut(target_slot) {
                 binding.permission_mode = request.permission_mode;
             }
 
             control::initialize_binding_state(bindings, session_id, agent_generation);
             if new_binding
                 && initializes_control
-                && controller_kind == ControllerKind::Ai
+                && target_slot.is_ai()
                 && let Some(current) = bindings
-                    .ai
-                    .as_mut()
+                    .get_slot_mut(target_slot)
                     .and_then(|binding| binding.control_state.as_mut())
             {
                 current.initialization_pending = true;
             }
             (
                 bindings
-                    .all()
-                    .map(|binding| {
+                    .all_with_slots()
+                    .map(|(slot, binding)| {
                         WireMessage::ControllerBinding(controller_binding(
                             session_id,
                             binding,
-                            bindings.permission_mode_for(binding.controller_kind),
+                            bindings.permission_mode_for_slot(slot),
                         ))
                     })
                     .collect::<Vec<_>>(),
@@ -3334,17 +3561,17 @@ impl Relay {
                     || approval.controller_id != binding.controller_id
                     || approval.controller_generation != binding.controller_generation
             });
-            // 另一角色仍绑定时 Agent 保留已开始操作，不能提前遗忘原归属。
-            let another_role_remains =
+            // 其他通道仍绑定时 Agent 保留已开始操作，不能提前遗忘原归属。
+            let another_channel_remains =
                 state
                     .session_bindings
                     .get(&session_id)
                     .is_some_and(|bindings| {
                         bindings
-                            .all()
-                            .any(|active| active.controller_kind != binding.controller_kind)
+                            .all_with_slots()
+                            .any(|(slot, _)| slot != target_slot)
                     });
-            if !another_role_remains {
+            if !another_channel_remains {
                 state.in_flight.retain(|_, request| {
                     request.session_id != session_id
                         || request.controller_id != binding.controller_id
@@ -3353,7 +3580,7 @@ impl Relay {
             }
         }
         if let Some(bindings) = state.session_bindings.get(&session_id) {
-            apply_session_bindings(&mut connection, bindings);
+            apply_binding_descriptor(&mut connection, bindings, target_slot);
         }
         state
             .controllers
@@ -3415,7 +3642,8 @@ impl Relay {
                 agent.ready
                     && agent.connection_generation == generation
                     && agent.session_id == session
-                    && agent.managed_target_id.is_none()
+                    && (agent.managed_target_id.is_none()
+                        || agent.hello.pairing_mode == PairingMode::HybridManaged)
             })
             .and_then(|agent| agent.sender.clone())
         else {
@@ -3424,14 +3652,13 @@ impl Relay {
         let Some(bindings) = state.session_bindings.get_mut(&session) else {
             return;
         };
-        if bindings.managed_connection_id.is_some() {
-            return;
-        }
+        // 仅允许现场断开通道 1（原生 AI）与通道 3（人工桌面），通道 2（受管门户）继续由门户控制。
         let binding = if bindings
             .ai
             .as_ref()
             .is_some_and(|b| b.binding_token == token)
         {
+            bindings.suspended_ai_control_state = TakeoverSuspension::None;
             bindings.ai.take()
         } else if bindings
             .human
@@ -3498,18 +3725,16 @@ impl Relay {
             };
         };
         let controller_kind = controller.kind;
-        let owned_managed =
+        let owned_portal =
             state
                 .session_bindings
                 .get(&request.session_id)
                 .is_some_and(|bindings| {
                     bindings.managed_connection_id.is_some()
-                        && bindings.get(controller_kind).is_some_and(|binding| {
-                            binding.controller_id == controller_id
-                                && binding.controller_generation == controller_generation
-                        })
+                        && bindings.slot_for_controller(controller_id, controller_generation)
+                            == Some(BindingSlot::PortalAi)
                 });
-        if owned_managed {
+        if owned_portal {
             let result = self.close_managed_target(&mut state, request.session_id);
             return ReleaseSessionResult {
                 request_id: request.request_id,
@@ -3529,28 +3754,30 @@ impl Relay {
         {
             controller.sessions.remove(&request.session_id);
         }
-        if let Some(bindings) = state.session_bindings.get_mut(&request.session_id) {
-            if controller_kind == ControllerKind::Human {
-                bindings.human_takeover = false;
+        if let Some((removed_slot, _)) = &removed_binding {
+            if let Some(bindings) = state.session_bindings.get_mut(&request.session_id) {
+                if *removed_slot == BindingSlot::Human {
+                    bindings.human_takeover = false;
+                }
+                if bindings.is_empty() {
+                    state.session_bindings.remove(&request.session_id);
+                    state
+                        .in_flight
+                        .retain(|_, entry| entry.session_id != request.session_id);
+                }
             }
-            if bindings.is_empty() {
-                state.session_bindings.remove(&request.session_id);
-                state
-                    .in_flight
-                    .retain(|_, entry| entry.session_id != request.session_id);
+            if *removed_slot == BindingSlot::Human {
+                desktop::close(&mut state, request.session_id);
+                control::sync_ai_control_after_takeover(&mut state, request.session_id);
             }
-        }
-        if controller_kind == ControllerKind::Human {
-            desktop::close(&mut state, request.session_id);
-            control::sync_ai_control_after_takeover(&mut state, request.session_id);
+            // 另一通道仍绑定时，解绑只撤销本通道执行权；在途归属保留至 Agent 终态。
+            send_session_connection_update(&state, request.session_id, None);
         }
         state.approvals.retain(|_, approval| {
             approval.session_id != request.session_id
                 || approval.controller_id != controller_id
                 || approval.controller_generation != controller_generation
         });
-        // 另一角色仍绑定时，解绑只撤销后续执行权；在途归属保留至 Agent 终态。
-        send_session_connection_update(&state, request.session_id, None);
         let agent_sender = removed_binding.as_ref().and_then(|_| {
             state
                 .agents
@@ -3559,7 +3786,7 @@ impl Relay {
                 .and_then(|agent| agent.sender.clone())
         });
         drop(state);
-        if let (Some(sender), Some(binding)) = (agent_sender, removed_binding) {
+        if let (Some(sender), Some((_, binding))) = (agent_sender, removed_binding) {
             let _ = sender.send(WireMessage::ControllerBindingRevoked {
                 session_id: request.session_id,
                 binding_token: binding.binding_token,
@@ -3573,15 +3800,16 @@ impl Relay {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn update_agent_permission_mode(
         &self,
         agent_id: AgentInstanceId,
         connection_generation: u64,
         permission_mode: PermissionMode,
     ) {
-        let (agent_sender, binding_messages, controller_senders, update) = {
+        let (agent_sender, binding_messages, controller_updates) = {
             let mut state = self.state.lock().await;
-            let (session_id, agent_sender) = {
+            let (session_id, agent_sender, initializes_control) = {
                 let Some(agent) = state.agents.get_mut(&agent_id) else {
                     return;
                 };
@@ -3592,48 +3820,101 @@ impl Relay {
                     return;
                 }
                 agent.permission_mode = permission_mode;
-                (agent.session_id, agent.sender.clone())
+                let initializes_control =
+                    agent.hello.target_context.as_ref().is_some_and(|context| {
+                        context.capabilities.iter().any(|capability| {
+                            capability.capability == "control_initialization_v1"
+                                && capability.status
+                                    == remoteops_domain::CapabilityAvailability::Available
+                        })
+                    });
+                (agent.session_id, agent.sender.clone(), initializes_control)
             };
             desktop::close(&mut state, session_id);
+            let previous_states = state
+                .session_bindings
+                .get(&session_id)
+                .map(|bindings| {
+                    BindingSlot::AI_SLOTS
+                        .into_iter()
+                        .map(|slot| {
+                            (
+                                slot,
+                                bindings
+                                    .get_slot(slot)
+                                    .and_then(|binding| binding.control_state.clone()),
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
             if let Some(bindings) = state.session_bindings.get_mut(&session_id) {
                 bindings.agent_permission_mode = permission_mode;
-                if let Some(binding) = bindings.ai.as_mut()
-                    && (matches!(
-                        permission_mode,
-                        PermissionMode::ReadOnly | PermissionMode::ApprovalRequired
-                    ) || binding
-                        .control_state
-                        .as_ref()
-                        .is_none_or(|state| state.mode != ControllerControlMode::FullAccess))
+                // 仅在降级为 ReadOnly / ApprovalRequired 时由 initialize_slot_state 裁剪模式；
+                // 升级放宽上限时不粗暴清空 control_state，避免抹掉接管挂起或初始化状态。
+                if matches!(
+                    permission_mode,
+                    PermissionMode::ControllerApproved | PermissionMode::FullAccess
+                ) && !bindings.taken_over()
                 {
-                    binding.control_state = None;
+                    for (_, binding) in bindings.ai_bindings_mut() {
+                        if let Some(current) = binding.control_state.as_mut()
+                            && current.mode == ControllerControlMode::ExternalApproval
+                        {
+                            current.mode = ControllerControlMode::StepByStep;
+                            current.source = None;
+                            current.expires_at = None;
+                            if initializes_control {
+                                current.initialization_pending = true;
+                            }
+                            current.revision = current.revision.saturating_add(1);
+                        }
+                    }
                 }
             }
-            refresh_control_state(&mut state, session_id);
+            let updated_states = control::refresh_all_control_states(&mut state, session_id);
+            let changed_controls = updated_states
+                .into_iter()
+                .filter_map(|(slot, updated)| {
+                    let previous = previous_states
+                        .iter()
+                        .find(|(candidate, _)| *candidate == slot)
+                        .and_then(|(_, state)| state.as_ref());
+                    previous
+                        .is_none_or(|old| {
+                            !control::control_versions_match(old, &updated)
+                                || old.initialization_pending != updated.initialization_pending
+                        })
+                        .then_some(updated)
+                })
+                .collect::<Vec<_>>();
             let binding_messages = state
                 .session_bindings
                 .get(&session_id)
                 .map(|bindings| {
                     bindings
-                        .all()
-                        .map(|binding| {
+                        .all_with_slots()
+                        .map(|(slot, binding)| {
                             WireMessage::ControllerBinding(controller_binding(
                                 session_id,
                                 binding,
-                                bindings.permission_mode_for(binding.controller_kind),
+                                bindings.permission_mode_for_slot(slot),
                             ))
                         })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let controller_senders = state
+            let base_update = descriptor(
+                state.agents.get(&agent_id).expect("Agent 应在同一锁内存在"),
+                ConnectionState::Online,
+            );
+            let controller_updates = state
                 .session_bindings
                 .get(&session_id)
                 .map(|bindings| {
-                    [bindings.human.as_ref(), bindings.ai.as_ref()]
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|binding| {
+                    bindings
+                        .all_with_slots()
+                        .filter_map(|(slot, binding)| {
                             state
                                 .controllers
                                 .get(&binding.controller_id)
@@ -3641,28 +3922,29 @@ impl Relay {
                                     controller.connection_generation
                                         == binding.controller_generation
                                 })
-                                .map(|controller| controller.sender.clone())
+                                .map(|controller| {
+                                    let mut update = base_update.clone();
+                                    apply_binding_descriptor(&mut update, bindings, slot);
+                                    (controller.sender.clone(), update)
+                                })
                         })
                         .collect::<Vec<_>>()
                 })
                 .unwrap_or_default();
-            let mut update = descriptor(
-                state.agents.get(&agent_id).expect("Agent 应在同一锁内存在"),
-                ConnectionState::Online,
-            );
-            if let Some(bindings) = state.session_bindings.get(&session_id) {
-                apply_session_bindings(&mut update, bindings);
+            if let Some(agent_sender) = &agent_sender {
+                for message in &binding_messages {
+                    let _ = agent_sender.send(message.clone());
+                }
             }
-            (agent_sender, binding_messages, controller_senders, update)
+            for (controller_sender, update) in &controller_updates {
+                let _ = controller_sender.send(WireMessage::ConnectionUpdated(update.clone()));
+            }
+            for updated in &changed_controls {
+                broadcast_control_state(&state, updated);
+            }
+            (agent_sender, binding_messages, controller_updates)
         };
-        if let Some(agent_sender) = agent_sender {
-            for message in binding_messages {
-                let _ = agent_sender.send(message);
-            }
-        }
-        for controller_sender in controller_senders {
-            let _ = controller_sender.send(WireMessage::ConnectionUpdated(update.clone()));
-        }
+        let _ = (agent_sender, binding_messages, controller_updates);
     }
 
     async fn update_controller_control_modes(
@@ -3682,7 +3964,17 @@ impl Relay {
         }
         let sessions = controller.sessions.iter().copied().collect::<Vec<_>>();
         for session_id in sessions {
-            if let Some(current) = refresh_control_state(&mut state, session_id) {
+            let slot = state
+                .session_bindings
+                .get(&session_id)
+                .and_then(|bindings| {
+                    bindings.slot_for_controller(controller_id, connection_generation)
+                })
+                .filter(|slot| slot.is_ai());
+            if let Some(slot) = slot
+                && let Some(current) =
+                    control::refresh_control_state_for_slot(&mut state, session_id, slot)
+            {
                 broadcast_control_state(&state, &current);
             }
         }
@@ -3690,14 +3982,17 @@ impl Relay {
             let Some(bindings) = state.session_bindings.get_mut(&update.session_id) else {
                 continue;
             };
-            let permission_mode = bindings.permission_mode_for(ControllerKind::Ai);
-            let Some(binding) = bindings.ai.as_mut() else {
+            let Some(slot) = bindings
+                .slot_for_controller(controller_id, connection_generation)
+                .filter(|slot| slot.is_ai())
+            else {
                 continue;
             };
-            if binding.controller_id != controller_id
-                || binding.controller_generation != connection_generation
-                || binding.controller_control_mode == Some(update.mode)
-            {
+            let permission_mode = bindings.permission_mode_for_slot(slot);
+            let Some(binding) = bindings.get_slot_mut(slot) else {
+                continue;
+            };
+            if binding.controller_control_mode == Some(update.mode) {
                 continue;
             }
             binding.controller_control_mode = Some(update.mode);
@@ -3842,24 +4137,24 @@ impl Relay {
         }
         let controller_kind = controller.kind;
         let controller_owner_id = controller.owner_id;
-        let Some(binding) = state
+        let Some((binding_slot, binding)) = state
             .session_bindings
             .get(&request.session_id)
-            .and_then(|bindings| bindings.get(controller_kind))
-            .cloned()
+            .and_then(|bindings| {
+                bindings
+                    .get_owned(controller_kind, controller_id, controller_generation)
+                    .map(|(slot, binding)| (slot, binding.clone()))
+            })
         else {
             send_request_error(
                 controller_sender,
                 &request,
                 "binding_missing",
-                "session_id 当前没有对应角色的 Controller 授权绑定",
+                "session_id 当前没有对应角色的 Controller 授权绑定或已经被替换",
             );
             return;
         };
-        if binding.controller_id != controller_id
-            || binding.controller_generation != controller_generation
-            || binding.owner_id != controller_owner_id
-        {
+        if binding.owner_id != controller_owner_id {
             send_request_error(
                 controller_sender,
                 &request,
@@ -3904,7 +4199,7 @@ impl Relay {
             );
             return;
         }
-        let mut permission_mode = session_bindings.permission_mode_for(controller_kind);
+        let mut permission_mode = session_bindings.permission_mode_for_slot(binding_slot);
         if state.in_flight.contains_key(&request.request_id) {
             send_request_error(
                 controller_sender,
@@ -3953,14 +4248,22 @@ impl Relay {
                 .session_bindings
                 .get_mut(&request.session_id)
                 .expect("Controller Owner 绑定已在同一锁内验证");
-            for binding in [&mut bindings.human, &mut bindings.ai]
-                .into_iter()
-                .flatten()
+            for binding in [
+                &mut bindings.human,
+                &mut bindings.ai,
+                &mut bindings.portal_ai,
+            ]
+            .into_iter()
+            .flatten()
             {
                 binding.permission_mode = PermissionMode::ReadOnly;
+                if binding.controller_kind == ControllerKind::Ai {
+                    binding.control_state = None;
+                }
             }
             bindings.human_takeover = true;
-            bindings.suspended_ai_control_state = None;
+            bindings.suspended_ai_control_state = TakeoverSuspension::None;
+            bindings.suspended_portal_ai_control_state = TakeoverSuspension::None;
             permission_mode = PermissionMode::ReadOnly;
         }
 
@@ -4160,12 +4463,25 @@ impl Relay {
         } else {
             None
         };
-        let previous_ai_control = state
+        let previous_ai_controls = state
             .session_bindings
             .get(&request.session_id)
-            .and_then(|bindings| bindings.ai.as_ref())
-            .and_then(|binding| binding.control_state.clone());
-        let updated_ai_control = refresh_control_state(&mut state, request.session_id);
+            .map(|bindings| {
+                BindingSlot::AI_SLOTS
+                    .into_iter()
+                    .map(|slot| {
+                        (
+                            slot,
+                            bindings
+                                .get_slot(slot)
+                                .and_then(|binding| binding.control_state.clone()),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let updated_ai_controls =
+            control::refresh_all_control_states(&mut state, request.session_id);
         if controller_kind == ControllerKind::Ai
             && matches!(
                 request.operation,
@@ -4222,12 +4538,12 @@ impl Relay {
                 .get(&request.session_id)
                 .map(|bindings| {
                     bindings
-                        .all()
-                        .map(|binding| {
+                        .all_with_slots()
+                        .map(|(slot, binding)| {
                             WireMessage::ControllerBinding(controller_binding(
                                 request.session_id,
                                 binding,
-                                bindings.permission_mode_for(binding.controller_kind),
+                                bindings.permission_mode_for_slot(slot),
                             ))
                         })
                         .collect::<Vec<_>>()
@@ -4299,12 +4615,17 @@ impl Relay {
         }
         if connection_state_changed {
             send_session_connection_update(&state, request.session_id, None);
-            if let Some(updated) = updated_ai_control.as_ref()
-                && previous_ai_control
-                    .as_ref()
-                    .is_none_or(|old| !control::control_versions_match(old, updated))
-            {
-                control::broadcast_control_state(&state, updated);
+            for (slot, updated) in &updated_ai_controls {
+                let previous = previous_ai_controls
+                    .iter()
+                    .find(|(candidate, _)| candidate == slot)
+                    .and_then(|(_, state)| state.as_ref());
+                if previous.is_none_or(|old| {
+                    !control::control_versions_match(old, updated)
+                        || old.initialization_pending != updated.initialization_pending
+                }) {
+                    control::broadcast_control_state(&state, updated);
+                }
             }
         }
         info!(
@@ -4406,7 +4727,7 @@ impl Relay {
                 && let Some(human_binding) = state
                     .session_bindings
                     .get(&session_id)
-                    .and_then(|bindings| bindings.get(ControllerKind::Human))
+                    .and_then(|bindings| bindings.get_slot(BindingSlot::Human))
                 && human_binding.controller_id != in_flight.controller_id
                 && human_binding.owner_id == in_flight.owner_id
                 && let Some(human_controller) = state
@@ -4468,29 +4789,31 @@ impl Relay {
         }
     }
 
-    async fn forward_connection_update(&self, mut update: ConnectionDescriptor) {
-        let senders = {
+    async fn forward_connection_update(&self, update: ConnectionDescriptor) {
+        let deliveries = {
             let state = self.state.lock().await;
             let Some(bindings) = state.session_bindings.get(&update.session_id) else {
                 return;
             };
-            apply_session_bindings(&mut update, bindings);
-            [bindings.human.as_ref(), bindings.ai.as_ref()]
-                .into_iter()
-                .flatten()
-                .filter_map(|binding| {
+            bindings
+                .all_with_slots()
+                .filter_map(|(slot, binding)| {
                     state
                         .controllers
                         .get(&binding.controller_id)
                         .filter(|controller| {
                             controller.connection_generation == binding.controller_generation
                         })
-                        .map(|controller| controller.sender.clone())
+                        .map(|controller| {
+                            let mut per_channel = update.clone();
+                            apply_binding_descriptor(&mut per_channel, bindings, slot);
+                            (controller.sender.clone(), per_channel)
+                        })
                 })
                 .collect::<Vec<_>>()
         };
-        for sender in senders {
-            let _ = sender.send(WireMessage::ConnectionUpdated(update.clone()));
+        for (sender, per_channel) in deliveries {
+            let _ = sender.send(WireMessage::ConnectionUpdated(per_channel));
         }
     }
 
@@ -4503,11 +4826,11 @@ impl Relay {
                     agent.ready = false;
                     let session_id = agent.session_id;
                     let update = descriptor(agent, ConnectionState::Reconnecting);
-                    if let Some(bindings) = state.session_bindings.get_mut(&session_id)
-                        && let Some(binding) = bindings.ai.as_mut()
-                    {
-                        binding.controller_control_mode = None;
-                        binding.control_state = None;
+                    if let Some(bindings) = state.session_bindings.get_mut(&session_id) {
+                        for (_, binding) in bindings.ai_bindings_mut() {
+                            binding.controller_control_mode = None;
+                            binding.control_state = None;
+                        }
                     }
                     Some((session_id, update))
                 } else {
@@ -4516,12 +4839,7 @@ impl Relay {
             } else {
                 None
             };
-            let update = update.map(|(session_id, mut update)| {
-                if let Some(bindings) = state.session_bindings.get(&session_id) {
-                    apply_session_bindings(&mut update, bindings);
-                }
-                update
-            });
+            let update = update.map(|(_, update)| update);
             let mut failures = Vec::new();
             if let Some(descriptor) = &update {
                 tools::clear_session(&mut state.tool_state, descriptor.session_id);
@@ -4643,8 +4961,14 @@ impl Relay {
                 .collect::<Vec<_>>();
             let mut removed_unconfirmed = false;
             for agent_id in pending_ids {
+                // 首次握手未完成 AgentResumeCommitAck（含刚写完 resume_token 但 previous 为 Absent）同样回收，
+                // 避免半握手连接跳过 30 秒回收长期占槽。
                 let discard_unconfirmed = state.agents.get(&agent_id).is_some_and(|agent| {
-                    agent.resume_token.is_none()
+                    (agent.resume_token.is_none()
+                        || matches!(
+                            agent.previous_resume_token,
+                            Some(PreviousResumeToken::Absent)
+                        ))
                         && !agent.ever_paired
                         && !state.session_bindings.contains_key(&agent.session_id)
                 });
@@ -4676,7 +5000,7 @@ impl Relay {
             let mut notifications = Vec::new();
             let mut failures = Vec::new();
             for agent_id in expired_ids {
-                let Some((session_id, mut update)) = state.agents.get_mut(&agent_id).map(|agent| {
+                let Some((session_id, update)) = state.agents.get_mut(&agent_id).map(|agent| {
                     if let Some(sender) = agent.sender.take() {
                         sender.slow_consumer.notify_one();
                     }
@@ -4689,19 +5013,20 @@ impl Relay {
                 }) else {
                     continue;
                 };
-                if let Some(bindings) = state.session_bindings.get_mut(&session_id)
-                    && let Some(binding) = bindings.ai.as_mut()
-                {
-                    binding.controller_control_mode = None;
-                    binding.control_state = None;
+                if let Some(bindings) = state.session_bindings.get_mut(&session_id) {
+                    for (_, binding) in bindings.ai_bindings_mut() {
+                        binding.controller_control_mode = None;
+                        binding.control_state = None;
+                    }
                 }
                 if let Some(bindings) = state.session_bindings.get(&session_id) {
-                    apply_session_bindings(&mut update, bindings);
-                    for binding in bindings.all() {
+                    for (slot, binding) in bindings.all_with_slots() {
                         if let Some(controller) = state.controllers.get(&binding.controller_id)
                             && controller.connection_generation == binding.controller_generation
                         {
-                            notifications.push((controller.sender.clone(), update.clone()));
+                            let mut per_channel = update.clone();
+                            apply_binding_descriptor(&mut per_channel, bindings, slot);
+                            notifications.push((controller.sender.clone(), per_channel));
                         }
                     }
                 }
@@ -4826,32 +5151,33 @@ fn remove_controller_locked(
             .and_then(|bindings| {
                 bindings.remove_owned(controller.kind, controller_id, connection_generation)
             });
-        if let Some(binding) = removed_binding
-            && let Some(agent_sender) = state
+        if let Some((removed_slot, binding)) = removed_binding {
+            if let Some(agent_sender) = state
                 .agents
                 .values()
                 .find(|agent| agent.session_id == session_id && agent.ready)
                 .and_then(|agent| agent.sender.clone())
-        {
-            revocations.push((agent_sender, session_id, binding.binding_token));
-        }
-        if let Some(bindings) = state.session_bindings.get_mut(&session_id) {
-            if controller.kind == ControllerKind::Human {
-                bindings.human_takeover = false;
+            {
+                revocations.push((agent_sender, session_id, binding.binding_token));
             }
-            if bindings.is_empty() {
-                state.session_bindings.remove(&session_id);
-                // 最后一个绑定被撤销时，沿用 Agent 的整 session 清理边界。
-                state
-                    .in_flight
-                    .retain(|_, request| request.session_id != session_id);
+            if let Some(bindings) = state.session_bindings.get_mut(&session_id) {
+                if removed_slot == BindingSlot::Human {
+                    bindings.human_takeover = false;
+                }
+                if bindings.is_empty() {
+                    state.session_bindings.remove(&session_id);
+                    // 最后一个绑定被撤销时，沿用 Agent 的整 session 清理边界。
+                    state
+                        .in_flight
+                        .retain(|_, request| request.session_id != session_id);
+                }
             }
+            if removed_slot == BindingSlot::Human {
+                desktop::close(state, session_id);
+                control::sync_ai_control_after_takeover(state, session_id);
+            }
+            send_session_connection_update(state, session_id, None);
         }
-        if controller.kind == ControllerKind::Human {
-            desktop::close(state, session_id);
-            control::sync_ai_control_after_takeover(state, session_id);
-        }
-        send_session_connection_update(state, session_id, None);
     }
     state.approvals.retain(|_, approval| {
         approval.controller_id != controller_id
@@ -5225,12 +5551,15 @@ fn in_flight_binding_is_active(state: &RelayState, request: &InFlightRequest) ->
     state
         .session_bindings
         .get(&request.session_id)
-        .and_then(|bindings| bindings.get(request.controller_kind))
-        .is_some_and(|binding| {
-            binding.controller_id == request.controller_id
-                && binding.controller_generation == request.controller_generation
-                && binding.owner_id == request.owner_id
-                && binding.binding_token == request.binding_token
+        .and_then(|bindings| {
+            bindings.get_owned(
+                request.controller_kind,
+                request.controller_id,
+                request.controller_generation,
+            )
+        })
+        .is_some_and(|(_, binding)| {
+            binding.owner_id == request.owner_id && binding.binding_token == request.binding_token
         })
 }
 
@@ -5392,6 +5721,21 @@ fn apply_session_bindings(descriptor: &mut ConnectionDescriptor, bindings: &Sess
     descriptor.permission_mode = bindings.permission_mode();
 }
 
+/// 按单个通道槽位计算对应的角色与权限：
+/// - `permission_mode` 严格反映本通道自身权限（人工只读查看绝不污染 AI 通道，也不被 AI 权限覆盖）；
+/// - `role` 对人工端保持会话级观测视图（便于识别是否有 AI 在活动或已人工接管），对 AI 端反映本 AI 通道角色。
+fn apply_binding_descriptor(
+    descriptor: &mut ConnectionDescriptor,
+    bindings: &SessionBindings,
+    slot: BindingSlot,
+) {
+    descriptor.role = match slot {
+        BindingSlot::Human => bindings.role(),
+        BindingSlot::NativeAi | BindingSlot::PortalAi => bindings.role_for_slot(slot),
+    };
+    descriptor.permission_mode = bindings.permission_mode_for_slot(slot);
+}
+
 fn send_session_connection_update(
     state: &RelayState,
     session_id: SessionId,
@@ -5414,9 +5758,8 @@ fn send_session_connection_update(
     } else {
         ConnectionState::Offline
     };
-    let mut update = descriptor(agent, connection_state);
-    apply_session_bindings(&mut update, bindings);
-    for binding in bindings.all() {
+    let base_update = descriptor(agent, connection_state);
+    for (slot, binding) in bindings.all_with_slots() {
         if excluded_controller.is_some_and(|(controller_id, generation)| {
             binding.controller_id == controller_id && binding.controller_generation == generation
         }) {
@@ -5425,9 +5768,11 @@ fn send_session_connection_update(
         if let Some(controller) = state.controllers.get(&binding.controller_id)
             && controller.connection_generation == binding.controller_generation
         {
+            let mut per_channel = base_update.clone();
+            apply_binding_descriptor(&mut per_channel, bindings, slot);
             let _ = controller
                 .sender
-                .send(WireMessage::ConnectionUpdated(update.clone()));
+                .send(WireMessage::ConnectionUpdated(per_channel));
         }
     }
 }
@@ -6819,10 +7164,22 @@ mod tests {
                     && binding.permission_mode == PermissionMode::FullAccess
         ));
         assert!(matches!(
+            agent_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.session_id == session_id
+                    && state.mode == ControllerControlMode::StepByStep
+        ));
+        assert!(matches!(
             ai_receiver.recv().await,
             Some(WireMessage::ConnectionUpdated(connection))
                 if connection.session_id == session_id
                     && connection.permission_mode == PermissionMode::FullAccess
+        ));
+        assert!(matches!(
+            ai_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.session_id == session_id
+                    && state.mode == ControllerControlMode::StepByStep
         ));
         assert_eq!(
             relay
@@ -6851,10 +7208,22 @@ mod tests {
                     && binding.permission_mode == PermissionMode::ApprovalRequired
         ));
         assert!(matches!(
+            agent_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.session_id == session_id
+                    && state.mode == ControllerControlMode::ExternalApproval
+        ));
+        assert!(matches!(
             ai_receiver.recv().await,
             Some(WireMessage::ConnectionUpdated(connection))
                 if connection.session_id == session_id
                     && connection.permission_mode == PermissionMode::ApprovalRequired
+        ));
+        assert!(matches!(
+            ai_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.session_id == session_id
+                    && state.mode == ControllerControlMode::ExternalApproval
         ));
         assert_eq!(
             relay
@@ -7063,7 +7432,7 @@ mod tests {
         assert_eq!(human_connection.role, SessionRole::AiControl);
         assert_eq!(
             human_connection.permission_mode,
-            PermissionMode::ControllerApproved
+            PermissionMode::ApprovalRequired
         );
         let mut ai_binding_permission = None;
         let mut human_binding_permission = None;
@@ -7113,19 +7482,28 @@ mod tests {
             takeover.authorization.permission_mode,
             PermissionMode::ApprovalRequired
         );
-        for receiver in [&mut human_receiver, &mut ai_receiver] {
-            assert!(matches!(
-                receiver.recv().await,
-                Some(WireMessage::ConnectionUpdated(connection))
-                    if connection.role == SessionRole::HumanControl
-                        && connection.permission_mode == PermissionMode::ApprovalRequired
-            ));
-            assert!(matches!(
-                receiver.recv().await,
-                Some(WireMessage::ControlStateUpdated(state))
-                    if state.mode == ControllerControlMode::ReadOnly
-            ));
-        }
+        assert!(matches!(
+            human_receiver.recv().await,
+            Some(WireMessage::ConnectionUpdated(connection))
+                if connection.role == SessionRole::HumanControl
+                    && connection.permission_mode == PermissionMode::ApprovalRequired
+        ));
+        assert!(matches!(
+            human_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.mode == ControllerControlMode::ReadOnly
+        ));
+        assert!(matches!(
+            ai_receiver.recv().await,
+            Some(WireMessage::ConnectionUpdated(connection))
+                if connection.role == SessionRole::AiReadOnly
+                    && connection.permission_mode == PermissionMode::ReadOnly
+        ));
+        assert!(matches!(
+            ai_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.mode == ControllerControlMode::ReadOnly
+        ));
 
         let ai_read_request = RemoteRequest {
             control_proof: None,
@@ -7176,19 +7554,28 @@ mod tests {
                 .permission_mode,
             PermissionMode::ApprovalRequired
         );
-        for receiver in [&mut human_receiver, &mut ai_receiver] {
-            assert!(matches!(
-                receiver.recv().await,
-                Some(WireMessage::ConnectionUpdated(connection))
-                    if connection.role == SessionRole::AiControl
-                        && connection.permission_mode == PermissionMode::ControllerApproved
-            ));
-            assert!(matches!(
-                receiver.recv().await,
-                Some(WireMessage::ControlStateUpdated(state))
-                    if state.mode == ControllerControlMode::StepByStep
-            ));
-        }
+        assert!(matches!(
+            human_receiver.recv().await,
+            Some(WireMessage::ConnectionUpdated(connection))
+                if connection.role == SessionRole::AiControl
+                    && connection.permission_mode == PermissionMode::ApprovalRequired
+        ));
+        assert!(matches!(
+            human_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.mode == ControllerControlMode::StepByStep
+        ));
+        assert!(matches!(
+            ai_receiver.recv().await,
+            Some(WireMessage::ConnectionUpdated(connection))
+                if connection.role == SessionRole::AiControl
+                    && connection.permission_mode == PermissionMode::ControllerApproved
+        ));
+        assert!(matches!(
+            ai_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.mode == ControllerControlMode::StepByStep
+        ));
 
         let ai_write_request = RemoteRequest {
             control_proof: test_control_proof(&relay, session_id, ControlBasis::SingleApproval)
@@ -8463,18 +8850,27 @@ mod tests {
             takeover.authorization.controller_kind,
             ControllerKind::Human
         );
-        for receiver in [&mut human_receiver, &mut ai_receiver] {
-            assert!(matches!(
-                receiver.recv().await,
-                Some(WireMessage::ConnectionUpdated(connection))
-                    if connection.role == SessionRole::HumanControl
-            ));
-            assert!(matches!(
-                receiver.recv().await,
-                Some(WireMessage::ControlStateUpdated(state))
-                    if state.mode == ControllerControlMode::ReadOnly
-            ));
-        }
+        assert!(matches!(
+            human_receiver.recv().await,
+            Some(WireMessage::ConnectionUpdated(connection))
+                if connection.role == SessionRole::HumanControl
+        ));
+        assert!(matches!(
+            human_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.mode == ControllerControlMode::ReadOnly
+        ));
+        assert!(matches!(
+            ai_receiver.recv().await,
+            Some(WireMessage::ConnectionUpdated(connection))
+                if connection.role == SessionRole::AiReadOnly
+                    && connection.permission_mode == PermissionMode::ReadOnly
+        ));
+        assert!(matches!(
+            ai_receiver.recv().await,
+            Some(WireMessage::ControlStateUpdated(state))
+                if state.mode == ControllerControlMode::ReadOnly
+        ));
 
         let ai_write = RemoteRequest {
             control_proof: None,

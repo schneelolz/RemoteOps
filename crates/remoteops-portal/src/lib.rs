@@ -513,6 +513,52 @@ impl PortalStore {
         reserved_codes: &[String],
         now: DateTime<Utc>,
     ) -> PortalResult<IssuedInvitation> {
+        self.issue_inner(
+            principal_id,
+            asset_id,
+            target,
+            request,
+            reserved_codes,
+            now,
+            true,
+        )
+    }
+
+    /// 显式签发十分钟一次码并保留当前 Agent 会话标识，供三通道混合受管模式使用，避免打断原生 MCP 与人工桌面通道。
+    ///
+    /// # Errors
+    /// 主体无权访问、目标不匹配、活动授权或幂等参数冲突、邀请失效或持久化失败时返回错误。
+    pub fn issue_preserving_session(
+        &self,
+        principal_id: Uuid,
+        asset_id: &str,
+        target: TargetSnapshot,
+        request: IssueInvitationRequest,
+        reserved_codes: &[String],
+        now: DateTime<Utc>,
+    ) -> PortalResult<IssuedInvitation> {
+        self.issue_inner(
+            principal_id,
+            asset_id,
+            target,
+            request,
+            reserved_codes,
+            now,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue_inner(
+        &self,
+        principal_id: Uuid,
+        asset_id: &str,
+        target: TargetSnapshot,
+        request: IssueInvitationRequest,
+        reserved_codes: &[String],
+        now: DateTime<Utc>,
+        rotate_session: bool,
+    ) -> PortalResult<IssuedInvitation> {
         if request.idempotency_key.is_nil() {
             return Err(PortalError::InvalidInput);
         }
@@ -567,9 +613,13 @@ impl PortalStore {
             "UPDATE portal_assets SET revision=?1 WHERE target_id=?2",
             params![sql_revision(revision)?, asset.target_id],
         )?;
-        let target = TargetSnapshot {
-            session_id: remoteops_domain::SessionId::new(),
-            ..target
+        let target = if rotate_session {
+            TargetSnapshot {
+                session_id: remoteops_domain::SessionId::new(),
+                ..target
+            }
+        } else {
+            target
         };
         let id = Uuid::new_v4();
         let mut chosen = None;

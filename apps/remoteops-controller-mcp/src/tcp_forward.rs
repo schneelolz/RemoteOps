@@ -298,7 +298,7 @@ impl Manager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.active.len() >= tcp::MAX_FORWARDS {
-                let _ = self.output.try_send(Frame::Stop {
+                let _ = self.control_output.send(Frame::Stop {
                     forward_id: id,
                     reason: "MCP 并发创建达到活动转发上限".into(),
                 });

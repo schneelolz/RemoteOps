@@ -116,7 +116,7 @@ function changeDate(rule: Rule, event: Event) {
     return;
   }
   const date = new Date(value);
-  rule.expires_at = Number.isNaN(date.getTime()) ? null : date.toISOString();
+  rule.expires_at = Number.isNaN(date.getTime()) ? value : date.toISOString();
 }
 
 onMounted(load);

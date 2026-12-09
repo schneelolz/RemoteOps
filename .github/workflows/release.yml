@@ -89,10 +89,24 @@ jobs:
           toolchain: 1.95.0
       - uses: Swatinem/rust-cache@49a0bdc70d2e1b713ca9e2869b211fcce03d3c1c # v2
       - name: Build Linux Agent package
-        run: bash scripts/Build-LinuxAgent.sh release/linux-agent
+        id: build-linux-agent
+        run: |
+          set -o pipefail
+          log_file="$RUNNER_TEMP/linux-agent-build.log"
+          bash scripts/Build-LinuxAgent.sh release/linux-agent | tee "$log_file"
+          package_dir=$(awk '/^PACKAGE_DIR=/{sub(/^PACKAGE_DIR=/, ""); print; exit}' "$log_file")
+          if [ -z "$package_dir" ] || [ ! -d "$package_dir" ]; then
+            echo "Failed to locate Linux Agent package directory from Build-LinuxAgent.sh output." >&2
+            exit 1
+          fi
+          echo "package_dir=$package_dir" >> "$GITHUB_OUTPUT"
       - name: Check Linux Agent release artifacts
         shell: pwsh
-        run: ./scripts/Test-ReleaseArtifacts.ps1 -ArtifactRoot ./release/linux-agent -RequireLegalFiles
+        env:
+          LINUX_AGENT_PACKAGE_DIR: ${{ steps.build-linux-agent.outputs.package_dir }}
+        run: |
+          ./scripts/Test-ReleaseArtifacts.ps1 -ArtifactRoot $env:LINUX_AGENT_PACKAGE_DIR -RequireLegalFiles
+          ./scripts/Test-ReleaseArtifacts.ps1 -ArtifactRoot ./release/linux-agent
       - name: Build Linux Relay
         run: |
           export RUSTFLAGS="--remap-path-prefix=$GITHUB_WORKSPACE=/remoteops --remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$HOME=/user"

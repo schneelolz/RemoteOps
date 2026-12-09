@@ -11,7 +11,7 @@
 ## MCP 与 Skill 分开安装和更新
 
 MCP `0.2.0-preview.39` 随附密码辅助程序 `0.2.0-preview.8`，不再包含或强制安装
-Skill。Skill `0.1.11` 使用独立的 `RemoteOps-Skill-0.1.11.zip`，最低 MCP 为 `.31`、
+Skill。Skill `0.1.12` 使用独立的 `RemoteOps-Skill-0.1.12.zip`，最低 MCP 为 `.31`、
 协议 20。先按本文安装 MCP，再进入解压后的 Skill 包执行：
 
 ```bash

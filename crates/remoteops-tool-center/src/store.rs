@@ -157,6 +157,11 @@ impl ToolCenter {
         self.changes.subscribe()
     }
 
+    #[cfg(test)]
+    pub(crate) fn import_semaphore(&self) -> &Arc<tokio::sync::Semaphore> {
+        &self.import_semaphore
+    }
+
     /// 返回托管包的本地路径；调用方仍须检查当前运行策略及权限。
     ///
     /// # Errors
@@ -253,6 +258,9 @@ impl ToolCenter {
             ToolCenterCommand::ImportExternal { .. } | ToolCenterCommand::FinishUpload { .. }
         ) {
             let _permit = self.import_semaphore.acquire().await.map_err(storage)?;
+            if !*authorization.read().map_err(storage)? {
+                return Err(error("tool_management_denied", "工具管理权限已撤销"));
+            }
             self.prepare_receipt(actor, &request.command).await?
         } else {
             self.prepare_receipt(actor, &request.command).await?

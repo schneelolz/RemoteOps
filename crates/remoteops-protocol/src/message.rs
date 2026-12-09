@@ -36,9 +36,28 @@ pub enum PairingMode {
     AutoPerBoot,
     /// 受管 Agent 由授权门户按需签发一次性邀请。
     ManagedOnDemand,
+    /// 双轨受管模式：保留受管登记用于门户按需发码，同时签发原生控制码供直连 MCP 与人工桌面使用。
+    HybridManaged,
     /// 无法识别的模式必须拒绝。
     #[serde(other)]
     Unknown,
+}
+
+impl PairingMode {
+    /// 是否需要携带并校验受管部署登记凭据。
+    #[must_use]
+    pub const fn uses_managed_enrollment(self) -> bool {
+        matches!(self, Self::ManagedOnDemand | Self::HybridManaged)
+    }
+
+    /// 是否在启动时由 Relay 签发原生配对控制码。
+    #[must_use]
+    pub const fn issues_native_code(self) -> bool {
+        matches!(
+            self,
+            Self::AutoPerBoot | Self::LongPerBoot | Self::HybridManaged
+        )
+    }
 }
 
 /// 受管 Agent 部署时获得的身份凭据，不得写入公开上下文。

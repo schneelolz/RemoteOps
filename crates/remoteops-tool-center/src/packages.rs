@@ -185,6 +185,7 @@ pub(crate) async fn import_external(
     let url = external_url(value)?;
     let addresses = resolve_external_host(&url).await?;
     let mut builder = reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(15))
         .timeout(Duration::from_mins(10));
@@ -324,16 +325,22 @@ pub(crate) fn is_blocked_external_ip(address: IpAddr) -> bool {
                 return is_blocked_external_ip(IpAddr::V4(mapped));
             }
             let segments = address.segments();
-            address.is_loopback()
-                || address.is_unspecified()
-                || address.is_multicast()
-                || address.is_unique_local()
-                || address.is_unicast_link_local()
-                || (segments[0] == 0x2001 && segments[1] == 0x0db8)
-                || (segments[0] == 0x0100
-                    && segments[1] == 0
-                    && segments[2] == 0
-                    && segments[3] == 0)
+            // 仅放行全球单播 2000::/3，其余保留与过渡段（含 ::/96、::ffff:0:0:0/96、
+            // NAT64 64:ff9b::/96 与 64:ff9b:1::/48、丢弃段 100::/64、ULA fc00::/7、
+            // 链路本地 fe80::/10、Site-Local fec0::/10、组播 ff00::/8）全部拦截。
+            let is_global_unicast = (segments[0] & 0xe000) == 0x2000;
+            if !is_global_unicast {
+                return true;
+            }
+            // 在 2000::/3 内继续排除 Teredo、基准测试、ORCHID/ORCHIDv2、文档段和 6to4。
+            (segments[0] == 0x2001
+                && (segments[1] == 0
+                    || (segments[1] == 0x0002 && segments[2] == 0)
+                    || (segments[1] & 0xfff0) == 0x0010
+                    || (segments[1] & 0xfff0) == 0x0020
+                    || segments[1] == 0x0db8))
+                || segments[0] == 0x2002
+                || (segments[0] == 0x3fff && (segments[1] & 0xf000) == 0)
         }
     }
 }

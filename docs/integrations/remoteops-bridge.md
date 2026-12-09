@@ -41,7 +41,7 @@ GRClient 默认使用运行账号的 LocalAppData，UDServer 默认使用 Progra
 
 `allowedCapabilities` 支持 `cmd`、`windows_power_shell`、`power_shell`、`ssh`、`serial`、`file_transfer`、`port_probe`、`tcp_exchange`、`tcp_forward`、`system_operations`、`visual`、`resource_tools`、`host_business`。限制同时作用于公告、初始化和执行检查；完全控制也不能开启被宿主禁用的能力。
 
-默认只读、无桌面。初始化传入 `readOnly:false` 时，Bridge 将以完全控制作为 Agent 权限上限，并为新绑定自动申请现场默认完全控制；人工接管或桌面输入期间，Relay 仍会将 AI 侧裁剪为只读。进程内一旦降级为逐项确认，后续不会再次自动申请默认完全控制。UDServer 禁止启用桌面；GRClient 要开启桌面需显式配置 `visualEnabled` 并允许 `visual`。系统身份不自动提高能力。Shell 查询继续使用现有命令分类与授权检查，不是任意代码的操作系统沙箱。
+默认只读、无桌面。初始化传入 `readOnly:false` 时，Bridge 将以完全控制作为 Agent 权限上限，并为新绑定自动申请现场默认完全控制；仅显式人工接管或急停期间暂停 AI 写权限，人工远程桌面观察/键鼠操作不影响 MCP 权限，且原生 MCP、OpsCenter 门户控制码与人工远程桌面三个通道权限相互独立。进程内一旦降级为逐项确认，后续不会再次自动申请默认完全控制。UDServer 禁止启用桌面；GRClient 要开启桌面需显式配置 `visualEnabled` 并允许 `visual`。系统身份不自动提高能力。Shell 查询继续使用现有命令分类与授权检查，不是任意代码的操作系统沙箱。
 
 信任方式为系统可信根、预置 CA 或固定 SHA-256 指纹。正式 TLS 连接仍检查名称、有效期及指纹；Bridge 不弹窗、不自动信任未知证书。信任错误以 `tls_trust_failed` 返回。授权码、恢复令牌及控制端凭据不得进入命令行或普通日志。
 
