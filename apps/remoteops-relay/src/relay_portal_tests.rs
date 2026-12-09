@@ -2270,6 +2270,14 @@ mod managed_portal_tests {
             .await
             .unwrap();
         assert_eq!(issued.invitation.target.session_id, session);
+        // 已经占用通道 1 的同一控制端尝试兑换门户码必须被拒绝，且不得提前核销门户一次性邀请。
+        assert!(
+            relay
+                .pair_controller(native_ai, native_gen, first_pair(&issued.code))
+                .await
+                .error
+                .is_some()
+        );
         let (portal_ai, portal_gen, _portal_rx) =
             register_controller(&relay, ControllerKind::Ai).await;
         let portal_pair = relay

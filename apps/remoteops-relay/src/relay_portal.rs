@@ -511,6 +511,36 @@ impl Relay {
         if !agent.ready || agent.sender.is_none() || !agent.lease.is_valid_at(now) {
             return Err((PairingErrorCode::AgentOffline, "受管 Agent 暂时离线".into()));
         }
+        if let Some(bindings) = state.session_bindings.get(&agent.session_id) {
+            if bindings
+                .slot_for_controller_id(controller_id)
+                .is_some_and(|existing_slot| existing_slot != BindingSlot::PortalAi)
+            {
+                return Err((
+                    PairingErrorCode::Rejected,
+                    "同一控制端不能在同一会话重复占用多个通道".into(),
+                ));
+            }
+            if bindings
+                .portal_ai
+                .as_ref()
+                .is_some_and(|binding| binding.controller_id != controller_id)
+            {
+                return Err((
+                    PairingErrorCode::Rejected,
+                    "受管目标门户通道已有其他控制连接".into(),
+                ));
+            }
+            if bindings
+                .owner_id
+                .is_some_and(|bound_owner_id| bound_owner_id != controller.owner_id)
+            {
+                return Err((
+                    PairingErrorCode::Rejected,
+                    "该 Agent Session 已绑定其他 Controller Owner".into(),
+                ));
+            }
+        }
         let identity = consumer(controller_id, controller);
         let access = if let Some(token) = &request.connection_resume_token {
             store.resume(token, identity, target(agent), now)
