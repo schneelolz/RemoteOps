@@ -192,8 +192,8 @@
   --shadow-modal: 0 20px 48px rgba(0, 0, 0, 0.65);
 
   /* Geometry & Grid */
-  --sidebar-width: 252px;
-  --topbar-height: 76px;
+  --sidebar-width: 228px;
+  --topbar-height: 56px;
   --radius-xs: 4px;
   --radius-sm: 6px;
   --radius-md: 8px;
@@ -3842,5 +3842,645 @@ a.btn {
   .drawer-facts dt {
     border-bottom: 0;
     padding-bottom: 0;
+  }
+}
+
+/* ==========================================================================
+   v0.1.7 High-Density Ops Console Refinements
+   Compact shell, collapsible config cards, segmented tabs, unified pagination
+   ========================================================================== */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.sidebar-header {
+  padding: 0 14px;
+  gap: 10px;
+}
+
+.brand-title {
+  font-size: 14px;
+}
+
+.brand-sub {
+  font-size: 12px;
+}
+
+.sidebar-nav {
+  padding: 8px 8px;
+  gap: 2px;
+}
+
+.nav-section-title {
+  font-size: 11.5px;
+  padding: 10px 10px 3px 10px;
+}
+
+.nav-item {
+  min-height: 36px;
+  padding: 7px 11px;
+  font-size: 13.5px;
+  gap: 9px;
+}
+
+.nav-badge {
+  font-size: 11.5px;
+  padding: 1px 6px;
+}
+
+.sidebar-footer {
+  padding: 10px 12px;
+  font-size: 12px;
+  gap: 4px;
+}
+
+.topbar {
+  padding: 0 20px;
+  gap: 14px;
+}
+
+.relay-name {
+  font-size: 14px;
+}
+
+.relay-addr {
+  font-size: 12px;
+}
+
+.content-area {
+  padding: 18px 24px 24px;
+}
+
+.content-container,
+.mcp-onboarding,
+.tool-center {
+  gap: 14px;
+}
+
+.page-header {
+  gap: 12px;
+  align-items: center;
+  margin-bottom: 0;
+}
+
+.page-title {
+  font-size: 20px;
+  line-height: 1.25;
+}
+
+.page-desc {
+  font-size: 13px;
+  margin-top: 2px;
+  line-height: 1.45;
+}
+
+.card {
+  padding: 14px 16px;
+  border-radius: 10px;
+}
+
+.section-title {
+  font-size: 15px;
+  gap: 7px;
+}
+
+.section-desc {
+  font-size: 13px;
+  margin-top: 3px;
+  margin-bottom: 10px;
+  line-height: 1.45;
+}
+
+.stat-card {
+  padding: 13px 16px;
+  gap: 6px;
+}
+
+.stat-value {
+  font-size: 26px;
+  line-height: 1.15;
+}
+
+.table-header-bar {
+  padding: 10px 14px;
+  gap: 10px;
+}
+
+.ops-table th {
+  padding: 9px 14px;
+  font-size: 12px;
+}
+
+.ops-table td {
+  padding: 9px 14px;
+  font-size: 13.5px;
+}
+
+.table-secondary-text {
+  font-size: 12px;
+}
+
+/* Single-Row Compact Policy Bar (Legacy Token / Tool Center Global Switch) */
+.compact-policy-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
+  flex-wrap: wrap;
+}
+
+.compact-policy-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.compact-policy-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin: 0;
+  white-space: nowrap;
+}
+
+.compact-policy-hint {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.compact-policy-bar .permission-pill {
+  padding: 5px 11px;
+  min-height: 32px;
+  font-size: 13px;
+}
+
+.compact-policy-error {
+  width: 100%;
+  margin-top: 4px;
+}
+
+/* Collapsible Config Card */
+.collapsible-card {
+  padding: 0;
+  overflow: hidden;
+}
+
+.collapsible-header {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 11px 14px;
+  background: transparent;
+  border: 0;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color var(--transition-fast);
+}
+
+.collapsible-header:hover {
+  background-color: var(--bg-card-hover);
+}
+
+.collapsible-header-main {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.collapsible-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.summary-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-card-subtle);
+  border: 1px solid var(--border-subtle);
+  font-size: 12px;
+  color: var(--text-secondary);
+  max-width: 320px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.summary-chip strong {
+  color: var(--text-primary);
+  font-weight: 500;
+}
+
+.collapsible-toggle-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.collapsible-chevron {
+  transition: transform var(--transition-fast);
+}
+
+.collapsible-card.is-open .collapsible-chevron {
+  transform: rotate(180deg);
+}
+
+.collapsible-body {
+  padding: 14px 16px 16px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.collapsible-body .mcp-endpoint-grid {
+  gap: 12px;
+}
+
+.collapsible-body .mcp-trust-details {
+  margin-top: 12px;
+  padding-top: 12px;
+}
+
+.collapsible-body .mcp-form-actions {
+  margin-top: 14px;
+}
+
+/* Segmented Tabs inside Table Container */
+.console-tabs-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  flex-wrap: wrap;
+}
+
+.console-tabs {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card-subtle);
+  border: 1px solid var(--border-subtle);
+}
+
+.console-tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: transparent;
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.console-tab:hover {
+  color: var(--text-primary);
+}
+
+.console-tab.active {
+  background: var(--bg-card-active);
+  color: var(--text-primary);
+  font-weight: 600;
+  box-shadow: var(--shadow-xs);
+}
+
+.console-tab-count {
+  padding: 0 6px;
+  border-radius: var(--radius-full);
+  background: var(--bg-card);
+  border: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+.console-tab.active .console-tab-count {
+  background: var(--color-brand-subtle);
+  border-color: var(--color-brand-border);
+  color: var(--color-brand);
+}
+
+.console-tab-filters {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex: 1 1 280px;
+  justify-content: flex-end;
+}
+
+.console-tab-filters .input {
+  max-width: 260px;
+  min-width: 170px;
+  flex: 1 1 180px;
+  padding: 6px 10px;
+  font-size: 13px;
+  min-height: 34px;
+}
+
+.console-tab-filters .select {
+  width: auto;
+  min-width: 120px;
+  padding: 6px 28px 6px 10px;
+  font-size: 13px;
+  min-height: 34px;
+}
+
+/* Single-Row Compact Filter Toolbar */
+.filter-toolbar.tools-toolbar.compact-toolbar {
+  padding: 9px 12px;
+  gap: 8px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.compact-toolbar .input-group {
+  gap: 0;
+}
+
+.compact-toolbar .input,
+.compact-toolbar .select {
+  min-height: 34px;
+  padding-top: 6px;
+  padding-bottom: 6px;
+  font-size: 13px;
+}
+
+.compact-toolbar .toolbar-search {
+  flex: 1 1 240px;
+  min-width: 180px;
+}
+
+.compact-toolbar .toolbar-select {
+  flex: 0 1 150px;
+  min-width: 124px;
+}
+
+/* Clickable Status Pills */
+.status-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.status-pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border-radius: var(--radius-full);
+  border: 1px solid var(--border-default);
+  background: var(--bg-card-subtle);
+  color: var(--text-secondary);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition:
+    background-color var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.status-pill-btn:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.status-pill-btn.active {
+  background: var(--color-brand-subtle);
+  border-color: var(--color-brand-border);
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.status-pill-btn strong {
+  font-family: var(--font-mono);
+  font-size: 12px;
+}
+
+/* Clickable Tool Sync Stat Chips */
+button.sync-stat-chip {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 12px;
+  transition:
+    border-color var(--transition-fast),
+    background-color var(--transition-fast);
+}
+
+button.sync-stat-chip:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-card-hover);
+}
+
+button.sync-stat-chip.active {
+  border-color: var(--color-brand-border);
+  background: var(--color-brand-subtle);
+}
+
+/* Unified Table Pagination Footer */
+.table-pagination {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 9px 14px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+.table-pagination-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.table-pagination .select {
+  min-height: 30px;
+  padding: 3px 26px 3px 8px;
+  font-size: 12.5px;
+  width: auto;
+}
+
+/* Overview tighter split */
+.overview-split {
+  gap: 14px;
+}
+
+.kv-item {
+  padding: 7px 0;
+}
+
+.event-row {
+  padding: 7px 0;
+}
+
+/* Desktop table single-row density */
+@media (min-width: 1100px) {
+  .mcp-table td:first-child {
+    min-width: 185px;
+    max-width: 250px;
+  }
+  .mcp-table td.font-mono {
+    white-space: nowrap;
+    max-width: none;
+  }
+  .mcp-clients-table td:nth-child(3) .table-primary-text {
+    white-space: nowrap;
+  }
+  .ops-table td:last-child .action-row {
+    flex-wrap: nowrap;
+    gap: 6px;
+  }
+  .agent-mono-cell {
+    display: inline-block;
+    max-width: 190px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    vertical-align: middle;
+  }
+}
+
+/* Responsive fine-tuning for mobile 390x844 */
+@media (max-width: 760px) {
+  .main-wrapper,
+  .content-area,
+  .content-container,
+  .card,
+  .table-container,
+  .compact-policy-main,
+  .collapsible-header-main,
+  .collapsible-summary {
+    min-width: 0;
+    max-width: 100%;
+    width: 100%;
+  }
+  .mcp-clients-table {
+    min-width: 0;
+  }
+  .topbar {
+    padding: 8px 12px;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .topbar-actions {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+    margin: 0;
+  }
+  .topbar-actions .admin-pill {
+    margin-left: 0;
+  }
+  .topbar-actions .theme-select {
+    min-width: 0;
+    flex: 1 1 90px;
+  }
+  .compact-policy-main {
+    flex: 1 1 100%;
+  }
+  .compact-policy-hint,
+  .page-desc {
+    overflow-wrap: anywhere;
+    word-break: break-word;
+  }
+  .content-area {
+    padding: 14px 12px 20px;
+  }
+  .page-title {
+    font-size: 18px;
+  }
+  .console-tabs-bar {
+    padding: 10px 12px;
+  }
+  .console-tabs {
+    width: 100%;
+  }
+  .console-tab {
+    flex: 1 1 0;
+    min-width: 0;
+    justify-content: center;
+    padding: 7px 6px;
+    font-size: 12.5px;
+  }
+  .console-tab-filters {
+    width: 100%;
+    justify-content: stretch;
+  }
+  .console-tab-filters .input,
+  .console-tab-filters .select {
+    max-width: none;
+    width: 100%;
+    min-height: 40px;
+  }
+  .compact-toolbar .toolbar-search,
+  .compact-toolbar .toolbar-select {
+    flex: 1 1 100%;
+    min-width: 0;
+  }
+  .collapsible-header {
+    align-items: flex-start;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .summary-chip {
+    max-width: 100%;
+  }
+  .table-pagination {
+    justify-content: center;
   }
 }

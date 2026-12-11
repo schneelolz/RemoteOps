@@ -15,6 +15,7 @@ const state = reactive({
   activeModal: null, // 'terminateSession', 'emergencyStop', 'shutdownAgent', 'purgeClosedSessions'
   modalTargetData: null,
   stopInputText: "",
+  unsavedViews: new Set(),
   mcp: {
     epoch: 0,
     modalEpoch: 0,

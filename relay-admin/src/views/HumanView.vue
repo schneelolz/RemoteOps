@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onMounted, onBeforeUnmount, ref } from "vue";
+import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import ModalShell from "../components/ModalShell.vue";
-import { KeyRound } from "@lucide/vue";
+import EmptyState from "../components/EmptyState.vue";
+import { KeyRound, RefreshCw } from "@lucide/vue";
 import { apiFetch, copyToClipboard } from "../services/core";
 import { state } from "../services/store";
 
@@ -22,6 +23,11 @@ type Device = {
 const grants = ref<Grant[]>([]),
   devices = ref<Device[]>([]);
 const issuing = ref(false);
+const keyword = ref("");
+const statusFilter = ref("all");
+const page = ref(1);
+const pageSize = ref(25);
+
 type Row = { grant?: Grant; device?: Device };
 const rows = computed<Row[]>(() => {
   const available = new Map(
@@ -36,11 +42,80 @@ const rows = computed<Row[]>(() => {
   for (const device of available.values()) joined.push({ device });
   return joined;
 });
+
 function grantState(grant: Grant) {
   return grant.state === "pending" && Date.parse(grant.expires_at) <= now.value
     ? "expired"
     : grant.state;
 }
+
+function rowBadgeClass(grant?: Grant) {
+  if (!grant) return "badge-online";
+  const st = grantState(grant);
+  if (st === "redeemed") return "badge-online";
+  if (st === "pending") return "badge-info";
+  if (st === "expired") return "badge-degraded";
+  if (st === "revoked") return "badge-danger";
+  return "badge-offline";
+}
+
+const filteredRows = computed(() => {
+  const q = keyword.value.trim().toLowerCase();
+  return rows.value.filter(({ grant, device }) => {
+    const title = device?.client_name || grant?.client_name || "未命名设备";
+    const id = device?.installation_id || grant?.grant_id || "";
+    const matchText =
+      !q || title.toLowerCase().includes(q) || id.toLowerCase().includes(q);
+    if (!matchText) return false;
+    if (statusFilter.value === "all") return true;
+    if (statusFilter.value === "active") {
+      return Boolean(
+        device &&
+        !device.revoked &&
+        (!device.device_until || Date.parse(device.device_until) > now.value),
+      );
+    }
+    if (statusFilter.value === "pending") {
+      return Boolean(grant && grantState(grant) === "pending");
+    }
+    if (statusFilter.value === "revoked") {
+      return Boolean(
+        device?.revoked || (grant && grantState(grant) === "revoked"),
+      );
+    }
+    if (statusFilter.value === "expired") {
+      return Boolean(
+        (grant && grantState(grant) === "expired") ||
+        (device &&
+          !device.revoked &&
+          device.device_until &&
+          Date.parse(device.device_until) <= now.value),
+      );
+    }
+    return true;
+  });
+});
+
+const totalPages = computed(() =>
+  Math.max(1, Math.ceil(filteredRows.value.length / pageSize.value)),
+);
+const currentPage = computed(() =>
+  Math.min(totalPages.value, Math.max(1, page.value)),
+);
+const pagedRows = computed(() =>
+  filteredRows.value.slice(
+    (currentPage.value - 1) * pageSize.value,
+    currentPage.value * pageSize.value,
+  ),
+);
+
+watch(
+  () => [keyword.value, statusFilter.value, pageSize.value],
+  () => {
+    page.value = 1;
+  },
+);
+
 function closeIssue() {
   clearSecret();
   issuing.value = false;
@@ -147,9 +222,15 @@ function edit(device: Device) {
 }
 async function save() {
   await run(async () => {
-    await request("/clients/" + encodeURIComponent(editId.value) + "/expiry", "PUT", {
-      device_until: editForever.value ? null : parseRequiredIso(editUntil.value),
-    });
+    await request(
+      "/clients/" + encodeURIComponent(editId.value) + "/expiry",
+      "PUT",
+      {
+        device_until: editForever.value
+          ? null
+          : parseRequiredIso(editUntil.value),
+      },
+    );
     editId.value = "";
     await reload();
   });
@@ -186,28 +267,227 @@ onBeforeUnmount(() => {
       <div>
         <h1 class="page-title" tabindex="-1">人工运维端接入</h1>
         <p class="page-desc">
-          工程师在公版运维端导入一次授权串，即可在这台电脑上连接中继。
+          工程师在运维桌面端导入一次授权串，即可在该电脑上连接中继并管理设备期限。
         </p>
       </div>
-      <div class="actions">
-        <button class="btn btn-secondary" :disabled="busy" @click="run(reload)">
-          刷新授权
+      <div class="page-header-actions">
+        <button
+          class="btn btn-secondary btn-sm"
+          :disabled="busy"
+          @click="run(reload)"
+        >
+          <RefreshCw :size="14" aria-hidden="true" />
+          <span>刷新授权</span>
         </button>
         <button
-          class="btn btn-primary"
+          class="btn btn-primary btn-sm"
           :disabled="busy"
           @click="
             error = '';
             issuing = true;
           "
         >
-          <KeyRound :size="16" aria-hidden="true" />生成授权串
+          <KeyRound :size="15" aria-hidden="true" />
+          <span>生成授权串</span>
         </button>
       </div>
     </header>
+
     <p v-if="error && !issuing && !editId" class="mcp-error" role="alert">
       {{ error }}
     </p>
+
+    <div class="filter-toolbar tools-toolbar compact-toolbar">
+      <div class="input-group toolbar-search">
+        <label class="sr-only" for="human-search">搜索运维设备</label>
+        <input
+          id="human-search"
+          v-model="keyword"
+          class="input"
+          type="search"
+          placeholder="搜索设备名称或授权 ID…"
+        />
+      </div>
+      <div class="input-group toolbar-select">
+        <label class="sr-only" for="human-status-filter">授权状态</label>
+        <select id="human-status-filter" v-model="statusFilter" class="select">
+          <option value="all">全部状态</option>
+          <option value="active">有效设备</option>
+          <option value="pending">待导入</option>
+          <option value="expired">已过期／到期</option>
+          <option value="revoked">已撤销</option>
+        </select>
+      </div>
+      <button
+        v-if="keyword || statusFilter !== 'all'"
+        type="button"
+        class="btn btn-ghost btn-sm"
+        @click="
+          keyword = '';
+          statusFilter = 'all';
+        "
+      >
+        重置
+      </button>
+    </div>
+
+    <section class="table-container table-card" aria-label="人工运维授权">
+      <div v-if="pagedRows.length" class="table-wrapper">
+        <table class="ops-table">
+          <thead>
+            <tr>
+              <th scope="col">设备名称</th>
+              <th scope="col">授权串</th>
+              <th scope="col">设备使用期限</th>
+              <th scope="col">最近连接</th>
+              <th scope="col">操作</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr
+              v-for="{ grant, device } in pagedRows"
+              :key="grant?.grant_id || device!.installation_id"
+            >
+              <td data-label="设备名称">
+                <strong class="table-primary-text">{{
+                  device?.client_name || grant?.client_name || "未命名设备"
+                }}</strong>
+              </td>
+              <td data-label="授权串">
+                <span class="badge" :class="rowBadgeClass(grant)">
+                  <span class="badge-dot" aria-hidden="true"></span>
+                  {{ grant ? labels[grantState(grant)] || "未知" : "已登记" }}
+                </span>
+                <div
+                  v-if="grant && grantState(grant) === 'pending'"
+                  class="table-secondary-text"
+                >
+                  可导入至 {{ date(grant.expires_at) }}
+                </div>
+              </td>
+              <td data-label="设备使用期限">
+                <template v-if="device">
+                  <span v-if="device.revoked" class="badge badge-danger"
+                    >已撤销</span
+                  >
+                  <template v-else-if="device.device_until">
+                    <span
+                      v-if="Date.parse(device.device_until) <= now"
+                      class="badge badge-degraded"
+                      >已到期</span
+                    >
+                    <span class="font-mono">{{
+                      date(device.device_until)
+                    }}</span>
+                  </template>
+                  <template v-else>永不过期</template>
+                </template>
+                <template v-else>—</template>
+              </td>
+              <td data-label="最近连接" class="font-mono">
+                {{ device?.last_seen ? date(device.last_seen) : "—" }}
+              </td>
+              <td data-label="操作">
+                <div class="action-row">
+                  <template v-if="device && !device.revoked">
+                    <button
+                      class="btn btn-secondary btn-sm"
+                      :disabled="busy"
+                      @click="
+                        error = '';
+                        edit(device);
+                      "
+                    >
+                      修改期限 / 续期
+                    </button>
+                    <button
+                      class="btn btn-secondary btn-sm"
+                      :disabled="busy"
+                      @click="
+                        revoke(
+                          '/clients/' +
+                            encodeURIComponent(device.installation_id),
+                          '撤销后，这台电脑会断开连接，再次使用需要新的授权串。确认撤销？',
+                        )
+                      "
+                    >
+                      撤销设备
+                    </button>
+                  </template>
+                  <button
+                    v-else-if="grant && grantState(grant) === 'pending'"
+                    class="btn btn-secondary btn-sm"
+                    :disabled="busy"
+                    @click="
+                      revoke(
+                        '/setups/' + encodeURIComponent(grant.grant_id),
+                        '确认作废这条尚未导入的授权串？',
+                      )
+                    "
+                  >
+                    作废授权串
+                  </button>
+                  <span v-else>—</span>
+                </div>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <EmptyState
+        v-else
+        :title="
+          busy
+            ? '正在读取授权记录…'
+            : rows.length
+              ? '没有匹配的授权记录'
+              : '暂无人工运维授权'
+        "
+        :description="
+          rows.length
+            ? '尝试清空关键字或切换状态筛选。'
+            : '点击右上角“生成授权串”为工程师设备签发一次性导入凭据。'
+        "
+      />
+      <footer v-if="filteredRows.length" class="table-pagination">
+        <span role="status">
+          共 <strong>{{ filteredRows.length }}</strong> /
+          {{ rows.length }} 条授权记录 · 第 {{ currentPage }} /
+          {{ totalPages }} 页
+        </span>
+        <div class="table-pagination-controls">
+          <label class="page-size-label">
+            <span>每页</span>
+            <select
+              v-model.number="pageSize"
+              class="select"
+              aria-label="每页授权数"
+            >
+              <option :value="25">25 条</option>
+              <option :value="50">50 条</option>
+              <option :value="100">100 条</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            :disabled="currentPage <= 1"
+            @click="page = Math.max(1, currentPage - 1)"
+          >
+            上一页
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            :disabled="currentPage >= totalPages"
+            @click="page = Math.min(totalPages, currentPage + 1)"
+          >
+            下一页
+          </button>
+        </div>
+      </footer>
+    </section>
+
     <ModalShell
       v-if="issuing"
       title="生成设备授权串"
@@ -301,109 +581,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </ModalShell>
-    <section class="card table-card" aria-label="人工运维授权">
-      <p v-if="!rows.length" role="status">
-        {{ busy ? "正在读取…" : "暂无授权记录。" }}
-      </p>
-      <div v-else class="table-wrapper">
-        <table class="ops-table">
-          <thead>
-            <tr>
-              <th scope="col">设备名称</th>
-              <th scope="col">授权串</th>
-              <th scope="col">设备使用期限</th>
-              <th scope="col">最近连接</th>
-              <th scope="col">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="{ grant, device } in rows"
-              :key="grant?.grant_id || device!.installation_id"
-            >
-              <td data-label="设备名称">
-                <strong>{{
-                  device?.client_name || grant?.client_name || "未命名设备"
-                }}</strong>
-              </td>
-              <td data-label="授权串">
-                <span class="badge">{{
-                  grant ? labels[grantState(grant)] || "未知" : "已登记"
-                }}</span>
-                <div
-                  v-if="grant && grantState(grant) === 'pending'"
-                  class="table-secondary-text"
-                >
-                  可导入至 {{ date(grant.expires_at) }}
-                </div>
-              </td>
-              <td data-label="设备使用期限">
-                <template v-if="device">
-                  <span v-if="device.revoked" class="badge badge-danger"
-                    >已撤销</span
-                  >
-                  <template v-else-if="device.device_until">
-                    <span
-                      v-if="Date.parse(device.device_until) <= now"
-                      class="badge badge-degraded"
-                      >已到期</span
-                    >
-                    {{ date(device.device_until) }}
-                  </template>
-                  <template v-else>永不过期</template>
-                </template>
-                <template v-else>—</template>
-              </td>
-              <td data-label="最近连接">
-                {{ device?.last_seen ? date(device.last_seen) : "—" }}
-              </td>
-              <td data-label="操作">
-                <div class="actions">
-                  <template v-if="device && !device.revoked">
-                    <button
-                      class="btn btn-secondary btn-sm"
-                      :disabled="busy"
-                      @click="
-                        error = '';
-                        edit(device);
-                      "
-                    >
-                      修改期限 / 续期
-                    </button>
-                    <button
-                      class="btn btn-secondary btn-sm"
-                      :disabled="busy"
-                      @click="
-                        revoke(
-                          '/clients/' + encodeURIComponent(device.installation_id),
-                          '撤销后，这台电脑会断开连接，再次使用需要新的授权串。确认撤销？',
-                        )
-                      "
-                    >
-                      撤销设备
-                    </button>
-                  </template>
-                  <button
-                    v-else-if="grant && grantState(grant) === 'pending'"
-                    class="btn btn-secondary btn-sm"
-                    :disabled="busy"
-                    @click="
-                      revoke(
-                        '/setups/' + encodeURIComponent(grant.grant_id),
-                        '确认作废这条尚未导入的授权串？',
-                      )
-                    "
-                  >
-                    作废授权串
-                  </button>
-                  <span v-else>—</span>
-                </div>
-              </td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-    </section>
+
     <ModalShell
       v-if="editId"
       :title="
@@ -437,16 +615,7 @@ onBeforeUnmount(() => {
 </template>
 <style scoped>
 .human-access {
-  max-width: 68rem;
-  margin-inline: 0;
   container-type: inline-size;
-}
-.human-access .card {
-  padding: clamp(16px, 2vw, 28px);
-}
-h2 {
-  font-size: 1.1rem;
-  margin: 0 0 16px;
 }
 .edit,
 .actions {
@@ -491,9 +660,6 @@ input[type="checkbox"] {
 .ops-table td:first-child {
   overflow-wrap: anywhere;
 }
-.ops-table .actions {
-  gap: 6px;
-}
 .modal-body {
   padding: 16px 24px 24px;
 }
@@ -523,7 +689,7 @@ input[type="checkbox"] {
     display: grid;
     gap: 8px 14px;
     grid-template-columns: minmax(0, 1fr) auto;
-    padding: 14px 0;
+    padding: 12px 14px;
     border-bottom: 1px solid var(--border-default);
   }
   .ops-table tr:last-child {
@@ -548,10 +714,6 @@ input[type="checkbox"] {
     padding-top: 4px;
   }
 }
-
-p {
-  margin: 5px 0;
-}
 .edit,
 .issued {
   width: 100%;
@@ -564,7 +726,7 @@ p {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
   align-items: end;
-  gap: 18px 24px;
+  gap: 16px;
 }
 .grant-form .input-group,
 .device-term {
@@ -589,7 +751,7 @@ p {
   gap: 8px 12px;
 }
 .term-options {
-  min-height: 44px;
+  min-height: 40px;
   padding: 3px;
   gap: 2px;
   border: 1px solid var(--border-default);
@@ -601,11 +763,11 @@ p {
   justify-content: center;
   align-items: center;
   gap: 6px;
-  min-height: 36px;
+  min-height: 34px;
   padding: 0 10px;
   border-radius: var(--radius-sm);
   color: var(--text-secondary);
-  font-size: 14px;
+  font-size: 13.5px;
   cursor: pointer;
   white-space: nowrap;
 }
@@ -633,10 +795,6 @@ p {
   justify-self: end;
 }
 @container (max-width: 46rem) {
-  .grant-form {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 16px;
-  }
   .issue-button {
     justify-self: stretch;
   }
@@ -648,7 +806,7 @@ p {
   }
   .term-options label {
     flex: 1;
-    min-height: 44px;
+    min-height: 40px;
   }
 }
 @media (max-width: 650px) {

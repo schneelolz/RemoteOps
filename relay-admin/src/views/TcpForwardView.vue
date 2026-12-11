@@ -1,7 +1,15 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
-import { Plus, Trash2, RefreshCw, Save } from "@lucide/vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
+import {
+  Plus,
+  Trash2,
+  RefreshCw,
+  Save,
+  ChevronDown,
+  MessageSquare,
+} from "@lucide/vue";
 import { apiFetch, randomUuid } from "../services/core.js";
+import { state } from "../services/store.js";
 
 interface Rule {
   id: string;
@@ -22,6 +30,29 @@ const saving = ref(false);
 const loaded = ref(false);
 const error = ref("");
 const message = ref("");
+const contactExpanded = ref(false);
+const savedFingerprint = ref("");
+
+function snapshotFingerprint() {
+  return JSON.stringify({ contact: contact.value, rules: rules.value });
+}
+
+const isDirty = computed(
+  () => loaded.value && snapshotFingerprint() !== savedFingerprint.value,
+);
+
+const isContactOpen = computed(
+  () => contactExpanded.value || !contact.value.trim(),
+);
+
+watch(isDirty, (dirty) => {
+  if (dirty) state.unsavedViews.add("tcp-forward");
+  else state.unsavedViews.delete("tcp-forward");
+});
+
+onBeforeUnmount(() => {
+  state.unsavedViews.delete("tcp-forward");
+});
 
 async function load() {
   if (loading.value || saving.value) return;
@@ -34,6 +65,7 @@ async function load() {
     revision.value = data.revision;
     updatedAt.value = data.updated_at;
     loaded.value = true;
+    savedFingerprint.value = snapshotFingerprint();
   } catch (cause) {
     error.value =
       cause instanceof Error ? cause.message : "策略读取失败，请重试";
@@ -90,6 +122,7 @@ async function save() {
     revision.value = result.revision;
     updatedAt.value = result.updated_at;
     rules.value = structuredClone(result.rules);
+    savedFingerprint.value = snapshotFingerprint();
     message.value =
       "策略已生效。撤销或到期的目标转发会关闭，其余会话继续运行。";
   } catch (cause) {
@@ -128,159 +161,206 @@ onMounted(load);
       <div>
         <h1 class="page-title" tabindex="-1">TCP 转发策略</h1>
         <p class="page-desc">
-          批准现场可访问的固定目标。保存后即时生效，修改策略无需重启中继。
+          批准现场可访问的固定目标，保存后即时生效且无需重启中继。
         </p>
       </div>
       <div class="page-header-actions">
+        <span v-if="isDirty" class="badge badge-degraded">有未保存修改</span>
         <button
-          class="btn btn-secondary"
+          class="btn btn-secondary btn-sm"
           :disabled="loading || saving"
           @click="load"
         >
-          <RefreshCw :size="15" aria-hidden="true" />
-          <span>{{ loading ? "读取中…" : "重新读取并替换草稿" }}</span>
+          <RefreshCw :size="14" aria-hidden="true" />
+          <span>{{ loading ? "读取中…" : "重新读取" }}</span>
         </button>
       </div>
     </header>
 
-    <p v-if="loading" class="mcp-note" role="status">正在读取已批准目标…</p>
+    <p v-if="loading && !loaded" class="mcp-note" role="status">
+      正在读取已批准目标…
+    </p>
 
-    <form v-if="loaded" class="card policy-form" @submit.prevent="save">
-      <div class="card-header-row">
-        <div class="policy-meta">
-          <span class="tag">修订 #{{ revision }}</span>
-          <span v-if="updatedAt">
-            · {{ new Date(updatedAt).toLocaleString("zh-CN") }}
-          </span>
-        </div>
-        <span class="badge badge-info">{{ rules.length }} 条规则</span>
-      </div>
-
-      <div class="input-group">
-        <label class="input-label" for="tcp-approval-contact"
-          >申请联系说明</label
-        >
-        <textarea
-          id="tcp-approval-contact"
-          v-model="contact"
-          class="input"
-          rows="2"
-          maxlength="1024"
-          placeholder="例如：请联系运维值班群或提交工单申请目标放行"
-          required
-        />
-        <p class="policy-help">
-          控制端被拒绝时会收到此说明，以及目标、端口、用途、现场和安装身份等申请字段。
-        </p>
-      </div>
-
-      <div v-if="rules.length === 0" class="policy-empty" role="status">
-        当前没有已批准目标，所有新 TCP
-        转发都会被拒绝。点击下方“添加目标规则”后保存即可批准访问。
-      </div>
-
-      <fieldset
-        v-for="(rule, index) in rules"
-        :key="rule.id"
-        class="policy-rule"
-        :disabled="saving"
+    <form v-if="loaded" class="policy-stack" @submit.prevent="save">
+      <section
+        class="card collapsible-card"
+        :class="{ 'is-open': isContactOpen }"
       >
-        <div class="policy-rule-header">
-          <span class="policy-rule-title">目标规则 {{ index + 1 }}</span>
-          <button
-            type="button"
-            class="btn btn-ghost btn-sm policy-remove-btn"
-            @click="rules.splice(index, 1)"
-          >
-            <Trash2 :size="14" aria-hidden="true" />
-            <span>移除</span>
-          </button>
-        </div>
-        <div class="policy-grid">
-          <label class="policy-field">
-            <span class="input-label">目标主机或网段</span>
-            <input
-              v-model="rule.host"
-              class="input font-mono"
-              required
-              maxlength="253"
-              placeholder="192.168.10.254 或 192.168.10.0/24"
-            />
-          </label>
-          <label class="policy-field">
-            <span class="input-label">目标端口</span>
-            <input
-              v-model.number="rule.port"
-              class="input font-mono"
-              type="number"
-              required
-              min="1"
-              max="65535"
-            />
-          </label>
-          <label class="policy-field">
-            <span class="input-label">现场 Agent 身份</span>
-            <input
-              v-model="rule.agent_id"
-              class="input font-mono"
-              placeholder="留空表示所有已授权现场"
-            />
-          </label>
-          <label class="policy-field">
-            <span class="input-label">MCP 安装身份</span>
-            <input
-              v-model="rule.installation_id"
-              class="input font-mono"
-              placeholder="留空表示所有已授权安装"
-            />
-          </label>
-          <label class="policy-field">
-            <span class="input-label">用途</span>
-            <input
-              v-model="rule.purpose"
-              class="input"
-              required
-              maxlength="1024"
-              placeholder="说明批准本目标的业务或排障用途"
-            />
-          </label>
-          <label class="policy-field">
-            <span class="input-label">到期时间</span>
-            <input
-              class="input"
-              type="datetime-local"
-              :value="dateValue(rule.expires_at)"
-              @change="changeDate(rule, $event)"
-            />
-            <span class="policy-help">留空表示长期有效</span>
-          </label>
-        </div>
-      </fieldset>
-
-      <div class="policy-footer">
-        <div class="policy-footer-left">
-          <button
-            type="button"
-            class="btn btn-secondary"
-            :disabled="saving || rules.length >= 256"
-            @click="add"
-          >
-            <Plus :size="16" aria-hidden="true" />
-            <span>添加目标规则</span>
-          </button>
-          <p class="policy-help">
-            移除规则或缩小范围后，失去授权的监听和连接会关闭。回环监听、会话审批及资源上限同时生效。
-          </p>
-        </div>
         <button
-          type="submit"
-          class="btn btn-primary"
-          :disabled="saving || loading"
+          type="button"
+          class="collapsible-header"
+          :aria-expanded="isContactOpen"
+          aria-controls="tcp-contact-panel"
+          @click="contactExpanded = !contactExpanded"
         >
-          <Save :size="16" aria-hidden="true" />
-          <span>{{ saving ? "保存中…" : "保存并立即生效" }}</span>
+          <div class="collapsible-header-main">
+            <span class="compact-policy-title">
+              <MessageSquare :size="16" aria-hidden="true" />
+              <span>申请联系说明</span>
+            </span>
+            <span v-if="!isContactOpen" class="summary-chip">
+              <strong>{{ contact }}</strong>
+            </span>
+          </div>
+          <span class="collapsible-toggle-label">
+            <span>{{ isContactOpen ? "收起说明" : "编辑说明" }}</span>
+            <ChevronDown
+              :size="16"
+              class="collapsible-chevron"
+              aria-hidden="true"
+            />
+          </span>
         </button>
-      </div>
+
+        <div
+          v-show="isContactOpen"
+          id="tcp-contact-panel"
+          class="collapsible-body"
+        >
+          <div class="input-group">
+            <label class="sr-only" for="tcp-approval-contact"
+              >申请联系说明</label
+            >
+            <textarea
+              id="tcp-approval-contact"
+              v-model="contact"
+              class="input"
+              rows="2"
+              maxlength="1024"
+              placeholder="例如：请联系运维值班群或提交工单申请目标放行"
+              required
+            />
+            <p class="policy-help">
+              控制端被拒绝时会收到此说明，以及目标、端口、用途、现场和安装身份等申请字段。
+            </p>
+          </div>
+        </div>
+      </section>
+
+      <section class="card policy-form">
+        <div class="card-header-row">
+          <div class="policy-meta">
+            <h2 class="section-title">已批准目标规则</h2>
+            <span class="tag">修订 #{{ revision }}</span>
+            <span v-if="updatedAt">
+              · {{ new Date(updatedAt).toLocaleString("zh-CN") }}
+            </span>
+          </div>
+          <div class="action-row">
+            <span class="badge badge-info">{{ rules.length }} 条规则</span>
+            <button
+              type="button"
+              class="btn btn-secondary btn-sm"
+              :disabled="saving || rules.length >= 256"
+              @click="add"
+            >
+              <Plus :size="14" aria-hidden="true" />
+              <span>添加目标规则</span>
+            </button>
+          </div>
+        </div>
+
+        <div v-if="rules.length === 0" class="policy-empty" role="status">
+          当前没有已批准目标，所有新 TCP
+          转发都会被拒绝。点击右上角“添加目标规则”后保存即可批准访问。
+        </div>
+
+        <fieldset
+          v-for="(rule, index) in rules"
+          :key="rule.id"
+          class="policy-rule"
+          :disabled="saving"
+        >
+          <div class="policy-rule-header">
+            <span class="policy-rule-title">
+              规则 #{{ index + 1 }}
+              <span v-if="rule.host" class="font-mono policy-rule-endpoint">
+                · {{ rule.host }}:{{ rule.port }}
+              </span>
+            </span>
+            <button
+              type="button"
+              class="btn btn-ghost btn-sm policy-remove-btn"
+              @click="rules.splice(index, 1)"
+            >
+              <Trash2 :size="14" aria-hidden="true" />
+              <span>移除</span>
+            </button>
+          </div>
+          <div class="policy-grid">
+            <label class="policy-field">
+              <span class="input-label">目标主机或网段</span>
+              <input
+                v-model="rule.host"
+                class="input font-mono"
+                required
+                maxlength="253"
+                placeholder="192.168.10.254 或 192.168.10.0/24"
+              />
+            </label>
+            <label class="policy-field">
+              <span class="input-label">目标端口</span>
+              <input
+                v-model.number="rule.port"
+                class="input font-mono"
+                type="number"
+                required
+                min="1"
+                max="65535"
+              />
+            </label>
+            <label class="policy-field">
+              <span class="input-label">用途</span>
+              <input
+                v-model="rule.purpose"
+                class="input"
+                required
+                maxlength="1024"
+                placeholder="业务或排障用途"
+              />
+            </label>
+            <label class="policy-field">
+              <span class="input-label">现场 Agent 身份</span>
+              <input
+                v-model="rule.agent_id"
+                class="input font-mono"
+                placeholder="留空表示所有已授权现场"
+              />
+            </label>
+            <label class="policy-field">
+              <span class="input-label">MCP 安装身份</span>
+              <input
+                v-model="rule.installation_id"
+                class="input font-mono"
+                placeholder="留空表示所有已授权安装"
+              />
+            </label>
+            <label class="policy-field">
+              <span class="input-label">到期时间（留空长期有效）</span>
+              <input
+                class="input"
+                type="datetime-local"
+                :value="dateValue(rule.expires_at)"
+                @change="changeDate(rule, $event)"
+              />
+            </label>
+          </div>
+        </fieldset>
+
+        <div class="policy-footer">
+          <p class="policy-help">
+            移除规则或缩小范围后，失去授权的监听和连接会立即关闭。回环监听、会话审批及资源上限同时生效。
+          </p>
+          <button
+            type="submit"
+            class="btn btn-primary btn-sm"
+            :disabled="saving || loading"
+          >
+            <Save :size="15" aria-hidden="true" />
+            <span>{{ saving ? "保存中…" : "保存并立即生效" }}</span>
+          </button>
+        </div>
+      </section>
     </form>
 
     <p v-if="error" class="mcp-error" role="alert">{{ error }}</p>
@@ -291,13 +371,18 @@ onMounted(load);
 </template>
 
 <style scoped>
+.policy-stack {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
 .policy-form {
   display: grid;
-  gap: 18px;
+  gap: 12px;
 }
 .policy-rule {
   min-width: 0;
-  padding: 18px;
+  padding: 12px 14px;
   border: 1px solid var(--border-default);
   border-radius: var(--radius-md);
   background: var(--bg-card-subtle);
@@ -307,67 +392,78 @@ onMounted(load);
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  margin-bottom: 14px;
-  padding-bottom: 10px;
+  margin-bottom: 10px;
+  padding-bottom: 7px;
   border-bottom: 1px solid var(--border-subtle);
 }
 .policy-rule-title {
-  font-size: 15px;
+  font-size: 13.5px;
   font-weight: 600;
   color: var(--text-primary);
+}
+.policy-rule-endpoint {
+  font-weight: 400;
+  color: var(--text-secondary);
 }
 .policy-remove-btn {
   color: var(--status-danger-text);
 }
 .policy-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-  gap: 14px 16px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px 12px;
 }
 .policy-field {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 4px;
   min-width: 0;
+}
+.policy-field .input-label {
+  font-size: 12px;
+}
+.policy-field .input {
+  padding: 6px 10px;
+  font-size: 13px;
+  min-height: 34px;
 }
 .policy-help,
 .policy-meta {
   color: var(--text-secondary);
-  font-size: 13px;
-  line-height: 1.55;
+  font-size: 12.5px;
+  line-height: 1.5;
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
 }
 .policy-empty {
-  padding: 20px;
+  padding: 16px;
   border: 1px dashed var(--border-default);
   border-radius: var(--radius-md);
   color: var(--text-secondary);
   background: var(--bg-card-subtle);
-  line-height: 1.7;
+  font-size: 13px;
+  line-height: 1.6;
 }
 .policy-footer {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   flex-wrap: wrap;
-  padding-top: 12px;
+  padding-top: 10px;
   border-top: 1px solid var(--border-subtle);
-}
-.policy-footer-left {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 10px;
-  max-width: 680px;
 }
 .tcp-policy .input {
   width: 100%;
   min-width: 0;
   box-sizing: border-box;
+}
+@media (max-width: 1100px) {
+  .policy-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 @media (max-width: 720px) {
   .policy-grid {
@@ -375,7 +471,7 @@ onMounted(load);
   }
   .tcp-policy .page-header {
     align-items: stretch;
-    gap: 16px;
+    gap: 12px;
     flex-direction: column;
   }
 }
