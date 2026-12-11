@@ -14,3 +14,10 @@ remoteops-protocol = { path = "../remoteops-protocol" }
 
 [build-dependencies]
 cc = "1"
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

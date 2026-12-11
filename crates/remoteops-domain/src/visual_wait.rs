@@ -196,12 +196,12 @@ impl VisualWaitCondition {
                 case_sensitive,
             } => {
                 let found = observation.windows.iter().any(|window| {
-                    fingerprint.as_deref().is_some_and(|expected| {
+                    fingerprint.as_deref().is_none_or(|expected| {
                         equal(expected, &window.fingerprint, *case_sensitive)
-                    }) || title
+                    }) && title
                         .as_deref()
-                        .is_some_and(|expected| equal(expected, &window.title, *case_sensitive))
-                        || process_name.as_deref().is_some_and(|expected| {
+                        .is_none_or(|expected| equal(expected, &window.title, *case_sensitive))
+                        && process_name.as_deref().is_none_or(|expected| {
                             equal(expected, &window.process_name, *case_sensitive)
                         })
                 });
@@ -422,6 +422,13 @@ mod tests {
             VisualWaitCondition::parse(r#"{"kind":"window","title":"notes"}"#)
                 .unwrap()
                 .matches(&observation)
+        );
+        assert!(
+            !VisualWaitCondition::parse(
+                r#"{"kind":"window","title":"Notes","process_name":"other.exe"}"#
+            )
+            .unwrap()
+            .matches(&observation)
         );
         assert!(
             VisualWaitCondition::parse(r#"{"kind":"text","text":"完成"}"#)

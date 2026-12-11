@@ -1979,29 +1979,34 @@ impl RemoteOpsMcp {
             .ok_or_else(|| "未找到 session_id 对应的连接；请先调用 list_connections".to_owned())
     }
 
-    async fn control_mode_output(&self, session_id: SessionId) -> ControlModeOutput {
+    async fn query_settled_control_state(
+        &self,
+        session_id: SessionId,
+    ) -> Result<SessionControlState, ApplicationError> {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            match self.client.query_control_state(session_id).await {
-                Ok(state)
-                    if state.initialization_pending && tokio::time::Instant::now() < deadline =>
-                {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Ok(state) => return control_output(&state),
-                Err(error) => {
-                    return ControlModeOutput {
-                        session_id: session_id.to_string(),
-                        mode: "unsynced".into(),
-                        idle_timeout_seconds: None,
-                        message: format!("控制模式未同步：{error}"),
-                        source: None,
-                        revision: None,
-                        sync_status: "failed".into(),
-                        expires_at: None,
-                    };
-                }
+            let state = self.client.query_control_state(session_id).await?;
+            if state.initialization_pending && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                continue;
             }
+            return Ok(state);
+        }
+    }
+
+    async fn control_mode_output(&self, session_id: SessionId) -> ControlModeOutput {
+        match self.query_settled_control_state(session_id).await {
+            Ok(state) => control_output(&state),
+            Err(error) => ControlModeOutput {
+                session_id: session_id.to_string(),
+                mode: "unsynced".into(),
+                idle_timeout_seconds: None,
+                message: format!("控制模式未同步：{error}"),
+                source: None,
+                revision: None,
+                sync_status: "failed".into(),
+                expires_at: None,
+            },
         }
     }
     async fn elicit_confirmation(
@@ -2049,14 +2054,11 @@ impl RemoteOpsMcp {
             )
             .await
             .map_err(|error| elicitation_unavailable_error(&error.to_string()))?;
-        Ok(elicitation_accepted(&response.action)
-            && (!full_session
-                || response
-                    .content
-                    .as_ref()
-                    .and_then(|v| v.get("confirmed"))
-                    .and_then(serde_json::Value::as_bool)
-                    == Some(true)))
+        Ok(elicitation_confirmed(
+            &response.action,
+            response.content.as_ref(),
+            full_session,
+        ))
     }
 
     async fn confirm_large_transfer(
@@ -2184,8 +2186,7 @@ impl RemoteOpsMcp {
             return Err("当前 MCP 使用 readonly 模式，已拒绝修改操作".into());
         }
         let state = self
-            .client
-            .query_control_state(session_id)
+            .query_settled_control_state(session_id)
             .await
             .map_err(application_error)?;
         if let Some(authorization) = authorization_without_prompt(
@@ -2395,8 +2396,7 @@ impl RemoteOpsMcp {
             return Err("MCP 启动配置限制了会话权限，不能切换完全控制".into());
         }
         let expected = self
-            .client
-            .query_control_state(session_id)
+            .query_settled_control_state(session_id)
             .await
             .map_err(application_error)?;
         let mode = match input.mode {
@@ -4064,7 +4064,7 @@ impl RemoteOpsMcp {
             .client
             .close_connection(&session_id.to_string())
             .await
-            .map_err(application_error)?;
+            .map_err(application_error);
         self.shells
             .lock()
             .await
@@ -4073,7 +4073,7 @@ impl RemoteOpsMcp {
         self.report_current_control_modes().await;
         self.clear_cached_ssh_credentials_for_session(session_id)
             .await;
-        Ok(Json(action_output(session_id, result)))
+        result.map(|result| Json(action_output(session_id, result)))
     }
 
     /// 显式只读观察前后刷新同一目标，避免恢复后的能力继续停留在旧缓存。
@@ -5015,6 +5015,25 @@ mod visual_target_tests {
 
 fn elicitation_accepted(action: &ElicitationAction) -> bool {
     matches!(action, ElicitationAction::Accept)
+}
+
+fn elicitation_confirmed(
+    action: &ElicitationAction,
+    content: Option<&serde_json::Value>,
+    full_session: bool,
+) -> bool {
+    if !elicitation_accepted(action) {
+        return false;
+    }
+    match content {
+        None => !full_session,
+        Some(serde_json::Value::Object(map)) => match map.get("confirmed") {
+            Some(serde_json::Value::Bool(value)) => *value,
+            Some(_) => false,
+            None => !full_session,
+        },
+        Some(_) => false,
+    }
 }
 
 fn elicitation_unavailable_error(error: &str) -> String {
@@ -6037,6 +6056,111 @@ mod tests {
         assert!(elicitation_accepted(&ElicitationAction::Accept));
         assert!(!elicitation_accepted(&ElicitationAction::Decline));
         assert!(!elicitation_accepted(&ElicitationAction::Cancel));
+        // 单次确认允许 Codex 省略默认布尔表单值，但仍要求显式 Accept。
+        let empty = serde_json::json!({});
+        assert!(elicitation_confirmed(
+            &ElicitationAction::Accept,
+            None,
+            false
+        ));
+        assert!(elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&empty),
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Decline,
+            None,
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Cancel,
+            None,
+            false
+        ));
+    }
+
+    #[test]
+    fn one_time_confirmation_rejects_false_and_non_boolean_content() {
+        let declined = serde_json::json!({"confirmed": false});
+        let accepted = serde_json::json!({"confirmed": true});
+        let wrong_type = serde_json::json!({"confirmed": "true"});
+        let null_field = serde_json::json!({"confirmed": null});
+        let non_object = serde_json::json!(true);
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&declined),
+            false
+        ));
+        assert!(elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&accepted),
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&wrong_type),
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&null_field),
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&non_object),
+            false
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Decline,
+            Some(&accepted),
+            false
+        ));
+    }
+
+    #[test]
+    fn full_session_confirmation_requires_explicit_true_boolean() {
+        let declined = serde_json::json!({"confirmed": false});
+        let accepted = serde_json::json!({"confirmed": true});
+        let empty = serde_json::json!({});
+        let wrong_type = serde_json::json!({"confirmed": "true"});
+        let non_object = serde_json::json!(true);
+        assert!(elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&accepted),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            None,
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&empty),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&declined),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&wrong_type),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Accept,
+            Some(&non_object),
+            true
+        ));
+        assert!(!elicitation_confirmed(
+            &ElicitationAction::Decline,
+            Some(&accepted),
+            true
+        ));
     }
 
     #[test]

@@ -552,6 +552,100 @@ fn external_url_policy_allows_signed_https_and_rejects_credentials_or_fragments(
     }
 }
 
+#[test]
+fn external_addresses_reject_private_loopback_and_metadata_ranges() {
+    for address in [
+        "0.1.2.3",
+        "127.0.0.1",
+        "10.0.0.8",
+        "172.16.0.8",
+        "192.168.1.8",
+        "169.254.169.254",
+        "100.64.0.1",
+        "240.0.0.1",
+        "::1",
+        "::ffff:127.0.0.1",
+        "::ffff:169.254.169.254",
+        "::ffff:10.0.0.8",
+        "fc00::1",
+        "fd00:ec2::254",
+        "fe80::1",
+        "2001:db8::1",
+    ] {
+        assert!(
+            packages::is_blocked_external_ip(address.parse().unwrap()),
+            "{address}"
+        );
+    }
+    assert!(!packages::is_blocked_external_ip(
+        "93.184.216.34".parse().unwrap()
+    ));
+    assert!(!packages::is_blocked_external_ip(
+        "::ffff:93.184.216.34".parse().unwrap()
+    ));
+}
+
+#[test]
+fn external_addresses_reject_ipv6_transition_and_reserved_ranges() {
+    for address in [
+        "::",
+        "64:ff9b::127.0.0.1",
+        "64:ff9b::93.184.216.34",
+        "64:ff9b:1::1",
+        "::127.0.0.1",
+        "::93.184.216.34",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:93.184.216.34",
+        "100::1",
+        "fec0::1",
+        "feff::1",
+        "ff02::1",
+        "2002:7f00:1::1",
+        "2002:5db8:d822::1",
+        "2001::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+        "2001:2::1",
+        "2001:10::1",
+        "2001:1f::1",
+        "2001:20::1",
+        "2001:2f::1",
+        "3fff::1",
+        "3fff:0fff::1",
+    ] {
+        assert!(
+            packages::is_blocked_external_ip(address.parse().unwrap()),
+            "{address}"
+        );
+    }
+    for address in [
+        "2606:2800:220:1:248:1893:25c8:1946",
+        "2001:4860:4860::8888",
+        "::ffff:93.184.216.34",
+    ] {
+        assert!(
+            !packages::is_blocked_external_ip(address.parse().unwrap()),
+            "{address}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn external_import_rejects_bracketed_ipv6_loopback_and_mapped_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    let client = reqwest::Client::new();
+    for url in [
+        "https://[::1]/pkg.zip",
+        "https://[::ffff:127.0.0.1]/pkg.zip",
+        "https://[::ffff:169.254.169.254]/latest/meta-data",
+        "https://127.0.0.1/pkg.zip",
+    ] {
+        let error = packages::import_external_with_client(dir.path(), url, None, &client)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, "invalid_external_url", "{url}");
+    }
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 async fn actual_https_external_import_checks_signatures_expiry_hash_and_zip_without_retention() {
@@ -559,7 +653,7 @@ async fn actual_https_external_import_checks_signatures_expiry_hash_and_zip_with
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     let _ = rustls::crypto::ring::default_provider().install_default();
-    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let certified = rcgen::generate_simple_self_signed(vec!["example.com".into()]).unwrap();
     let certificate = certified.cert.der().clone();
     let tls = rustls::ServerConfig::builder()
         .with_no_client_auth()
@@ -571,10 +665,8 @@ async fn actual_https_external_import_checks_signatures_expiry_hash_and_zip_with
         .unwrap();
     let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let origin = format!(
-        "https://localhost:{}",
-        listener.local_addr().unwrap().port()
-    );
+    let local_addr = listener.local_addr().unwrap();
+    let origin = format!("https://example.com:{}", local_addr.port());
     let bytes = archive("tool.exe", b"not executed");
     let expected = format!("{:x}", Sha256::digest(&bytes));
     let server = tokio::spawn(async move {
@@ -610,6 +702,7 @@ async fn actual_https_external_import_checks_signatures_expiry_hash_and_zip_with
     });
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
+        .resolve("example.com", local_addr)
         .add_root_certificate(reqwest::Certificate::from_der(certificate.as_ref()).unwrap())
         .build()
         .unwrap();
@@ -771,6 +864,43 @@ async fn authorization_revoked_while_waiting_for_database_prevents_commit() {
     assert!(!center.snapshot().unwrap().enabled);
     assert_eq!(center.cached_catalog().revision, 0);
     assert!(events.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn authorization_revoked_while_waiting_for_import_semaphore_is_denied() {
+    use std::{
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
+
+    let root = tempfile::tempdir().unwrap();
+    let center = Arc::new(ToolCenter::open(root.path()).unwrap());
+    let permits = center.import_semaphore().acquire_many(2).await.unwrap();
+    let token = Arc::new(RwLock::new(true));
+    let authorization = Arc::clone(&token);
+    let active = Arc::clone(&center);
+    let operation = tokio::spawn(async move {
+        active
+            .execute_authorized(
+                "mcp:test",
+                request(
+                    0,
+                    ToolCenterCommand::FinishUpload {
+                        upload_id: "missing-upload".into(),
+                    },
+                ),
+                authorization,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert!(!operation.is_finished());
+    *token.write().unwrap() = false;
+    drop(permits);
+    assert_eq!(
+        operation.await.unwrap().error.unwrap().code,
+        "tool_management_denied"
+    );
 }
 
 #[tokio::test]

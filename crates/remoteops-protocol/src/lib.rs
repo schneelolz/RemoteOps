@@ -13,7 +13,7 @@ pub mod release;
 pub mod tcp_forward;
 mod tls;
 
-pub use codec::{FrameError, MAX_FRAME_SIZE, read_frame, write_frame};
+pub use codec::{FrameError, MAX_FRAME_SIZE, read_frame, read_frame_with_limit, write_frame};
 pub use credential::{
     BrowserCredentialContext, CredentialEncryptionContext, CredentialEncryptionError,
     CredentialEncryptionKeyPair, EncryptedCredentialPayload, open_browser_credential,

@@ -4,7 +4,7 @@ mod tcp;
 mod tools;
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     net::{IpAddr, SocketAddr},
     sync::Arc,
     time::{Duration as StdDuration, Instant},
@@ -38,7 +38,10 @@ pub(crate) struct AdminState {
     pub sessions: Arc<Mutex<HashMap<String, Instant>>>,
     pub secure_cookie: bool,
     login_attempts: Arc<Mutex<HashMap<(String, String), LoginAttempt>>>,
+    peer_login_failures: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
+    username_login_failures: Arc<Mutex<HashMap<String, VecDeque<Instant>>>>,
     pub(crate) enrollment_limits: Arc<Mutex<crate::enrollment::EnrollmentLimits>>,
+    pub(crate) portal_limits: Arc<crate::portal::PortalRateLimits>,
 }
 
 #[derive(Clone, Debug)]
@@ -49,6 +52,11 @@ struct LoginAttempt {
 }
 
 const MAX_LOGIN_ATTEMPTS: usize = 2_048;
+const MAX_PEER_LIMIT_BUCKETS: usize = 1_024;
+const MAX_PEER_LOGIN_FAILURES_PER_WINDOW: usize = 30;
+const MAX_USERNAME_LIMIT_BUCKETS: usize = 512;
+const USERNAME_LOGIN_WINDOW: StdDuration = StdDuration::from_mins(1);
+const MAX_USERNAME_LOGIN_FAILURES_PER_WINDOW: usize = 20;
 const LOGIN_ATTEMPT_TTL: StdDuration = StdDuration::from_mins(15);
 const MAX_USERNAME_BYTES: usize = 256;
 const MAX_PASSWORD_BYTES: usize = 1_024;
@@ -213,7 +221,10 @@ pub(crate) async fn serve(
         sessions: Arc::new(Mutex::new(HashMap::new())),
         secure_cookie,
         login_attempts: Arc::new(Mutex::new(HashMap::new())),
+        peer_login_failures: Arc::new(Mutex::new(HashMap::new())),
+        username_login_failures: Arc::new(Mutex::new(HashMap::new())),
         enrollment_limits: Arc::new(Mutex::new(crate::enrollment::EnrollmentLimits::default())),
+        portal_limits: Arc::new(crate::portal::PortalRateLimits::default()),
     };
     let app = Router::new()
         .route("/api/admin/login", post(login))
@@ -331,7 +342,8 @@ async fn login(
             }),
         ));
     }
-    let peer = peer.to_string();
+    // 端口是每次 TCP 连接随机分配的，限流只按真实来源 IP 统计。
+    let peer = peer.ip().to_string();
     if !login_allowed(&state, &peer, &request.username).await {
         state.relay.admin_auth_failure(&peer).await;
         return Err((
@@ -345,10 +357,11 @@ async fn login(
         .username
         .as_ref()
         .is_some_and(|username| constant_time_eq(request.username.as_bytes(), username.as_bytes()));
-    let password_valid = if state
-        .relay
-        .validate_admin_password(&request.password, &state.token)
-        .is_err()
+    let password_valid = if !username_valid
+        || state
+            .relay
+            .validate_admin_password(&request.password, &state.token)
+            .is_err()
     {
         false
     } else if state.relay.admin_password_configured().await {
@@ -667,45 +680,140 @@ fn request_source(headers: &HeaderMap) -> String {
     addresses.join(",")
 }
 
+fn normalize_peer_ip(peer: &str) -> String {
+    peer.parse::<SocketAddr>()
+        .map_or_else(|_| peer.to_owned(), |socket| socket.ip().to_string())
+}
+
 async fn login_allowed(state: &AdminState, peer: &str, username: &str) -> bool {
     let now = Instant::now();
-    let mut attempts = state.login_attempts.lock().await;
-    attempts.retain(|_, entry| now.duration_since(entry.last_seen) < LOGIN_ATTEMPT_TTL);
-    attempts
-        .get(&(peer.to_owned(), username.to_owned()))
-        .is_none_or(|entry| entry.blocked_until <= now)
+    let peer_ip = normalize_peer_ip(peer);
+    {
+        let mut peer_windows = state.peer_login_failures.lock().await;
+        peer_windows.retain(|_, timestamps| {
+            while timestamps
+                .front()
+                .is_some_and(|ts| now.duration_since(*ts) >= USERNAME_LOGIN_WINDOW)
+            {
+                let _ = timestamps.pop_front();
+            }
+            !timestamps.is_empty()
+        });
+        if peer_windows
+            .get(&peer_ip)
+            .is_some_and(|timestamps| timestamps.len() >= MAX_PEER_LOGIN_FAILURES_PER_WINDOW)
+        {
+            return false;
+        }
+    }
+    {
+        let mut attempts = state.login_attempts.lock().await;
+        attempts.retain(|_, entry| now.duration_since(entry.last_seen) < LOGIN_ATTEMPT_TTL);
+        if attempts
+            .get(&(peer_ip, username.to_owned()))
+            .is_some_and(|entry| entry.blocked_until > now)
+        {
+            return false;
+        }
+    }
+    let mut windows = state.username_login_failures.lock().await;
+    windows.retain(|_, timestamps| {
+        while timestamps
+            .front()
+            .is_some_and(|ts| now.duration_since(*ts) >= USERNAME_LOGIN_WINDOW)
+        {
+            let _ = timestamps.pop_front();
+        }
+        !timestamps.is_empty()
+    });
+    windows
+        .get(username)
+        .is_none_or(|timestamps| timestamps.len() < MAX_USERNAME_LOGIN_FAILURES_PER_WINDOW)
 }
 
 async fn record_login_failure(state: &AdminState, peer: &str, username: &str) {
     let now = Instant::now();
-    let mut attempts = state.login_attempts.lock().await;
-    attempts.retain(|_, entry| now.duration_since(entry.last_seen) < LOGIN_ATTEMPT_TTL);
-    if attempts.len() >= MAX_LOGIN_ATTEMPTS
-        && let Some(oldest) = attempts
+    let peer_ip = normalize_peer_ip(peer);
+    {
+        let mut peer_windows = state.peer_login_failures.lock().await;
+        peer_windows.retain(|_, timestamps| {
+            while timestamps
+                .front()
+                .is_some_and(|ts| now.duration_since(*ts) >= USERNAME_LOGIN_WINDOW)
+            {
+                let _ = timestamps.pop_front();
+            }
+            !timestamps.is_empty()
+        });
+        if !peer_windows.contains_key(&peer_ip)
+            && peer_windows.len() >= MAX_PEER_LIMIT_BUCKETS
+            && let Some(victim) = peer_windows
+                .iter()
+                .min_by_key(|(_, timestamps)| (timestamps.len(), timestamps.back().copied()))
+                .map(|(key, _)| key.clone())
+        {
+            peer_windows.remove(&victim);
+        }
+        peer_windows
+            .entry(peer_ip.clone())
+            .or_default()
+            .push_back(now);
+    }
+    {
+        let mut attempts = state.login_attempts.lock().await;
+        attempts.retain(|_, entry| now.duration_since(entry.last_seen) < LOGIN_ATTEMPT_TTL);
+        let key = (peer_ip, username.to_owned());
+        if !attempts.contains_key(&key)
+            && attempts.len() >= MAX_LOGIN_ATTEMPTS
+            && let Some(victim) = attempts
+                .iter()
+                .min_by_key(|(_, entry)| {
+                    (entry.blocked_until > now, entry.failures, entry.last_seen)
+                })
+                .map(|(k, _)| k.clone())
+        {
+            attempts.remove(&victim);
+        }
+        let entry = attempts.entry(key).or_insert(LoginAttempt {
+            failures: 0,
+            blocked_until: now,
+            last_seen: now,
+        });
+        entry.failures = entry.failures.saturating_add(1);
+        let delay = 2u64.saturating_pow(entry.failures.min(6));
+        entry.blocked_until = now + StdDuration::from_secs(delay.min(60));
+        entry.last_seen = now;
+    }
+    let mut windows = state.username_login_failures.lock().await;
+    windows.retain(|_, timestamps| {
+        while timestamps
+            .front()
+            .is_some_and(|ts| now.duration_since(*ts) >= USERNAME_LOGIN_WINDOW)
+        {
+            let _ = timestamps.pop_front();
+        }
+        !timestamps.is_empty()
+    });
+    if !windows.contains_key(username)
+        && windows.len() >= MAX_USERNAME_LIMIT_BUCKETS
+        && let Some(victim) = windows
             .iter()
-            .min_by_key(|(_, entry)| entry.last_seen)
+            .min_by_key(|(_, timestamps)| (timestamps.len(), timestamps.back().copied()))
             .map(|(key, _)| key.clone())
     {
-        attempts.remove(&oldest);
+        windows.remove(&victim);
     }
-    let key = (peer.to_owned(), username.to_owned());
-    let entry = attempts.entry(key).or_insert(LoginAttempt {
-        failures: 0,
-        blocked_until: now,
-        last_seen: now,
-    });
-    entry.failures = entry.failures.saturating_add(1);
-    let delay = 2u64.saturating_pow(entry.failures.min(6));
-    entry.blocked_until = now + StdDuration::from_secs(delay.min(60));
-    entry.last_seen = now;
+    let timestamps = windows.entry(username.to_owned()).or_default();
+    timestamps.push_back(now);
 }
 
 async fn clear_login_failures(state: &AdminState, peer: &str, username: &str) {
+    let peer_ip = normalize_peer_ip(peer);
     state
         .login_attempts
         .lock()
         .await
-        .remove(&(peer.to_owned(), username.to_owned()));
+        .remove(&(peer_ip, username.to_owned()));
 }
 
 fn cookie_value(headers: &HeaderMap, name: &str) -> Option<String> {
@@ -786,7 +894,10 @@ mod tests {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             secure_cookie: false,
             login_attempts: Arc::new(Mutex::new(HashMap::new())),
+            peer_login_failures: Arc::new(Mutex::new(HashMap::new())),
+            username_login_failures: Arc::new(Mutex::new(HashMap::new())),
             enrollment_limits: Arc::new(Mutex::new(crate::enrollment::EnrollmentLimits::default())),
+            portal_limits: Arc::new(crate::portal::PortalRateLimits::default()),
         }
     }
 
@@ -1303,9 +1414,22 @@ mod tests {
         let state = test_state();
         assert!(login_allowed(&state, "127.0.0.1:1", "admin").await);
         record_login_failure(&state, "127.0.0.1:1", "admin").await;
-        assert!(!login_allowed(&state, "127.0.0.1:1", "admin").await);
-        clear_login_failures(&state, "127.0.0.1:1", "admin").await;
-        assert!(login_allowed(&state, "127.0.0.1:1", "admin").await);
+        // 同一 IP 换临时源端口不能绕过限流。
+        assert!(!login_allowed(&state, "127.0.0.1:2", "admin").await);
+        // 异地少量失败不会锁死其他合法 IP。
+        assert!(login_allowed(&state, "198.51.100.10:4000", "admin").await);
+        clear_login_failures(&state, "127.0.0.1:3", "admin").await;
+        assert!(login_allowed(&state, "127.0.0.1:4", "admin").await);
+    }
+
+    #[tokio::test]
+    async fn login_limiter_throttles_distributed_brute_force_per_username() {
+        let state = test_state();
+        for index in 0..MAX_USERNAME_LOGIN_FAILURES_PER_WINDOW {
+            record_login_failure(&state, &format!("203.0.113.{index}"), "admin").await;
+        }
+        assert!(!login_allowed(&state, "198.51.100.99", "admin").await);
+        assert!(login_allowed(&state, "198.51.100.99", "other-admin").await);
     }
 
     #[tokio::test]
@@ -1316,6 +1440,21 @@ mod tests {
         }
         let attempts = state.login_attempts.lock().await;
         assert_eq!(attempts.len(), MAX_LOGIN_ATTEMPTS);
+    }
+
+    #[tokio::test]
+    async fn login_limiter_blocks_single_ip_random_username_flood_without_evicting_admin() {
+        let state = test_state();
+        for _ in 0..MAX_USERNAME_LOGIN_FAILURES_PER_WINDOW {
+            record_login_failure(&state, "203.0.113.10:1000", "admin").await;
+        }
+        assert!(!login_allowed(&state, "198.51.100.77:2000", "admin").await);
+        // 单 IP 用大量随机假用户名洪泛，既会触发纯 IP 限流，也不能把已被限流的 admin 挤出桶。
+        for index in 0..(MAX_USERNAME_LIMIT_BUCKETS + 32) {
+            record_login_failure(&state, "198.51.100.88:3000", &format!("fake-{index}")).await;
+        }
+        assert!(!login_allowed(&state, "198.51.100.88:3001", "brand-new-user").await);
+        assert!(!login_allowed(&state, "198.51.100.77:2001", "admin").await);
     }
 
     #[test]

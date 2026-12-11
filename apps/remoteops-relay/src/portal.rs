@@ -21,13 +21,53 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
-    sync::{Mutex, OnceLock},
+    sync::Mutex,
     time::{Duration, Instant},
 };
 use uuid::Uuid;
 
 type RateLimitEntries = HashMap<Option<IpAddr>, (Instant, u32)>;
 type ApiResult<T> = Result<Json<T>, (StatusCode, Json<ErrorBody>)>;
+
+/// 独立维护门户管理接口与门户业务接口的限流桶，避免外部流量耗尽管理配额。
+#[derive(Default)]
+pub(crate) struct PortalRateLimits {
+    admin: Mutex<RateLimitEntries>,
+    portal: Mutex<RateLimitEntries>,
+}
+
+impl PortalRateLimits {
+    fn check_bucket(
+        bucket: &Mutex<RateLimitEntries>,
+        peer: IpAddr,
+    ) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+        let now = Instant::now();
+        let mut entries = bucket.lock().map_err(|_| error(PortalError::Storage))?;
+        entries.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_mins(1));
+        if entries.len() >= 1024 && !entries.contains_key(&Some(peer)) {
+            return Err(limited());
+        }
+        if entries.get(&None).is_some_and(|(_, count)| *count >= 1024)
+            || entries
+                .get(&Some(peer))
+                .is_some_and(|(_, count)| *count >= 120)
+        {
+            return Err(limited());
+        }
+        for key in [None, Some(peer)] {
+            entries.entry(key).or_insert((now, 0)).1 += 1;
+        }
+        Ok(())
+    }
+
+    fn check_admin(&self, peer: IpAddr) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+        Self::check_bucket(&self.admin, peer)
+    }
+
+    fn check_portal(&self, peer: IpAddr) -> Result<(), (StatusCode, Json<ErrorBody>)> {
+        Self::check_bucket(&self.portal, peer)
+    }
+}
 
 #[derive(Serialize)]
 struct ErrorBody {
@@ -139,30 +179,6 @@ async fn require_admin(
         .map_err(|_| error(PortalError::Unauthorized))
 }
 
-// 只采用 TCP peer；不能由调用方通过 X-Forwarded-For 改变预算。
-fn rate_limit(peer: IpAddr) -> Result<(), (StatusCode, Json<ErrorBody>)> {
-    static LIMITS: OnceLock<Mutex<RateLimitEntries>> = OnceLock::new();
-    let now = Instant::now();
-    let mut entries = LIMITS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map_err(|_| error(PortalError::Storage))?;
-    entries.retain(|_, (start, _)| now.duration_since(*start) < Duration::from_mins(1));
-    if entries.len() >= 1024 && !entries.contains_key(&Some(peer)) {
-        return Err(limited());
-    }
-    if entries.get(&None).is_some_and(|(_, count)| *count >= 1024)
-        || entries
-            .get(&Some(peer))
-            .is_some_and(|(_, count)| *count >= 120)
-    {
-        return Err(limited());
-    }
-    for key in [None, Some(peer)] {
-        entries.entry(key).or_insert((now, 0)).1 += 1;
-    }
-    Ok(())
-}
 fn limited() -> (StatusCode, Json<ErrorBody>) {
     (
         StatusCode::TOO_MANY_REQUESTS,
@@ -180,7 +196,7 @@ async fn create_principal(
     request: Result<Json<CreatePrincipalRequest>, JsonRejection>,
 ) -> ApiResult<CreatedPrincipal> {
     require_admin(&state, &headers).await?;
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_admin(peer.ip())?;
     let Json(request) = request.map_err(invalid_json)?;
     state
         .relay
@@ -197,7 +213,7 @@ async fn admin_principal(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Principal> {
     require_admin(&state, &headers).await?;
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_admin(peer.ip())?;
     state
         .relay
         .portal_get_principal(id)
@@ -213,7 +229,7 @@ async fn admin_asset(
     Path(target_id): Path<String>,
 ) -> ApiResult<Asset> {
     require_admin(&state, &headers).await?;
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_admin(peer.ip())?;
     state
         .relay
         .portal_get_asset(&target_id)
@@ -230,7 +246,7 @@ async fn update_principal_assets(
     request: Result<Json<UpdatePrincipalAssetsRequest>, JsonRejection>,
 ) -> ApiResult<AdminOperation> {
     require_admin(&state, &headers).await?;
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_admin(peer.ip())?;
     // 只记录已验证的管理身份类型及实际 TCP peer，不接受正文自报操作者。
     let actor = format!("relay_admin@{}", peer.ip());
     let request = admin_payload(
@@ -257,7 +273,7 @@ async fn transfer_asset(
     request: Result<Json<TransferAssetRequest>, JsonRejection>,
 ) -> ApiResult<AdminOperation> {
     require_admin(&state, &headers).await?;
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_admin(peer.ip())?;
     let actor = format!("relay_admin@{}", peer.ip());
     let request = admin_payload(&state, &actor, "transfer_asset", &target_id, request).await?;
     state
@@ -294,7 +310,7 @@ async fn admin_operation(
     Path(id): Path<Uuid>,
 ) -> ApiResult<AdminOperation> {
     require_admin(&state, &headers).await?;
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_admin(peer.ip())?;
     state
         .relay
         .portal_admin_operation(id)
@@ -310,7 +326,7 @@ async fn admin_audit(
     query: Result<Query<PortalAuditQuery>, QueryRejection>,
 ) -> ApiResult<Vec<PortalAdminAuditEvent>> {
     require_admin(&state, &headers).await?;
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_admin(peer.ip())?;
     let Query(query) = query.map_err(|_| error(PortalError::InvalidInput))?;
     let limit = query.limit.unwrap_or(50);
     if !(1..=100).contains(&limit) {
@@ -330,7 +346,7 @@ async fn create_asset(
     request: Result<Json<CreateAssetRequest>, JsonRejection>,
 ) -> ApiResult<CreatedAsset> {
     require_admin(&state, &headers).await?;
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_admin(peer.ip())?;
     let Json(request) = request.map_err(invalid_json)?;
     state
         .relay
@@ -346,7 +362,7 @@ async fn revoke_principal(
     Path(id): Path<Uuid>,
 ) -> ApiResult<Vec<ConnectionSummary>> {
     require_admin(&state, &headers).await?;
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_admin(peer.ip())?;
     state
         .relay
         .portal_revoke_principal(id)
@@ -360,7 +376,7 @@ async fn status(
     headers: HeaderMap,
     Path(asset_id): Path<String>,
 ) -> ApiResult<serde_json::Value> {
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_portal(peer.ip())?;
     state
         .relay
         .portal_status(bearer(&headers)?, &asset_id)
@@ -374,7 +390,7 @@ async fn prepare_managed_enrollment(
     headers: HeaderMap,
     Path(asset_id): Path<String>,
 ) -> ApiResult<CreatedAsset> {
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_portal(peer.ip())?;
     let credential = bearer(&headers)?;
     let delegated = std::env::var("REMOTEOPS_PORTAL_MANAGED_PROVISION_PRINCIPAL")
         .ok()
@@ -394,7 +410,7 @@ async fn claim_transferred_enrollment(
     headers: HeaderMap,
     Path(target_id): Path<String>,
 ) -> ApiResult<CreatedAsset> {
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_portal(peer.ip())?;
     state
         .relay
         .portal_claim_transferred_enrollment(bearer(&headers)?, &target_id)
@@ -410,7 +426,7 @@ async fn issue(
     Path(asset_id): Path<String>,
     request: Result<Json<IssueInvitationRequest>, JsonRejection>,
 ) -> ApiResult<IssuedInvitation> {
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_portal(peer.ip())?;
     let Json(request) = request.map_err(invalid_json)?;
     state
         .relay
@@ -425,7 +441,7 @@ async fn revoke_invitation(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<InvitationSummary> {
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_portal(peer.ip())?;
     state
         .relay
         .portal_revoke_invitation(bearer(&headers)?, id)
@@ -439,7 +455,7 @@ async fn connection(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
 ) -> ApiResult<ConnectionSummary> {
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_portal(peer.ip())?;
     state
         .relay
         .portal_connection(bearer(&headers)?, id)
@@ -454,7 +470,7 @@ async fn close(
     Path(id): Path<Uuid>,
     request: Result<Json<CloseRequest>, JsonRejection>,
 ) -> ApiResult<ConnectionSummary> {
-    rate_limit(peer.ip())?;
+    state.portal_limits.check_portal(peer.ip())?;
     let Json(request) = request.map_err(invalid_json)?;
     state
         .relay
@@ -712,5 +728,17 @@ mod tests {
             .await;
         assert_eq!(status, 401);
         fixture.shutdown().await;
+    }
+
+    #[test]
+    fn portal_and_admin_rate_limit_buckets_are_isolated() {
+        let limits = PortalRateLimits::default();
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        for _ in 0..120 {
+            assert!(limits.check_portal(peer).is_ok());
+        }
+        assert!(limits.check_portal(peer).is_err());
+        // 门户业务桶耗尽后，同一来源的管理接口桶仍保持可用。
+        assert!(limits.check_admin(peer).is_ok());
     }
 }

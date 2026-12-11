@@ -3716,8 +3716,7 @@ fn sha256_file_with_control(
 fn apply_no_follow_flag(options: &mut StdOpenOptions) {
     use std::os::unix::fs::OpenOptionsExt;
 
-    const O_NOFOLLOW: i32 = 0x2_0000;
-    options.custom_flags(O_NOFOLLOW);
+    options.custom_flags(libc::O_NOFOLLOW);
 }
 
 #[cfg(windows)]

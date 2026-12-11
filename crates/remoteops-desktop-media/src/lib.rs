@@ -1,5 +1,7 @@
 //! Windows 桌面媒体对象只由创建它的工作线程驱动。
 #![cfg(windows)]
+// Native media handles and calls are validated at each safe wrapper boundary.
+#![allow(unsafe_code)]
 pub mod clipboard;
 pub mod minirtc;
 use std::{ffi::c_void, marker::PhantomData, ptr::NonNull, rc::Rc};
@@ -74,7 +76,9 @@ fn image_bytes(w: i32, h: i32) -> Option<usize> {
     if !(1..=MAX_WIDTH).contains(&w) || !(1..=MAX_HEIGHT).contains(&h) {
         return None;
     }
-    Some(w as usize * h as usize * 4)
+    let width = usize::try_from(w).ok()?;
+    let height = usize::try_from(h).ok()?;
+    width.checked_mul(height)?.checked_mul(4)
 }
 /// 专用线程上的 H.264 编码器。
 pub struct Encoder {
@@ -84,11 +88,16 @@ pub struct Encoder {
 }
 impl Encoder {
     /// 当前实际编码器是否来自硬件转换器枚举。
+    #[must_use]
     pub fn is_hardware(&self) -> bool {
         unsafe { ro_codec_hardware(self.handle.ptr()) != 0 }
     }
 
     /// 为传输画面建立低延迟编码器。
+    ///
+    /// # Errors
+    ///
+    /// 当尺寸无效或底层编码器初始化失败时返回错误。
     pub fn new(w: i32, h: i32, fps: i32, bitrate: i32) -> Result<Self, &'static str> {
         image_bytes(w, h).ok_or("编码尺寸无效")?;
         let handle = Handle::new(
@@ -102,6 +111,10 @@ impl Encoder {
         })
     }
     /// 编码紧密排列的 BGRA 图像，0 表示编码器暂未产生数据。
+    ///
+    /// # Errors
+    ///
+    /// 当输入缓冲大小不匹配、输出缓冲过长或底层编码失败时返回错误。
     pub fn encode(&mut self, bgra: &[u8], out: &mut [u8]) -> Result<usize, &'static str> {
         if image_bytes(self.width, self.height) != Some(bgra.len()) {
             return Err("BGRA 输入长度错误");
@@ -125,6 +138,10 @@ impl Encoder {
 pub struct Decoder(Handle);
 impl Decoder {
     /// 建立最高 1080p 的解码器。
+    ///
+    /// # Errors
+    ///
+    /// 当原生 H.264 解码器无法启动时返回带 HRESULT 的错误。
     pub fn new() -> Result<Self, String> {
         Ok(Self(
             Handle::new(
@@ -139,6 +156,10 @@ impl Decoder {
         ))
     }
     /// 返回完成解码的 BGRA 尺寸，或等待更多输入。
+    ///
+    /// # Errors
+    ///
+    /// 当输入码流或输出画布超限，或底层解码返回异常时返回错误。
     pub fn decode(
         &mut self,
         data: &[u8],
@@ -152,14 +173,17 @@ impl Decoder {
                 i32::try_from(data.len()).map_err(|_| "码流过大")?,
                 out.as_mut_ptr(),
                 i32::try_from(out.len()).map_err(|_| "画布过大")?,
-                &mut w,
-                &mut h,
+                &raw mut w,
+                &raw mut h,
             )
         };
         if n == 0 {
             return Ok(None);
         }
-        if n < 0 || image_bytes(w, h) != Some(n as usize) || n as usize > out.len() {
+        let Ok(bytes) = usize::try_from(n) else {
+            return Err("视频解码失败");
+        };
+        if image_bytes(w, h) != Some(bytes) || bytes > out.len() {
             return Err("视频解码失败");
         }
         Ok(Some((w, h)))
@@ -214,10 +238,18 @@ impl Host {
     }
 
     /// 在当前交互 Session 建立现场确认窗口。
+    ///
+    /// # Errors
+    ///
+    /// 当交互桌面不可用或原生采集组件初始化失败时返回错误原因。
     pub fn open() -> Result<Self, &'static str> {
         Self::from_native(unsafe { ro_host_new() })
     }
     /// 已配对的人工桌面从观察开始，键鼠模式由有效会话授权决定。
+    ///
+    /// # Errors
+    ///
+    /// 当交互桌面不可用或可选采集组件加载失败时返回错误原因。
     pub fn open_paired() -> Result<Self, &'static str> {
         let mut host = Self::from_native(unsafe { ro_host_new_paired() })?;
         if std::env::var_os("REMOTEOPS_CROSSDESK_CAPTURE").as_deref()
@@ -227,12 +259,16 @@ impl Host {
         }
         Ok(host)
     }
-    /// 在现场会话内校验并启用随包交付的 CrossDesk 采集组件。
+    /// 在现场会话内校验并启用随包交付的 `CrossDesk` 采集组件。
+    ///
+    /// # Errors
+    ///
+    /// 当构建未包含组件、文件校验不匹配或原生初始化失败时返回错误。
     pub fn select_crossdesk_capture(&mut self) -> Result<(), &'static str> {
-        let expected = option_env!("REMOTEOPS_CROSSDESK_CAPTURE_SHA256")
-            .ok_or("当前构建未包含 CrossDesk 采集组件")?;
         use sha2::{Digest, Sha256};
         use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+        let expected = option_env!("REMOTEOPS_CROSSDESK_CAPTURE_SHA256")
+            .ok_or("当前构建未包含 CrossDesk 采集组件")?;
         let path = std::env::current_exe()
             .map_err(|_| "无法定位 CrossDesk 采集组件")?
             .with_file_name("remoteops-crossdesk-native.dll");
@@ -257,6 +293,7 @@ impl Host {
         Ok(())
     }
     /// 返回本次共享是否绑定到 Agent 自身的 RDP 会话。
+    #[must_use]
     pub fn is_rdp(&self) -> bool {
         unsafe { ro_host_is_rdp(self.0.ptr()) != 0 }
     }
@@ -265,6 +302,7 @@ impl Host {
         unsafe { ro_host_poll(self.0.ptr()) }
     }
     /// 返回本地共享已停止的原因，供现场日志显示。
+    #[must_use]
     pub fn stop_reason(&self) -> &'static str {
         Self::reason(self.0.ptr())
     }
@@ -273,6 +311,10 @@ impl Host {
         unsafe { ro_host_request_input(self.0.ptr(), i32::from(enabled)) >= 0 }
     }
     /// 在本地授权范围内采集主屏；返回编码尺寸和主屏物理尺寸。
+    ///
+    /// # Errors
+    ///
+    /// 当采集缓冲超限或主屏采集失效时返回错误。
     pub fn capture(
         &mut self,
         img: &mut [u8],
@@ -287,10 +329,10 @@ impl Host {
                 i32::try_from(img.len()).map_err(|_| "采集缓冲过大")?,
                 mw,
                 mh,
-                &mut w,
-                &mut h,
-                &mut pw,
-                &mut ph,
+                &raw mut w,
+                &raw mut h,
+                &raw mut pw,
+                &raw mut ph,
             )
         };
         if n == 0 {
@@ -314,12 +356,20 @@ fn wide(s: &str) -> Vec<u16> {
 pub struct Viewer(Handle);
 impl Viewer {
     /// 先在新线程初始化 MTA，再创建可能隐式初始化 COM 的 Win32 控件。
+    ///
+    /// # Errors
+    ///
+    /// 当解码器或原生观看窗口创建失败时返回错误。
     pub fn with_decoder(title: &str) -> Result<(Self, Decoder), String> {
         let decoder = Decoder::new()?;
         let viewer = Self::open(title).map_err(|_| "无法创建 Windows 桌面观看窗口".to_owned())?;
         Ok((viewer, decoder))
     }
     /// 创建绑定目标标题的原生窗口。
+    ///
+    /// # Errors
+    ///
+    /// 当原生窗口创建失败时返回错误。
     pub fn open(title: &str) -> Result<Self, &'static str> {
         Ok(Self(Handle::new(
             unsafe { ro_view_new(wide(title).as_ptr()) },
@@ -327,9 +377,14 @@ impl Viewer {
         )?))
     }
     /// 返回窗口操作；窗口关闭时返回错误。
+    ///
+    /// # Errors
+    ///
+    /// 当桌面窗口已关闭或状态无效时返回错误。
     pub fn poll(&mut self) -> Result<Option<[i32; 4]>, &'static str> {
         let (mut k, mut a, mut b, mut c) = (0, 0, 0, 0);
-        match unsafe { ro_view_poll(self.0.ptr(), &mut k, &mut a, &mut b, &mut c) } {
+        match unsafe { ro_view_poll(self.0.ptr(), &raw mut k, &raw mut a, &raw mut b, &raw mut c) }
+        {
             0 => Ok(None),
             1 => Ok(Some([k, a, b, c])),
             _ => Err("桌面窗口已关闭"),
@@ -422,7 +477,7 @@ mod tests {
             (1920, 1080, 15, 6_000_000),
         ] {
             let mut encoder = Encoder::new(width, height, fps, bitrate).expect("切换编码档位");
-            let input = vec![128; width as usize * height as usize * 4];
+            let input = vec![128; image_bytes(width, height).expect("有效测试尺寸")];
             let mut received = false;
             for _ in 0..50 {
                 let n = encoder.encode(&input, &mut packet).expect("生成测试帧");
@@ -445,10 +500,10 @@ mod tests {
         let (w, h) = (320, 180);
         let mut encoder = Encoder::new(w, h, 15, 600_000).expect("创建 H.264 编码器");
         let mut decoder = Decoder::new().expect("创建 H.264 解码器");
-        let mut input = vec![0; w as usize * h as usize * 4];
+        let mut input = vec![0; image_bytes(w, h).expect("有效测试尺寸")];
         let mut packet = vec![0; 2 * 1024 * 1024];
         let mut pixels = vec![0; 1920 * 1080 * 4];
-        let mut decoded = 0;
+        let mut frame_count = 0;
         let mut samples = Vec::new();
         for index in 0..65 {
             let level = if index % 20 < 10 { 40 } else { 190 };
@@ -462,12 +517,12 @@ mod tests {
                     .expect("解码自有访问单元")
             {
                 assert_eq!(size, (w, h));
-                decoded += 1;
+                frame_count += 1;
                 samples.push(pixels[0]);
             }
             std::thread::sleep(std::time::Duration::from_millis(8));
         }
-        assert!(decoded >= 30, "只解出 {decoded} 帧");
+        assert!(frame_count >= 30, "只解出 {frame_count} 帧");
         assert!(
             samples.iter().any(|&n| n < 80) && samples.iter().any(|&n| n > 130),
             "亮度变化未到达解码端"

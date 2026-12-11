@@ -167,6 +167,10 @@ fn platform_prompt(
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     const SCRIPT: &str = r#"
 $ErrorActionPreference = 'Stop'
+# 通过无 BOM UTF-8 固定 PowerShell 与 Rust 进程之间的编码。
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8
+[Console]::OutputEncoding = $utf8
 $inputJson = [Console]::In.ReadToEnd() | ConvertFrom-Json
 Add-Type -AssemblyName System.Windows.Forms
 Add-Type -AssemblyName System.Drawing
@@ -259,6 +263,22 @@ $form.Add_Shown({
   $password.Focus()
   $password.Select()
 })
+$deadline = [DateTime]::UtcNow.AddSeconds([int]$inputJson.timeout_seconds)
+$watchdog = New-Object Windows.Forms.Timer
+$watchdog.Interval = 1000
+$watchdog.Add_Tick({
+  $parentGone = $false
+  if ($inputJson.parent_pid -gt 0) {
+    try { [void](Get-Process -Id ([int]$inputJson.parent_pid) -ErrorAction Stop) } catch { $parentGone = $true }
+  }
+  if ($parentGone -or [DateTime]::UtcNow -ge $deadline) {
+    $watchdog.Stop()
+    $form.DialogResult = [Windows.Forms.DialogResult]::Cancel
+    $form.Close()
+  }
+})
+$form.Add_FormClosed({ $watchdog.Stop(); $watchdog.Dispose() })
+$watchdog.Start()
 $result = $form.ShowDialog()
 if ($result -ne [Windows.Forms.DialogResult]::OK) {
   [Console]::Out.Write('{"action":"cancel","password":""}')
@@ -274,8 +294,16 @@ $password.Clear()
         "command_sha256": command_sha256,
         "language": language,
         "browser": browser,
+        "parent_pid": std::process::id(),
+        "timeout_seconds": 180,
     });
-    let mut child = Command::new("powershell.exe")
+    let powershell = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+    let mut child = Command::new(powershell)
         .args([
             "-NoLogo",
             "-NoProfile",
@@ -397,11 +425,17 @@ function run(argv) {
         "安全输入结果不是 UTF-8",
         "Credential response is not UTF-8",
     ))?);
-    let (action, password) = text
-        .split_once('\n')
-        .map_or((text.trim(), ""), |(action, password)| {
-            (action.trim(), password.trim_end())
-        });
+    let (action, password) =
+        text.split_once('\n')
+            .map_or((text.trim(), ""), |(action, password)| {
+                (
+                    action.trim(),
+                    password
+                        .strip_suffix("\r\n")
+                        .or_else(|| password.strip_suffix('\n'))
+                        .unwrap_or(password),
+                )
+            });
     let response = PlatformResponse {
         action: action.to_owned(),
         password: password.to_owned(),

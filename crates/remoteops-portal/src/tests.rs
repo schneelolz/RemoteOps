@@ -630,3 +630,86 @@ fn concurrent_identical_redemptions_return_one_connection() {
         "完全相同的请求恢复同一连接凭据"
     );
 }
+
+#[test]
+fn portal_issues_and_accepts_mixed_nine_char_alphanumeric_codes() {
+    let f = fixture();
+    let now = Utc::now();
+    for _ in 0..8 {
+        let invitation = issue(&f, now);
+        assert_eq!(invitation.code.len(), 9);
+        assert!(
+            invitation
+                .code
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b.is_ascii_uppercase() && b != b'I' && b != b'O'))
+        );
+        assert!(invitation.code.bytes().any(|b| b.is_ascii_digit()));
+        assert!(invitation.code.bytes().any(|b| b.is_ascii_uppercase()));
+        assert!(f.store.code_reserved(&invitation.code, now).unwrap());
+        let target = f.store.invitation_target(&invitation.code, now).unwrap();
+        assert_eq!(target.session_id, invitation.invitation.target.session_id);
+        let grouped_lower = format!(
+            "{}-{}-{}",
+            &invitation.code[..3],
+            &invitation.code[3..6],
+            &invitation.code[6..9]
+        )
+        .to_ascii_lowercase();
+        assert!(f.store.code_reserved(&grouped_lower, now).unwrap());
+    }
+    assert!(!f.store.code_reserved("ABCDEFGHI", now).unwrap());
+    assert!(matches!(
+        f.store.invitation_target("ABCDEFGHI", now),
+        Err(PortalError::Unauthorized)
+    ));
+}
+
+#[test]
+fn issue_replay_preserves_legacy_numeric_code_after_upgrade() {
+    let f = fixture();
+    let now = Utc::now();
+    let req = request();
+    let issued = f
+        .store
+        .issue(
+            f.principal.principal.principal_id,
+            "asset-a",
+            f.target,
+            req,
+            &[],
+            now,
+        )
+        .unwrap();
+    // 模拟升级前已写入数据库的旧 9 位纯数字邀请行（nonce=0 且 code_hash 为旧算法摘要）。
+    let legacy_code = f
+        .store
+        .legacy_numeric_code(issued.invitation.invitation_id, 0);
+    let legacy_hash = f
+        .store
+        .mac(b"remoteops-portal-code-index-v1\0", legacy_code.as_bytes());
+    f.store
+        .db()
+        .unwrap()
+        .execute(
+            "UPDATE portal_invitations SET nonce=0, code_hash=?1 WHERE id=?2",
+            params![
+                legacy_hash.as_slice(),
+                issued.invitation.invitation_id.to_string()
+            ],
+        )
+        .unwrap();
+    let replayed = f
+        .store
+        .issue(
+            f.principal.principal.principal_id,
+            "asset-a",
+            f.target,
+            req,
+            &[],
+            now,
+        )
+        .unwrap();
+    assert_eq!(replayed.code, legacy_code);
+    assert!(f.store.code_reserved(&legacy_code, now).unwrap());
+}

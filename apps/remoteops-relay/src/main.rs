@@ -23,6 +23,9 @@ use tracing_subscriber::EnvFilter;
 
 use crate::relay::Relay;
 
+const HEALTH_MAX_CONNECTIONS: usize = 32;
+const HEALTH_IO_TIMEOUT: time::Duration = time::Duration::from_secs(2);
+
 /// `RemoteOps` TLS 中继服务。
 #[derive(Debug, Parser)]
 #[command(version, about)]
@@ -264,7 +267,14 @@ async fn main() -> anyhow::Result<()> {
     loop {
         tokio::select! {
             result = listener.accept() => {
-                let (stream, peer) = result?;
+                let (stream, peer) = match result {
+                    Ok(connection) => connection,
+                    Err(error) => {
+                        error!(%error, "Relay 接受连接失败");
+                        time::sleep(time::Duration::from_millis(100)).await;
+                        continue;
+                    }
+                };
                 let relay = relay.clone();
                 let tls = tls.clone();
                 let Ok(connection_slot) = connection_slots.clone().try_acquire_owned() else {
@@ -372,18 +382,28 @@ fn ensure_certificate(
 }
 
 async fn health_server(listener: TcpListener) {
+    let slots = Arc::new(Semaphore::new(HEALTH_MAX_CONNECTIONS));
     loop {
-        let Ok((mut stream, _peer)) = listener.accept().await else {
+        let (mut stream, _peer) = match listener.accept().await {
+            Ok(connection) => connection,
+            Err(error) => {
+                warn!(%error, "Relay 健康检查服务接受连接失败");
+                time::sleep(time::Duration::from_millis(50)).await;
+                continue;
+            }
+        };
+        let Ok(slot) = slots.clone().try_acquire_owned() else {
             continue;
         };
         tokio::spawn(async move {
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let _slot = slot;
             let mut request = [0_u8; 1024];
-            let _ = stream.read(&mut request).await;
+            let _ = time::timeout(HEALTH_IO_TIMEOUT, stream.read(&mut request)).await;
             let response =
                 b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok";
-            let _ = stream.write_all(response).await;
-            let _ = stream.shutdown().await;
+            let _ = time::timeout(HEALTH_IO_TIMEOUT, stream.write_all(response)).await;
+            let _ = time::timeout(HEALTH_IO_TIMEOUT, stream.shutdown()).await;
         });
     }
 }

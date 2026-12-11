@@ -51,6 +51,7 @@ pub(super) struct Manager {
     client: RelayClient,
     state: StdMutex<State>,
     output: mpsc::Sender<Frame>,
+    control_output: mpsc::UnboundedSender<Frame>,
     rate: Arc<TcpForwardBudget>,
     tasks: StdMutex<Vec<JoinHandle<()>>>,
 }
@@ -99,17 +100,25 @@ impl Manager {
     pub(super) fn new(client: RelayClient) -> Arc<Self> {
         let mut events = client.subscribe_tcp_events();
         let (output, mut receiver) = mpsc::channel(32);
+        let (control_output, mut control_receiver) = mpsc::unbounded_channel();
         let manager = Arc::new(Self {
             client: client.clone(),
             state: StdMutex::default(),
             output,
+            control_output,
             rate: Arc::default(),
             tasks: StdMutex::default(),
         });
         let weak = Arc::downgrade(&manager);
         let writer = client.clone();
         let send_task = tokio::spawn(async move {
-            while let Some(frame) = receiver.recv().await {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    Some(frame) = control_receiver.recv() => frame,
+                    Some(frame) = receiver.recv() => frame,
+                    else => break,
+                };
                 let id = frame.forward_id();
                 if writer.send_tcp_frame(frame).await.is_err()
                     && let Some(manager) = weak.upgrade()
@@ -207,7 +216,7 @@ impl Manager {
         while state.closed.len() > 32 {
             state.closed.pop_front();
         }
-        let _ = self.output.try_send(Frame::Stop {
+        let _ = self.control_output.send(Frame::Stop {
             forward_id: id,
             reason: reason.into(),
         });
@@ -289,7 +298,7 @@ impl Manager {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if state.active.len() >= tcp::MAX_FORWARDS {
-                let _ = self.output.try_send(Frame::Stop {
+                let _ = self.control_output.send(Frame::Stop {
                     forward_id: id,
                     reason: "MCP 并发创建达到活动转发上限".into(),
                 });

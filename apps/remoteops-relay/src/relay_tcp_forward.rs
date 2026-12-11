@@ -333,10 +333,18 @@ impl Relay {
         let Some(bindings) = state.session_bindings.get(&forward.session_id) else {
             return false;
         };
-        if bindings.permission_mode_for(controller.kind) == PermissionMode::ReadOnly {
+        let Some(slot) =
+            bindings.slot_for_controller(forward.controller_id, forward.controller_generation)
+        else {
+            return false;
+        };
+        if bindings.permission_mode_for_slot(slot) == PermissionMode::ReadOnly {
             return false;
         }
-        let Some(current) = bindings.ai.as_ref().and_then(|b| b.control_state.as_ref()) else {
+        let Some(current) = bindings
+            .get_slot(slot)
+            .and_then(|b| b.control_state.as_ref())
+        else {
             return false;
         };
         if current.initialization_pending

@@ -19,7 +19,7 @@ use remoteops_protocol::{
 use std::{
     collections::{BTreeMap, BTreeSet},
     io::Write as _,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc,
     thread::JoinHandle,
     time::{Duration, Instant},
@@ -107,6 +107,39 @@ fn target_ui_language(language: NativeLanguage) -> remoteops_domain::TargetUiLan
 
 fn safe(text: &str) -> String {
     remoteops_agent::redact_diagnostic(text)
+}
+
+/// 仅在非显式配置且便携配置文件尚未存在时允许回退写入用户目录，避免只读便携文件在下次启动时遮蔽已保存配置。
+fn should_allow_portable_fallback(path: &Path, portable: &Path, explicit_config: bool) -> bool {
+    !(explicit_config || path == portable && portable.is_file())
+}
+
+/// 按产品规则保存配置文件；已有只读便携文件时拒绝静默回退到不会被优先加载的用户目录。
+fn save_config_for_product(
+    config: &AgentConfig,
+    profile: &ProductProfile,
+    path: &Path,
+    explicit_config: bool,
+) -> Result<PathBuf, String> {
+    let portable = if profile.legacy_remoteops_paths {
+        remoteops_agent::default_agent_config_path()
+    } else {
+        profile.paths().portable_config
+    };
+    let existing_portable = !explicit_config && path == portable && portable.is_file();
+    let allow_fallback = should_allow_portable_fallback(path, &portable, explicit_config);
+    config
+        .save_for_product(profile, path, allow_fallback)
+        .map_err(|error| {
+            if existing_portable {
+                safe(&format!(
+                    "便携配置文件 {} 已存在且无法写入（可能为只读或缺少写权限）；已拒绝回退写入用户目录以免下次启动被便携配置遮蔽：{error}",
+                    path.display()
+                ))
+            } else {
+                safe(&error.to_string())
+            }
+        })
 }
 
 impl RuntimeHost {
@@ -259,9 +292,12 @@ impl RuntimeHost {
                     )
                     .and_then(AgentConfig::normalize_and_validate)
                     .map_err(|e| safe(&e.to_string()))?;
-                let saved = updated
-                    .save_for_product(&self.profile, &self.config_path, !self.explicit_config)
-                    .map_err(|e| safe(&e.to_string()))?;
+                let saved = save_config_for_product(
+                    &updated,
+                    &self.profile,
+                    &self.config_path,
+                    self.explicit_config,
+                )?;
                 self.config = updated;
                 self.config_path = saved;
                 state.config_path = self.config_path.display().to_string();
@@ -321,11 +357,15 @@ impl RuntimeHost {
             ProductAction::SaveDefaultControl { full } => {
                 let mut updated = self.config.clone();
                 updated.default_full_control = full;
-                let saved = updated
-                    .save_for_product(&self.profile, &self.config_path, false)
-                    .map_err(|e| safe(&e.to_string()))?;
+                let saved = save_config_for_product(
+                    &updated,
+                    &self.profile,
+                    &self.config_path,
+                    self.explicit_config,
+                )?;
                 self.config = updated;
                 self.config_path = saved;
+                state.config_path = self.config_path.display().to_string();
                 self.permission.set_default_full_control(full);
                 state.default_full = full;
                 state.control_error = None;
@@ -382,14 +422,18 @@ impl RuntimeHost {
                 .clone(),
         );
         if persist {
-            match config.save_for_product(&self.profile, &self.config_path, !self.explicit_config) {
+            match save_config_for_product(
+                &config,
+                &self.profile,
+                &self.config_path,
+                self.explicit_config,
+            ) {
                 Ok(path) => {
                     self.config_path = path;
                     state.config_path = self.config_path.display().to_string();
                     self.config = config.clone();
                 }
                 Err(error) => {
-                    let error = safe(&error.to_string());
                     if let Some(prompt) = state.tls.as_mut() {
                         prompt.error = Some(error.clone());
                     }
@@ -2846,5 +2890,26 @@ mod tests {
         assert_eq!(restored.server_name, accepted.server_name);
         assert!(host.pending_trust.is_none());
         assert!(state.tls.is_none());
+    }
+
+    #[test]
+    fn save_default_control_updates_snapshot_config_path() {
+        let directory = tempfile::tempdir().unwrap();
+        let (mut host, mut state) = isolated_host(directory.path());
+        state.config_path.clear();
+        host.action(ProductAction::SaveDefaultControl { full: true }, &mut state)
+            .unwrap();
+        assert!(state.default_full);
+        assert_eq!(state.config_path, host.config_path.display().to_string());
+    }
+
+    #[test]
+    fn existing_portable_config_disables_user_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let portable = directory.path().join("agent-config.json");
+        assert!(should_allow_portable_fallback(&portable, &portable, false));
+        assert!(!should_allow_portable_fallback(&portable, &portable, true));
+        std::fs::write(&portable, b"{}").unwrap();
+        assert!(!should_allow_portable_fallback(&portable, &portable, false));
     }
 }

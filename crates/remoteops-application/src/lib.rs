@@ -1431,8 +1431,8 @@ impl RelayClient {
             let core = self.inner.core.lock().await;
             core.resolve_target(target)?
         };
-        let result = self
-            .execute(
+        let pending = self
+            .start_execute(
                 &session_id.to_string(),
                 EventSource::Human,
                 RemoteOperation::CloseConnection,
@@ -1441,8 +1441,42 @@ impl RelayClient {
                 None,
             )
             .await?;
-        self.release_session_request(session_id).await?;
-        Ok(result)
+        let request_id = pending.request_id;
+        match pending.wait().await {
+            Ok(result) => {
+                self.release_session_request(session_id).await?;
+                Ok(result)
+            }
+            Err(
+                error @ (ApplicationError::Remote { .. }
+                | ApplicationError::OperationTimedOut { .. }
+                | ApplicationError::Timeout),
+            ) => match self.release_session_request(session_id).await {
+                Ok(()) => {
+                    let summary = match &error {
+                        ApplicationError::Remote { code, .. } if code == "agent_offline" => {
+                            "Agent 当前离线，Relay 已释放会话".to_owned()
+                        }
+                        _ => format!("Agent 未确认关闭（{error}），Relay 已释放会话"),
+                    };
+                    Ok(OperationResult {
+                        response: RemoteResponse {
+                            request_id,
+                            session_id,
+                            exit_code: Some(0),
+                            summary,
+                            error_code: None,
+                            payload_base64: None,
+                            sha256: None,
+                            details: None,
+                        },
+                    })
+                }
+                Err(_) => Err(error),
+            },
+            // Relay 传输断开或通道关闭时直接返回错误，不再等待 20 秒释放超时。
+            Err(error) => Err(error),
+        }
     }
 
     /// 仅解除发起方的临时配对，保留其他角色的终端和串口。
@@ -4417,6 +4451,108 @@ mod tests {
         .await;
         assert!(other.wait().await.is_ok(), "其他会话仍能正常完成");
         assert!(inner.pending.lock().is_empty());
+    }
+
+    #[tokio::test]
+    async fn close_succeeds_with_offline_summary_when_agent_is_offline_and_relay_releases() {
+        let inner = transport_test_inner();
+        let session_id = SessionId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(session_id, ConnectionState::Offline));
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        *inner.transport.lock().await = Some(ActiveTransport {
+            tcp_sender: mpsc::channel(32).0,
+            generation: 1,
+            sender,
+        });
+        let client = RelayClient {
+            inner: inner.clone(),
+        };
+        let closing =
+            tokio::spawn(async move { client.close_connection(&session_id.to_string()).await });
+        let WireMessage::RemoteRequest(request) = receiver.recv().await.unwrap() else {
+            panic!("应先请求结束 Agent 资源")
+        };
+        assert_eq!(request.operation, RemoteOperation::CloseConnection);
+        handle_wire_message(
+            &inner,
+            WireMessage::Error {
+                code: "agent_offline".to_owned(),
+                message: "目标 Agent 当前离线".to_owned(),
+                request_id: Some(request.request_id),
+            },
+        )
+        .await;
+        let WireMessage::ReleaseSessionRequest(release) = receiver.recv().await.unwrap() else {
+            panic!("Agent 离线后应继续请求 Relay 释放会话")
+        };
+        assert_eq!(release.session_id, session_id);
+        handle_wire_message(
+            &inner,
+            WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: release.request_id,
+                session_id,
+                released: true,
+                error: None,
+            }),
+        )
+        .await;
+        let result = closing
+            .await
+            .unwrap()
+            .expect("Agent 离线但 Relay 已释放时应返回成功结果");
+        assert_eq!(result.response.request_id, request.request_id);
+        assert_eq!(result.response.session_id, session_id);
+        assert!(result.response.summary.contains("离线"));
+        assert!(result.response.summary.contains("释放"));
+        assert!(inner.core.lock().await.get_connection(session_id).is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn close_does_not_wait_for_release_when_relay_transport_disconnects() {
+        let inner = transport_test_inner();
+        let session_id = SessionId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(session_id, ConnectionState::Online));
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        *inner.transport.lock().await = Some(ActiveTransport {
+            tcp_sender: mpsc::channel(32).0,
+            generation: 1,
+            sender,
+        });
+        let client = RelayClient {
+            inner: inner.clone(),
+        };
+        let started = Instant::now();
+        let closing =
+            tokio::spawn(async move { client.close_connection(&session_id.to_string()).await });
+        let WireMessage::RemoteRequest(request) = receiver.recv().await.unwrap() else {
+            panic!("应先请求结束 Agent 资源")
+        };
+        assert_eq!(request.operation, RemoteOperation::CloseConnection);
+        set_transport_disconnected(
+            &inner,
+            Some(ApplicationError::Transport("Relay 传输已断开".to_owned())),
+        )
+        .await;
+        let result = closing.await.unwrap();
+        assert!(matches!(result, Err(ApplicationError::Transport(_))));
+        assert_eq!(
+            Instant::now() - started,
+            TokioDuration::ZERO,
+            "Relay 断开时不应再等待 20 秒释放超时"
+        );
+        assert!(
+            receiver.try_recv().is_err(),
+            "Relay 断开后不应再发送释放请求"
+        );
+        assert!(inner.release_pending.lock().await.is_empty());
     }
 
     #[tokio::test]

@@ -11,7 +11,7 @@ pub use platform::{PlatformAssessment, PlatformEvidence, PlatformState};
 pub use progress::{PreparationProgress, ProgressReporter};
 mod runtime;
 
-pub use cache::validate_archive;
+pub use cache::{validate_archive, validate_archive_in};
 pub use diagnostics::{LaunchContext, StartupDiagnostics};
 pub use manifest::{
     BrowserAdapter, CliArgument, CliOperation, CliResultFormat, ExecutionInterface, HealthCheck,

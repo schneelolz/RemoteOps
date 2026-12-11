@@ -3968,7 +3968,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remoteops-agent"
-version = "0.2.0-preview.43"
+version = "0.2.0-preview.44"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4017,7 +4017,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-agent-gui"
-version = "0.2.0-preview.36"
+version = "0.2.0-preview.37"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4239,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-controller-mcp"
-version = "0.2.0-preview.38"
+version = "0.2.0-preview.39"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4280,7 +4280,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-credential-prompt"
-version = "0.2.0-preview.7"
+version = "0.2.0-preview.8"
 dependencies = [
  "anyhow",
  "clap",
@@ -4308,6 +4308,7 @@ version = "0.2.0-preview.6"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
+ "libc",
  "local-encoding-ng",
  "process-wrap 9.1.0",
  "remoteops-domain",
@@ -4500,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-relay"
-version = "0.2.0-preview.35"
+version = "0.2.0-preview.36"
 dependencies = [
  "anyhow",
  "argon2",
@@ -5073,9 +5074,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.151"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c841b55ecdae098c80dcae9cf767f6f8a0c2cdb3416bbef72181df4d0fe73f14"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

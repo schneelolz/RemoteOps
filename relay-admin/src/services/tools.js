@@ -7,7 +7,7 @@ import {
   closeModal,
   navigateTo,
 } from "./core.js";
-import { isMcpContext, refreshMcpData } from "./mcp.js";
+import { finishMcpOperation, isMcpContext, refreshMcpData } from "./mcp.js";
 function toolsContext(epoch) {
   return (
     state.isLoggedIn &&

@@ -1,4 +1,6 @@
 //! 人工运维登记。安装凭据只由本机系统凭据库持有。
+// 此模块只在 C ABI 登记入口处解引用调用者提供的字符串。
+#![allow(unsafe_code)]
 use anyhow::{Context, Result, bail};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use remoteops_enrollment::{MAX_SETUP_BYTES, SetupDocument, client};
@@ -99,7 +101,7 @@ fn process(code: &str, import: bool) -> Result<Value> {
 
 /// 预览或兑换人工运维授权串，仅返回公开连接信息或脱敏错误。
 /// # Safety
-/// code 必须在调用期间指向有效的 NUL 结尾 UTF-8 文本。返回值由 ro_free_string 释放。
+/// code 必须在调用期间指向有效的 NUL 结尾 UTF-8 文本。返回值由 `ro_free_string` 释放。
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ro_human_enroll(code: *const c_char, import: bool) -> *mut c_char {
     let result = if code.is_null() {

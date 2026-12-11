@@ -3,6 +3,7 @@ import { computed, onMounted, onBeforeUnmount, ref } from "vue";
 import ModalShell from "../components/ModalShell.vue";
 import { KeyRound } from "@lucide/vue";
 import { apiFetch, copyToClipboard } from "../services/core";
+import { state } from "../services/store";
 
 type Grant = {
   grant_id: string;
@@ -69,14 +70,32 @@ const labels: Record<string, string> = {
   revoked: "已撤销",
 };
 const root = "/api/admin/human";
-const date = (value: string) => new Date(value).toLocaleString();
+const date = (value: string) => {
+  const parsed = new Date(value);
+  return Number.isNaN(parsed.getTime()) ? "—" : parsed.toLocaleString();
+};
+function parseRequiredIso(value: string): string {
+  if (!value) throw new Error("请选择有效的设备使用期限");
+  const parsed = new Date(value);
+  if (Number.isNaN(parsed.getTime())) {
+    throw new Error("设备使用期限格式无效，请重新选择");
+  }
+  return parsed.toISOString();
+}
 function local(value: string) {
   const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return "";
   return new Date(d.getTime() - d.getTimezoneOffset() * 60000)
     .toISOString()
     .slice(0, 19);
 }
 async function reload() {
+  if (state.demoMode) {
+    grants.value = [];
+    devices.value = [];
+    now.value = Date.now();
+    return;
+  }
   const [g, d] = await Promise.all([
     apiFetch(root + "/setups"),
     apiFetch(root + "/clients"),
@@ -115,7 +134,7 @@ async function issue() {
     const response = await request("/setups", "POST", {
       client_name: name.value.trim(),
       expires_in_hours: hours.value,
-      device_until: forever.value ? null : new Date(until.value).toISOString(),
+      device_until: forever.value ? null : parseRequiredIso(until.value),
     });
     if (generation === secretGeneration) result.value = response.setup_code;
     await reload();
@@ -128,10 +147,8 @@ function edit(device: Device) {
 }
 async function save() {
   await run(async () => {
-    await request("/clients/" + editId.value + "/expiry", "PUT", {
-      device_until: editForever.value
-        ? null
-        : new Date(editUntil.value).toISOString(),
+    await request("/clients/" + encodeURIComponent(editId.value) + "/expiry", "PUT", {
+      device_until: editForever.value ? null : parseRequiredIso(editUntil.value),
     });
     editId.value = "";
     await reload();
@@ -358,7 +375,7 @@ onBeforeUnmount(() => {
                       :disabled="busy"
                       @click="
                         revoke(
-                          '/clients/' + device.installation_id,
+                          '/clients/' + encodeURIComponent(device.installation_id),
                           '撤销后，这台电脑会断开连接，再次使用需要新的授权串。确认撤销？',
                         )
                       "
@@ -372,7 +389,7 @@ onBeforeUnmount(() => {
                     :disabled="busy"
                     @click="
                       revoke(
-                        '/setups/' + grant.grant_id,
+                        '/setups/' + encodeURIComponent(grant.grant_id),
                         '确认作废这条尚未导入的授权串？',
                       )
                     "

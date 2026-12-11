@@ -30,7 +30,7 @@ fn distribution_allowed(
             .session_bindings
             .get(&agent.session_id)
             .is_some_and(|bindings| {
-                bindings.all().any(|binding| {
+                bindings.all_with_slots().any(|(slot, binding)| {
                     super::active_controller(
                         state,
                         binding.controller_id,
@@ -44,6 +44,7 @@ fn distribution_allowed(
                                 agent,
                                 binding.controller_id,
                                 controller,
+                                slot,
                             )
                     })
                 })

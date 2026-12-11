@@ -2162,4 +2162,321 @@ mod managed_portal_tests {
                 .is_none()
         );
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, reason = "覆盖三通道共存、权限独立与生命周期隔离")]
+    async fn hybrid_three_channels_coexist_with_independent_permissions_and_lifecycle() {
+        let mut relay = relay(Duration::minutes(10));
+        relay.portal_store = Some(Arc::new(PortalStore::in_memory(test_owner_id()).unwrap()));
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-hybrid-test".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["hybrid-host-1".into()],
+            })
+            .await
+            .unwrap();
+        let asset = relay
+            .portal_create_asset(CreateAssetRequest {
+                asset_id: "hybrid-host-1".into(),
+                principal_id: principal.principal.principal_id,
+            })
+            .await
+            .unwrap();
+        let mut agent_hello = hello(AgentInstanceId::new(), None);
+        agent_hello.pairing_mode = PairingMode::HybridManaged;
+        agent_hello.target_context = Some(remoteops_domain::TargetContext {
+            product_id: "remoteops-hybrid".into(),
+            name: "三通道混合测试主机".into(),
+            run_mode: remoteops_domain::AgentRunMode::Interactive,
+            ..Default::default()
+        });
+        agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+            target_id: asset.asset.target_id,
+            token: asset.enrollment_token,
+        });
+        let (agent_tx, _agent_rx) = test_channel();
+        let reg = relay
+            .register_agent(agent_hello.clone(), agent_tx)
+            .await
+            .unwrap();
+        assert!(reg.welcome.pairing_code.is_some());
+        assert!(reg.welcome.managed_target_id.is_some());
+        assert!(
+            relay
+                .commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+        );
+        assert!(
+            relay
+                .finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+                .is_some()
+        );
+        let session = relay.state.lock().await.agents[&agent_hello.agent_instance_id].session_id;
+        let native_code = reg.welcome.pairing_code.clone().unwrap();
+
+        // 1. 通道 1（原生控制码 -> AI MCP）配对并升为 FullAccess。
+        let (native_ai, native_gen, _native_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        let native_pair = relay
+            .pair_controller(
+                native_ai,
+                native_gen,
+                PairRequest {
+                    expected_agent_id: None,
+                    expected_session_id: None,
+                    connection_resume_token: None,
+                    request_id: RequestId::new(),
+                    pairing_code: Some(native_code.clone()),
+                    permission_mode: PermissionMode::ControllerApproved,
+                },
+            )
+            .await;
+        assert!(native_pair.error.is_none());
+        assert_eq!(
+            native_pair.connection.as_ref().unwrap().permission_mode,
+            PermissionMode::ControllerApproved
+        );
+        let native_initial = control::refresh_control_state_for_slot(
+            &mut *relay.state.lock().await,
+            session,
+            BindingSlot::NativeAi,
+        )
+        .unwrap();
+        let (ctl_tx, mut ctl_rx) = test_channel();
+        relay
+            .handle_controller_control_state(
+                native_ai,
+                native_gen,
+                ControlStateRequest {
+                    request_id: RequestId::new(),
+                    session_id: session,
+                    expected: Some(native_initial),
+                    mode: Some(ControllerControlMode::FullAccess),
+                    source: Some(ControlSource::Mcp),
+                },
+                &ctl_tx,
+            )
+            .await;
+        assert!(matches!(
+            ctl_rx.try_recv().unwrap(),
+            WireMessage::ControlStateResult(r) if r.error.is_none()
+        ));
+
+        // 2. 通道 2（OpsCenter 门户控制码 -> MCP/WebAPI）同时配对，不踢通道 1，且各自权限独立。
+        let issued = relay
+            .portal_issue(&principal.token, "hybrid-host-1", issue_request())
+            .await
+            .unwrap();
+        assert_eq!(issued.invitation.target.session_id, session);
+        // 已经占用通道 1 的同一控制端尝试兑换门户码必须被拒绝，且不得提前核销门户一次性邀请。
+        assert!(
+            relay
+                .pair_controller(native_ai, native_gen, first_pair(&issued.code))
+                .await
+                .error
+                .is_some()
+        );
+        let (portal_ai, portal_gen, _portal_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        let portal_pair = relay
+            .pair_controller(
+                portal_ai,
+                portal_gen,
+                PairRequest {
+                    expected_agent_id: None,
+                    expected_session_id: None,
+                    connection_resume_token: None,
+                    request_id: RequestId::new(),
+                    pairing_code: Some(AccessCode::parse(&issued.code).unwrap()),
+                    permission_mode: PermissionMode::ControllerApproved,
+                },
+            )
+            .await;
+        assert!(portal_pair.error.is_none());
+        // 通道 2 内不允许第二个控制端同时接入同一门户码。
+        let (portal_ai_2, portal_gen_2, _portal_rx_2) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(portal_ai_2, portal_gen_2, first_pair(&issued.code))
+                .await
+                .error
+                .is_some()
+        );
+
+        // 3. 通道 3（人工运维远程桌面）以 ReadOnly 配对查看，绝不改变通道 1 / 通道 2 权限。
+        let (human, human_gen, _human_rx) =
+            register_controller(&relay, ControllerKind::Human).await;
+        let human_pair = relay
+            .pair_controller(
+                human,
+                human_gen,
+                PairRequest {
+                    expected_agent_id: None,
+                    expected_session_id: None,
+                    connection_resume_token: None,
+                    request_id: RequestId::new(),
+                    pairing_code: Some(native_code),
+                    permission_mode: PermissionMode::ReadOnly,
+                },
+            )
+            .await;
+        assert!(human_pair.error.is_none());
+        assert_eq!(
+            human_pair.connection.as_ref().unwrap().permission_mode,
+            PermissionMode::ReadOnly
+        );
+        {
+            let mut state = relay.state.lock().await;
+            let native_state =
+                control::refresh_control_state_for_slot(&mut state, session, BindingSlot::NativeAi)
+                    .unwrap();
+            let portal_state =
+                control::refresh_control_state_for_slot(&mut state, session, BindingSlot::PortalAi)
+                    .unwrap();
+            assert_eq!(native_state.mode, ControllerControlMode::FullAccess);
+            assert_eq!(portal_state.mode, ControllerControlMode::StepByStep);
+            let bindings = &state.session_bindings[&session];
+            assert_eq!(
+                bindings.permission_mode_for_slot(BindingSlot::Human),
+                PermissionMode::ReadOnly
+            );
+            assert_eq!(
+                bindings.permission_mode_for_slot(BindingSlot::NativeAi),
+                PermissionMode::ControllerApproved
+            );
+            assert_eq!(
+                bindings.permission_mode_for_slot(BindingSlot::PortalAi),
+                PermissionMode::ControllerApproved
+            );
+        }
+
+        // 4. 通道 3 显式人工接管时暂停两条 AI 通道；解除接管后两条通道各自恢复原状。
+        let hs = controller_sender(&relay, human).await;
+        relay
+            .forward_controller_request(
+                human,
+                human_gen,
+                test_remote_request(session, RemoteOperation::HumanTakeover),
+                &hs,
+            )
+            .await;
+        {
+            let mut state = relay.state.lock().await;
+            assert_eq!(
+                control::refresh_control_state_for_slot(&mut state, session, BindingSlot::NativeAi)
+                    .unwrap()
+                    .mode,
+                ControllerControlMode::ReadOnly
+            );
+            assert_eq!(
+                control::refresh_control_state_for_slot(&mut state, session, BindingSlot::PortalAi)
+                    .unwrap()
+                    .mode,
+                ControllerControlMode::ReadOnly
+            );
+        }
+        relay
+            .forward_controller_request(
+                human,
+                human_gen,
+                test_remote_request(session, RemoteOperation::ReleaseHumanTakeover),
+                &hs,
+            )
+            .await;
+        {
+            let mut state = relay.state.lock().await;
+            assert_eq!(
+                control::refresh_control_state_for_slot(&mut state, session, BindingSlot::NativeAi)
+                    .unwrap()
+                    .mode,
+                ControllerControlMode::FullAccess
+            );
+            assert_eq!(
+                control::refresh_control_state_for_slot(&mut state, session, BindingSlot::PortalAi)
+                    .unwrap()
+                    .mode,
+                ControllerControlMode::StepByStep
+            );
+        }
+
+        // 5. OpsCenter 单独关闭通道 2 连接，通道 1（原生 AI）与通道 3（人工桌面）仍保持在线且权限不变。
+        let portal_conn = relay
+            .portal_store
+            .as_ref()
+            .unwrap()
+            .status(principal.principal.principal_id, "hybrid-host-1", Utc::now())
+            .unwrap()
+            .connection
+            .unwrap();
+        let closed = relay
+            .portal_close(
+                &principal.token,
+                portal_conn.connection_id,
+                Some(portal_conn.revision),
+            )
+            .await
+            .unwrap();
+        assert_eq!(closed.state, "closed");
+        {
+            let state = relay.state.lock().await;
+            let bindings = &state.session_bindings[&session];
+            assert!(bindings.portal_ai.is_none());
+            assert!(bindings.ai.is_some());
+            assert!(bindings.human.is_some());
+            assert_eq!(
+                bindings
+                    .ai
+                    .as_ref()
+                    .unwrap()
+                    .control_state
+                    .as_ref()
+                    .unwrap()
+                    .mode,
+                ControllerControlMode::FullAccess
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn fake_resume_token_cannot_bypass_new_agent_registration_rate_limit() {
+        let relay = relay(Duration::minutes(10));
+        let peer: std::net::IpAddr = "203.0.113.55".parse().unwrap();
+        for _ in 0..MAX_NEW_AGENT_REGISTRATIONS_PER_IP_PER_MINUTE {
+            let mut req = hello(AgentInstanceId::new(), Some("forged-resume-token".into()));
+            req.managed_enrollment = None;
+            let (tx, _rx) = test_channel();
+            assert!(relay.register_agent_from(req, tx, Some(peer)).await.is_ok());
+        }
+        let forged = hello(AgentInstanceId::new(), Some("forged-resume-token".into()));
+        let (tx, _rx) = test_channel();
+        assert!(
+            relay
+                .register_agent_from(forged, tx, Some(peer))
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn half_handshake_after_welcome_ack_is_reclaimed_after_timeout() {
+        let relay = relay(Duration::minutes(10));
+        let id = AgentInstanceId::new();
+        let (tx, _rx) = test_channel();
+        let reg = relay
+            .register_agent(hello(id, None), tx)
+            .await
+            .unwrap();
+        // 仅确认 AgentWelcomeAck（写入 resume_token 但 previous 为 Absent），不发 AgentResumeCommitAck。
+        assert!(relay.commit_agent_resume(id, reg.connection_generation).await);
+        {
+            let mut state = relay.state.lock().await;
+            let agent = state.agents.get_mut(&id).unwrap();
+            agent.last_seen = Utc::now() - AGENT_WELCOME_ACK_TIMEOUT - Duration::seconds(5);
+        }
+        relay.cleanup_expired().await;
+        assert!(!relay.state.lock().await.agents.contains_key(&id));
+    }
 }

@@ -1228,3 +1228,46 @@ fn human_grant_and_device_have_independent_lifetimes() {
         Err(StoreError::Revoked)
     ));
 }
+
+#[test]
+fn mcp_and_human_stores_reject_cross_kind_operations() {
+    let owner = ControllerOwnerId::new();
+    let now = Utc::now();
+    let mcp_db = TestDatabase::new();
+    let human_db = TestDatabase::new();
+    let mcp = EnrollmentStore::open(mcp_db.path(), owner).unwrap();
+    let human = EnrollmentStore::open_human(human_db.path(), owner).unwrap();
+    let grant_req = || CreateGrantRequest {
+        client_name: Some("workstation".into()),
+        expires_in_hours: Some(1),
+    };
+    assert!(matches!(
+        human.create_grant(grant_req(), now),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        human.authenticate_token("roc1.invalid", now),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(human.settings(), Err(StoreError::InvalidInput(_))));
+    assert!(matches!(
+        human.set_settings(endpoints()),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        human.allow_legacy_token(),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        human.set_allow_legacy_token(false),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        mcp.create_human_grant(grant_req(), now, None, endpoints()),
+        Err(StoreError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        mcp.authenticate_human("roh1.invalid", now),
+        Err(StoreError::InvalidInput(_))
+    ));
+}

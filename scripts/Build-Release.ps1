@@ -95,7 +95,9 @@ if ($LASTEXITCODE -ne 0) {
 
 & (Join-Path $PSScriptRoot 'Build-WindowsMcpPackage.ps1') `
     -OutputRoot $mcpOutput `
-    -ArtifactDirectory $windowsOutput
+    -ArtifactDirectory $windowsOutput `
+    -BuildProfile release `
+    -ReuseExistingArtifacts
 if ($LASTEXITCODE -ne 0) {
     throw 'MCP 安装包构建失败。'
 }

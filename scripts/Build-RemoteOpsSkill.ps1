@@ -3,14 +3,14 @@ param([string]$OutputRoot)
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $workspaceRoot = Split-Path -Parent $PSScriptRoot
-$source = Join-Path $workspaceRoot 'deploy\skills\remoteops'
+$source = Join-Path $workspaceRoot 'deploy/skills/remoteops'
 $metadata = [IO.File]::ReadAllText((Join-Path $source 'skill.json')) | ConvertFrom-Json
 if ($metadata.name -ne 'remoteops' -or $metadata.schema_version -ne 1 -or $metadata.version -notmatch '^\d+\.\d+\.\d+$') {
     throw '公共 Skill 元数据无效。'
 }
 $text = [IO.File]::ReadAllText((Join-Path $source 'SKILL.md'))
 if ($text -notmatch ('(?m)^  version: "' + [regex]::Escape($metadata.version) + '"\s*$')) { throw 'SKILL.md 与 skill.json 版本不一致。' }
-if ([string]::IsNullOrWhiteSpace($OutputRoot)) { $OutputRoot = Join-Path $workspaceRoot ('artifacts\skills\' + $metadata.version) }
+if ([string]::IsNullOrWhiteSpace($OutputRoot)) { $OutputRoot = Join-Path $workspaceRoot ('artifacts/skills/' + $metadata.version) }
 $resolvedOutputRoot = [IO.Path]::GetFullPath($OutputRoot)
 $packageName = 'RemoteOps-Skill-' + $metadata.version
 $packageDirectory = Join-Path $resolvedOutputRoot $packageName
@@ -21,13 +21,13 @@ if ((Test-Path -LiteralPath $packageDirectory) -or (Test-Path -LiteralPath $arch
 for ($current=$resolvedOutputRoot; -not [string]::IsNullOrEmpty($current); $current=Split-Path -Parent $current) {
     if ((Test-Path -LiteralPath $current) -and ((Get-Item -LiteralPath $current -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Skill 输出路径不允许链接。' }
 }
-New-Item -ItemType Directory -Path (Join-Path $packageDirectory 'skills\remoteops\agents') -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $packageDirectory 'skills/remoteops/agents') -Force | Out-Null
 foreach ($name in @('SKILL.md', 'skill.json', 'agents/openai.yaml')) {
-    Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path (Join-Path $packageDirectory 'skills\remoteops') $name)
+    Copy-Item -LiteralPath (Join-Path $source $name) -Destination (Join-Path (Join-Path $packageDirectory 'skills/remoteops') $name)
 }
-Copy-Item -LiteralPath (Join-Path $source 'references') -Destination (Join-Path $packageDirectory 'skills\remoteops\references') -Recurse
-$windowsTemplate = Join-Path $workspaceRoot 'deploy\controller-skill\windows'
-$macosTemplate = Join-Path $workspaceRoot 'deploy\controller-skill\macos'
+Copy-Item -LiteralPath (Join-Path $source 'references') -Destination (Join-Path $packageDirectory 'skills/remoteops/references') -Recurse
+$windowsTemplate = Join-Path $workspaceRoot 'deploy/controller-skill/windows'
+$macosTemplate = Join-Path $workspaceRoot 'deploy/controller-skill/macos'
 foreach ($name in @('Install-RemoteOpsSkill.ps1', 'Uninstall-RemoteOpsSkill.ps1', 'README.md')) {
     Copy-Item -LiteralPath (Join-Path $windowsTemplate $name) -Destination $packageDirectory
 }

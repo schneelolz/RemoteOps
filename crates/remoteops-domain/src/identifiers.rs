@@ -110,7 +110,7 @@ impl PairingCode {
     /// 控制码应含九个 ASCII 字母或数字，其中至少一位为数字。
     pub fn parse(value: impl Into<String>) -> Result<Self, DomainError> {
         let value = value.into();
-        let mut compact = value.replace([' ', '-'], "");
+        let mut compact = value.trim().replace([' ', '-'], "");
         if compact.len() != 9
             || !compact.bytes().all(|byte| byte.is_ascii_alphanumeric())
             || !compact.bytes().any(|byte| byte.is_ascii_digit())
@@ -195,5 +195,19 @@ mod tests {
             mixed
         );
         assert!(serde_json::from_str::<PairingCode>(r#""短码""#).is_err());
+    }
+
+    #[test]
+    fn pairing_code_trims_leading_and_trailing_whitespace() {
+        let pasted = PairingCode::parse("\t 123-456-789 \r\n").expect("首尾换行和制表符应被裁剪");
+        let canonical = PairingCode::parse("123456789").expect("标准配对码应有效");
+        assert_eq!(pasted, canonical);
+
+        let mixed = PairingCode::parse("\n a2c d3e-f4g \t").expect("首尾空白的混合码应有效");
+        assert_eq!(mixed.as_str(), "A2CD3EF4G");
+
+        for invalid in ["123\n456789", "123\t456789"] {
+            assert!(PairingCode::parse(invalid).is_err(), "{invalid:?}");
+        }
     }
 }

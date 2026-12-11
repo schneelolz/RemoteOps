@@ -1,9 +1,10 @@
 //! 受管目标的运行态与持久授权在同一 Relay 状态锁下衔接。
 use super::{
-    AgentHello, AgentInstanceId, AgentRecord, BTreeMap, Context, ControllerInstanceId,
+    AgentHello, AgentInstanceId, AgentRecord, BTreeMap, BindingSlot, Context, ControllerInstanceId,
     ControllerKind, ControllerOwnerId, ControllerRecord, DateTime, PROTOCOL_VERSION, PairRequest,
     PairResult, PairingErrorCode, PairingMode, Path, PathBuf, PortalStore, Relay, RelayState,
-    RequestId, SessionId, Utc, Uuid, WireMessage, active_controller, bail, end_session, time,
+    RequestId, SessionId, TakeoverSuspension, Utc, Uuid, WireMessage, active_controller, bail,
+    end_session, send_session_connection_update, time,
 };
 use remoteops_portal::{
     AdminAuditEvent as PortalAdminAuditEvent, AdminOperation, Asset, ConnectionSummary,
@@ -92,8 +93,13 @@ pub(super) fn portal_binding_allowed(
     agent: &AgentRecord,
     controller_id: ControllerInstanceId,
     controller: &ControllerRecord,
+    slot: BindingSlot,
 ) -> bool {
     if agent.managed_target_id.is_none() {
+        return true;
+    }
+    // 混合受管模式下，通道 1（原生 AI）与通道 3（人工桌面）走原生控制码，不受门户连接状态拦截。
+    if slot != BindingSlot::PortalAi && agent.hello.pairing_mode == PairingMode::HybridManaged {
         return true;
     }
     store.zip(connection_id).is_some_and(|(store, id)| {
@@ -312,25 +318,35 @@ impl Relay {
     }
 
     /// 调用方先验证绑定归属；持久撤销成功后才清理运行态。
+    /// 在混合受管模式下仅关闭通道 2（门户控制），不中断通道 1（原生 MCP）与通道 3（人工桌面）。
     pub(super) fn close_managed_target(
         &self,
         state: &mut RelayState,
         session: SessionId,
     ) -> PortalResult<()> {
-        let target_id = state
+        let (target_id, hybrid) = state
             .agents
             .values()
             .find(|agent| agent.session_id == session)
-            .and_then(|agent| agent.managed_target_id.clone())
+            .and_then(|agent| {
+                agent
+                    .managed_target_id
+                    .clone()
+                    .map(|id| (id, agent.hello.pairing_mode == PairingMode::HybridManaged))
+            })
             .ok_or(PortalError::NotFound)?;
         self.portal_store()?.close_target(&target_id)?;
-        end_managed_session(state, session);
-        if let Some(agent) = state
-            .agents
-            .values_mut()
-            .find(|agent| agent.session_id == session)
-        {
-            agent.session_id = SessionId::new();
+        if hybrid {
+            end_portal_binding(state, session, "受管远程访问已结束，请重新取得控制码");
+        } else {
+            end_managed_session(state, session);
+            if let Some(agent) = state
+                .agents
+                .values_mut()
+                .find(|agent| agent.session_id == session)
+            {
+                agent.session_id = SessionId::new();
+            }
         }
         self.persist_state_locked(state)
             .map_err(|_| PortalError::Storage)
@@ -361,7 +377,7 @@ impl Relay {
             .map(|store| store.asset_for_agent(hello.agent_instance_id))
             .transpose()?
             .flatten();
-        if hello.pairing_mode == PairingMode::ManagedOnDemand {
+        if hello.pairing_mode.uses_managed_enrollment() {
             if hello.protocol_version != PROTOCOL_VERSION || hello.target_context.is_none() {
                 bail!("受管 Agent 需要新版协议及目标上下文");
             }
@@ -495,6 +511,36 @@ impl Relay {
         if !agent.ready || agent.sender.is_none() || !agent.lease.is_valid_at(now) {
             return Err((PairingErrorCode::AgentOffline, "受管 Agent 暂时离线".into()));
         }
+        if let Some(bindings) = state.session_bindings.get(&agent.session_id) {
+            if bindings
+                .slot_for_controller_id(controller_id)
+                .is_some_and(|existing_slot| existing_slot != BindingSlot::PortalAi)
+            {
+                return Err((
+                    PairingErrorCode::Rejected,
+                    "同一控制端不能在同一会话重复占用多个通道".into(),
+                ));
+            }
+            if bindings
+                .portal_ai
+                .as_ref()
+                .is_some_and(|binding| binding.controller_id != controller_id)
+            {
+                return Err((
+                    PairingErrorCode::Rejected,
+                    "受管目标门户通道已有其他控制连接".into(),
+                ));
+            }
+            if bindings
+                .owner_id
+                .is_some_and(|bound_owner_id| bound_owner_id != controller.owner_id)
+            {
+                return Err((
+                    PairingErrorCode::Rejected,
+                    "该 Agent Session 已绑定其他 Controller Owner".into(),
+                ));
+            }
+        }
         let identity = consumer(controller_id, controller);
         let access = if let Some(token) = &request.connection_resume_token {
             store.resume(token, identity, target(agent), now)
@@ -536,16 +582,24 @@ impl Relay {
         let Some(controller) = active_controller(state, controller_id, generation) else {
             return false;
         };
-        let connection_id = state
-            .session_bindings
-            .get(&session)
-            .and_then(|bindings| bindings.managed_connection_id);
+        let (connection_id, slot) = state.session_bindings.get(&session).map_or(
+            (None, BindingSlot::PortalAi),
+            |bindings| {
+                (
+                    bindings.managed_connection_id,
+                    bindings
+                        .slot_for_controller(controller_id, generation)
+                        .unwrap_or(BindingSlot::PortalAi),
+                )
+            },
+        );
         portal_binding_allowed(
             self.portal_store.as_deref(),
             connection_id,
             agent,
             controller_id,
             controller,
+            slot,
         )
     }
 
@@ -617,6 +671,7 @@ impl Relay {
             return Err(PortalError::Conflict);
         }
         let snapshot = target(agent);
+        let hybrid = agent.hello.pairing_mode == PairingMode::HybridManaged;
         let now = Utc::now();
         super::reclaim_expired_test_codes(&mut state, now);
         let reserved = state
@@ -630,27 +685,50 @@ impl Relay {
             )
             .map(|code| code.as_str().to_owned())
             .collect::<Vec<_>>();
-        let issued = store.issue(
-            principal.principal_id,
-            asset_id,
-            snapshot,
-            request,
-            &reserved,
-            Utc::now(),
-        )?;
+        let issued = if hybrid {
+            store.issue_preserving_session(
+                principal.principal_id,
+                asset_id,
+                snapshot,
+                request,
+                &reserved,
+                Utc::now(),
+            )?
+        } else {
+            store.issue(
+                principal.principal_id,
+                asset_id,
+                snapshot,
+                request,
+                &reserved,
+                Utc::now(),
+            )?
+        };
         let previous = state
             .agents
             .get(&agent_id)
             .expect("持锁内已验证 Agent")
             .clone();
-        if previous.session_id != issued.invitation.target.session_id {
-            end_managed_session(&mut state, previous.session_id);
+        if hybrid {
+            if issued.replaced_connection.is_some() {
+                end_portal_binding(
+                    &mut state,
+                    previous.session_id,
+                    "受管远程访问已被新控制码替换，请重新连接",
+                );
+            }
+        } else {
+            if previous.session_id != issued.invitation.target.session_id {
+                end_managed_session(&mut state, previous.session_id);
+            }
+            let agent = state.agents.get_mut(&agent_id).expect("持锁内已验证 Agent");
+            agent.session_id = issued.invitation.target.session_id;
         }
-        let agent = state.agents.get_mut(&agent_id).expect("持锁内已验证 Agent");
-        agent.session_id = issued.invitation.target.session_id;
         if let Err(_error) = self.persist_state_locked(&state) {
             state.agents.insert(agent_id, previous.clone());
-            end_managed_session(&mut state, previous.session_id);
+            if !hybrid {
+                end_managed_session(&mut state, previous.session_id);
+            }
             return Err(PortalError::Storage);
         }
         Ok(issued)
@@ -709,6 +787,14 @@ impl Relay {
 // 先撤销全部运行态，再统一持久化；单个 JSON 故障不能中止其余目标的撤权。
 fn end_managed_connection(state: &mut RelayState, connection: &ConnectionSummary) {
     let id = connection.target.session_id;
+    let hybrid = state
+        .agents
+        .get(&connection.target.agent_id)
+        .is_some_and(|agent| agent.hello.pairing_mode == PairingMode::HybridManaged);
+    if hybrid {
+        end_portal_binding(state, id, "受管远程访问已结束，请重新取得控制码");
+        return;
+    }
     end_managed_session(state, id);
     if let Some(agent) = state.agents.get_mut(&connection.target.agent_id)
         && agent.session_id == id
@@ -716,6 +802,59 @@ fn end_managed_connection(state: &mut RelayState, connection: &ConnectionSummary
     {
         agent.session_id = SessionId::new();
     }
+}
+
+/// 仅关闭通道 2（OpsCenter 门户控制通道），保留同会话的通道 1（原生 MCP）与通道 3（人工桌面）。
+pub(super) fn end_portal_binding(state: &mut RelayState, session: SessionId, reason: &str) {
+    let removed = state
+        .session_bindings
+        .get_mut(&session)
+        .and_then(|bindings| {
+            bindings.managed_connection_id = None;
+            bindings.suspended_portal_ai_control_state = TakeoverSuspension::None;
+            bindings.portal_ai.take()
+        });
+    if state
+        .session_bindings
+        .get(&session)
+        .is_some_and(super::SessionBindings::is_empty)
+    {
+        state.session_bindings.remove(&session);
+    }
+    let Some(binding) = removed else {
+        return;
+    };
+    if let Some(agent_sender) = state
+        .agents
+        .values()
+        .find(|agent| agent.session_id == session && agent.ready)
+        .and_then(|agent| agent.sender.clone())
+    {
+        let _ = agent_sender.send(WireMessage::ControllerBindingRevoked {
+            session_id: session,
+            binding_token: binding.binding_token.clone(),
+        });
+    }
+    if let Some(controller) = state.controllers.get_mut(&binding.controller_id)
+        && controller.connection_generation == binding.controller_generation
+    {
+        controller.sessions.remove(&session);
+        let _ = controller.sender.send(WireMessage::ConnectionRemoved {
+            session_id: session,
+            reason: reason.to_owned(),
+        });
+    }
+    state.approvals.retain(|_, approval| {
+        approval.session_id != session
+            || approval.controller_id != binding.controller_id
+            || approval.controller_generation != binding.controller_generation
+    });
+    state.in_flight.retain(|_, request| {
+        request.session_id != session
+            || request.controller_id != binding.controller_id
+            || request.controller_generation != binding.controller_generation
+    });
+    send_session_connection_update(state, session, None);
 }
 
 pub(super) fn end_managed_session(state: &mut RelayState, session: SessionId) {

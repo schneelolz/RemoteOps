@@ -30,3 +30,10 @@ remoteops-domain = { path = "../remoteops-domain" }
 remoteops-application = { path = "../remoteops-application" }
 remoteops-audit = { path = "../remoteops-audit" }
 remoteops-protocol = { path = "../remoteops-protocol", features = ["desktop-lan"] }
+
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+all = "warn"
+pedantic = "warn"

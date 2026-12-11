@@ -25,15 +25,31 @@ fi
 install -d -m 0755 /usr/lib/remoteops
 install -d -m 0750 -o root -g remoteops /etc/remoteops
 install -d -m 0700 -o remoteops -g remoteops /var/lib/remoteops /var/lib/remoteops/transfers
+staged_config=""
+cleanup() {
+  rm -f /usr/lib/remoteops/remoteops-agent-service.new
+  if [[ -n "$staged_config" ]]; then
+    rm -f "$staged_config"
+  fi
+}
+trap cleanup EXIT
+
+config_to_check=/etc/remoteops/agent-config.json
 if [[ -n "$config_source" && "$config_source" != /etc/remoteops/agent-config.json ]]; then
+  staged_config=$(mktemp /etc/remoteops/.agent-config.json.new.XXXXXX)
+  install -m 0640 -o root -g remoteops "$config_source" "$staged_config"
+  config_to_check="$staged_config"
+fi
+# Validate as the actual runtime account before overwriting config or disrupting an existing service.
+install -m 0755 "$package_dir/remoteops-agent-service" /usr/lib/remoteops/remoteops-agent-service.new
+runuser -u remoteops -- /usr/lib/remoteops/remoteops-agent-service.new --config "$config_to_check" --check-config
+if [[ -n "$staged_config" ]]; then
   if [[ -f /etc/remoteops/agent-config.json ]]; then
     cp -p /etc/remoteops/agent-config.json "/etc/remoteops/agent-config.json.backup-$(date +%Y%m%d%H%M%S)"
   fi
-  install -m 0640 -o root -g remoteops "$config_source" /etc/remoteops/agent-config.json
+  mv -f "$staged_config" /etc/remoteops/agent-config.json
+  staged_config=""
 fi
-# Validate as the actual runtime account before disrupting an existing service.
-install -m 0755 "$package_dir/remoteops-agent-service" /usr/lib/remoteops/remoteops-agent-service.new
-runuser -u remoteops -- /usr/lib/remoteops/remoteops-agent-service.new --config /etc/remoteops/agent-config.json --check-config
 systemctl stop remoteops-agent.service 2>/dev/null || true
 for file in remoteops-agent remoteops-agent-service remoteops-ssh-askpass; do
   install -m 0755 "$package_dir/$file" "/usr/lib/remoteops/$file.new"

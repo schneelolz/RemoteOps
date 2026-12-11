@@ -20,7 +20,7 @@ pub(super) struct RoutePlan {
 
 impl RoutePlan {
     pub(super) fn new(backend: &str) -> Self {
-        use RtcBackend::*;
+        use RtcBackend::{CrossDesk, MiniRtc};
         let (waiting_for_lan, upgrade) = match backend {
             "auto" => (true, Some(MiniRtc)),
             "minirtc" => (false, Some(MiniRtc)),

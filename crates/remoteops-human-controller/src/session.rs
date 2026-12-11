@@ -57,6 +57,7 @@ async fn devices(client: &RelayClient) -> Value {
         .collect::<Vec<_>>();
     json!({"kind":"devices","items":items})
 }
+#[allow(clippy::too_many_lines)]
 pub(super) async fn run(
     options: Value,
     mut commands: mpsc::Receiver<Value>,
@@ -115,7 +116,7 @@ pub(super) async fn run(
     let mut online = None;
     loop {
         if desktop.as_ref().is_some_and(Desktop::finished) {
-            desktop = None
+            desktop = None;
         }
         tokio::select! {
             _=&mut stop=>break,

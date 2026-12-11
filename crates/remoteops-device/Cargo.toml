@@ -27,6 +27,9 @@ workspace = true
 [target.'cfg(any(windows, unix))'.dependencies]
 serialport = "4.7"
 
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 local-encoding-ng = "0.1"
 win32job = "2.0"

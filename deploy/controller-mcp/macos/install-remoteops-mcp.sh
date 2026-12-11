@@ -3,8 +3,8 @@ set +x
 set -euo pipefail
 umask 077
 
-MCP_PACKAGE_VERSION="0.2.0-preview.38"
-CREDENTIAL_PROMPT_VERSION="0.2.0-preview.7"
+MCP_PACKAGE_VERSION="0.2.0-preview.39"
+CREDENTIAL_PROMPT_VERSION="0.2.0-preview.8"
 CODEX_HOME="${CODEX_HOME:-$HOME/.codex}"
 COMMAND_MODE="agent-controlled"
 SETUP_FILE=""

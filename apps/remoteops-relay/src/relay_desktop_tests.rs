@@ -172,7 +172,7 @@ async fn verify_paired_desktop(native: bool) {
         let mut bytes = serde_json::to_vec(&serde_json::json!({"host":host_ticket,"viewer":viewer_ticket})).unwrap();
         bytes.push(b'\n');
         input.write_all(&bytes).await.unwrap();
-        let end = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+        let end = tokio::time::Instant::now() + std::time::Duration::from_mins(1);
         let mut stage = 0;
         let controller_message = |enabled, epoch| Action::Control { enabled, epoch };
         loop {
@@ -283,7 +283,7 @@ async fn verify_paired_desktop(native: bool) {
         .await;
     assert_eq!(
         relay.state.lock().await.session_bindings[&session].permission_mode_for(ControllerKind::Ai),
-        PermissionMode::ReadOnly
+        PermissionMode::ApprovalRequired
     );
     while ae.try_recv().is_ok() {}
     relay
@@ -328,7 +328,7 @@ async fn verify_paired_desktop(native: bool) {
     let switch = |enabled,epoch| event(Action::Control { enabled,epoch });
     relay.desktop_controller(human,hg,switch(false,2),&hs).await;
     assert!(relay.state.lock().await.session_bindings[&session].desktop_takeover,
-        "现场释放键鼠之前，AI 继续只读");
+        "现场释放键鼠之前，桌面输入租约保持有效");
     while ae.try_recv().is_ok() {}
     relay.desktop_agent(aid,ag,switch(false,2)).await;
     relay.desktop_agent(aid,ag,switch(true,2)).await;
@@ -444,4 +444,181 @@ async fn verify_paired_desktop(native: bool) {
     let mut state = relay.state.lock().await;
     relay.prune_desktops(&mut state);
     assert!(!state.desktops.contains_key(&session));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines, reason = "按顺序覆盖人工观察、控制与关闭全流程")]
+async fn human_desktop_observe_and_control_preserve_ai_full_access() {
+    use remoteops_protocol::desktop::{Action, DesktopEvent};
+    let relay = relay(Duration::minutes(10));
+    let aid = AgentInstanceId::new();
+    let (agent, mut ae, session) = ready_agent(&relay, aid, None).await;
+    let ag = agent.connection_generation;
+    relay
+        .state
+        .lock()
+        .await
+        .agents
+        .get_mut(&aid)
+        .unwrap()
+        .hello
+        .environment
+        .tools
+        .push(remoteops_domain::ToolProfile {
+            name: "remoteops-desktop-v1".into(),
+            available: true,
+            version: None,
+        });
+    let (human, hg, _he) = register_controller(&relay, ControllerKind::Human).await;
+    let (ai, ig, _ie) = register_controller(&relay, ControllerKind::Ai).await;
+    for (id, generation, mode) in [
+        (human, hg, PermissionMode::ApprovalRequired),
+        (ai, ig, PermissionMode::ControllerApproved),
+    ] {
+        let response = relay
+            .pair_controller(
+                id,
+                generation,
+                PairRequest {
+                    expected_agent_id: None,
+                    expected_session_id: None,
+                    connection_resume_token: None,
+                    request_id: RequestId::new(),
+                    pairing_code: agent.welcome.pairing_code.clone(),
+                    permission_mode: mode,
+                },
+            )
+            .await;
+        assert!(response.connection.is_some());
+    }
+    let hs = controller_sender(&relay, human).await;
+    let ais = controller_sender(&relay, ai).await;
+    let initial = current_control(&relay, session).await;
+    let (tx, mut rx) = test_channel();
+    relay
+        .handle_controller_control_state(
+            ai,
+            ig,
+            ControlStateRequest {
+                request_id: RequestId::new(),
+                session_id: session,
+                expected: Some(initial),
+                mode: Some(ControllerControlMode::FullAccess),
+                source: Some(ControlSource::Mcp),
+            },
+            &tx,
+        )
+        .await;
+    assert!(matches!(
+        rx.try_recv().unwrap(),
+        WireMessage::ControlStateResult(r) if r.error.is_none()
+    ));
+    let full = current_control(&relay, session).await;
+    assert_eq!(full.mode, ControllerControlMode::FullAccess);
+
+    let stream = RequestId::new();
+    let event = |action| DesktopEvent {
+        close_reason: None,
+        session,
+        stream,
+        action,
+    };
+    // 人工打开桌面进入观察模式，不应影响 MCP 完全控制权限。
+    relay
+        .desktop_controller(human, hg, event(Action::Open), &hs)
+        .await;
+    relay
+        .desktop_agent(
+            aid,
+            ag,
+            event(Action::Geometry {
+                epoch: 1,
+                width: 1920,
+                height: 1080,
+                lan: false,
+                clipboard: false,
+                mini_rtc: false,
+                crossdesk: false,
+            }),
+        )
+        .await;
+    assert_eq!(
+        current_control(&relay, session).await.mode,
+        ControllerControlMode::FullAccess
+    );
+    assert_eq!(
+        relay.state.lock().await.session_bindings[&session].permission_mode_for(ControllerKind::Ai),
+        PermissionMode::ControllerApproved
+    );
+    // 人工切换到桌面控制模式并获得现场键鼠租约，仍不得降级 MCP 权限。
+    relay
+        .desktop_controller(
+            human,
+            hg,
+            event(Action::Control {
+                enabled: true,
+                epoch: 1,
+            }),
+            &hs,
+        )
+        .await;
+    relay
+        .desktop_agent(
+            aid,
+            ag,
+            event(Action::Control {
+                enabled: true,
+                epoch: 2,
+            }),
+        )
+        .await;
+    assert!(relay.state.lock().await.session_bindings[&session].desktop_takeover);
+    let during_control = current_control(&relay, session).await;
+    assert_eq!(during_control.mode, ControllerControlMode::FullAccess);
+    assert_eq!(
+        relay.state.lock().await.session_bindings[&session].permission_mode_for(ControllerKind::Ai),
+        PermissionMode::ControllerApproved
+    );
+    while ae.try_recv().is_ok() {}
+    let mut ai_write = test_remote_request(session, run_command("echo ok", false));
+    ai_write.control_proof = Some(remoteops_protocol::ControlProof {
+        state: during_control.clone(),
+        basis: ControlBasis::FullAccess,
+    });
+    relay
+        .forward_controller_request(ai, ig, ai_write, &ais)
+        .await;
+    let forwarded = recv_authorized(&mut ae).await;
+    assert_eq!(forwarded.authorization.controller_kind, ControllerKind::Ai);
+
+    // 人工切回观察并关闭桌面后，MCP 仍保持完全控制。
+    relay
+        .desktop_controller(
+            human,
+            hg,
+            event(Action::Control {
+                enabled: false,
+                epoch: 2,
+            }),
+            &hs,
+        )
+        .await;
+    relay
+        .desktop_agent(
+            aid,
+            ag,
+            event(Action::Control {
+                enabled: false,
+                epoch: 3,
+            }),
+        )
+        .await;
+    relay
+        .desktop_controller(human, hg, event(Action::Closed), &hs)
+        .await;
+    assert!(!relay.state.lock().await.session_bindings[&session].desktop_takeover);
+    assert_eq!(
+        current_control(&relay, session).await.mode,
+        ControllerControlMode::FullAccess
+    );
 }

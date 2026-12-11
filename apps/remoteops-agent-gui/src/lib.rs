@@ -93,6 +93,39 @@ fn display_transfer_path(path: &Path) -> String {
     )
 }
 
+/// 仅在非显式配置且便携配置文件尚未存在时允许回退写入用户目录，避免只读便携文件在下次启动时遮蔽已保存配置。
+fn should_allow_portable_fallback(path: &Path, portable: &Path, explicit_config: bool) -> bool {
+    !(explicit_config || path == portable && portable.is_file())
+}
+
+/// 按产品规则保存配置文件；已有只读便携文件时拒绝静默回退到不会被优先加载的用户目录。
+fn save_config_for_product(
+    config: &AgentConfig,
+    profile: &ProductProfile,
+    path: &Path,
+    explicit_config: bool,
+) -> anyhow::Result<PathBuf> {
+    let portable = if profile.legacy_remoteops_paths {
+        remoteops_agent::default_agent_config_path()
+    } else {
+        profile.paths().portable_config
+    };
+    let existing_portable = !explicit_config && path == portable && portable.is_file();
+    let allow_fallback = should_allow_portable_fallback(path, &portable, explicit_config);
+    config
+        .save_for_product(profile, path, allow_fallback)
+        .map_err(|error| {
+            if existing_portable {
+                anyhow::anyhow!(
+                    "便携配置文件 {} 已存在且无法写入（可能为只读或缺少写权限）；已拒绝回退写入用户目录以免下次启动被便携配置遮蔽：{error:#}",
+                    path.display()
+                )
+            } else {
+                error
+            }
+        })
+}
+
 /// 使用当前系统的文件管理器打开传输目录。
 fn open_directory(path: &Path) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
@@ -346,6 +379,7 @@ impl Args {
             Ok(config) => StartupState::Ready {
                 config,
                 config_path: path,
+                explicit_config: self.config.is_some(),
                 demo: self.demo,
             },
             Err(error) => {
@@ -393,6 +427,8 @@ enum StartupState {
         config: AgentConfig,
         /// 保存证书指纹时使用的配置路径。
         config_path: PathBuf,
+        /// 是否由用户显式指定配置路径。
+        explicit_config: bool,
         /// 是否运行视觉演示。
         demo: bool,
     },
@@ -547,6 +583,8 @@ struct RemoteOpsAgentApp {
     setup: Option<AgentSetupForm>,
     /// 当前 Agent 配置文件路径。
     config_path: PathBuf,
+    /// 当前配置路径是否由用户显式指定。
+    explicit_config: bool,
     /// 等待本地用户确认的自签名或变化证书。
     certificate_confirmation: Option<CertificateConfirmation>,
     /// 当前连接状态。
@@ -728,6 +766,7 @@ impl RemoteOpsAgentApp {
             trust_worker: None,
             setup: None,
             config_path: active_agent_config_path(),
+            explicit_config: false,
             certificate_confirmation: None,
             status: UiStatus::Starting,
             agent_instance_id: None,
@@ -764,9 +803,11 @@ impl RemoteOpsAgentApp {
             StartupState::Ready {
                 config,
                 config_path,
+                explicit_config,
                 demo: startup_demo,
             } => {
                 app.config_path = config_path;
+                app.explicit_config = explicit_config;
                 app.relay.clone_from(&config.relay);
                 app.control_ui.config = Some(config.clone());
                 app.permission_control = AgentPermissionControl::from_config(&config);
@@ -783,6 +824,7 @@ impl RemoteOpsAgentApp {
             StartupState::Setup(setup) => {
                 app.relay.clone_from(&setup.relay);
                 app.config_path.clone_from(&setup.config_path);
+                app.explicit_config = setup.explicit_config;
                 app.setup = Some(setup);
             }
         }
@@ -1140,11 +1182,16 @@ impl RemoteOpsAgentApp {
                 return;
             }
         };
-        let save_result =
-            config.save_for_product(&self.profile, &setup.config_path, !setup.explicit_config);
+        let save_result = save_config_for_product(
+            &config,
+            &self.profile,
+            &setup.config_path,
+            setup.explicit_config,
+        );
         match save_result {
             Ok(path) => {
                 self.config_path = path;
+                self.explicit_config = setup.explicit_config;
                 self.setup = None;
                 self.begin_connect(config);
             }
@@ -1328,10 +1375,12 @@ impl RemoteOpsAgentApp {
             }
             CertificateAction::TrustAndSave => {
                 confirmation.config.tls_fingerprint = Some(confirmation.fingerprint.clone());
-                match confirmation
-                    .config
-                    .save_for_product(&self.profile, &self.config_path, true)
-                {
+                match save_config_for_product(
+                    &confirmation.config,
+                    &self.profile,
+                    &self.config_path,
+                    self.explicit_config,
+                ) {
                     Ok(path) => {
                         self.config_path = path;
                         self.begin_connect(confirmation.config);
@@ -2385,7 +2434,12 @@ impl RemoteOpsAgentApp {
             return;
         };
         config.default_full_control = full;
-        match config.save_for_product(&self.profile, &self.config_path, false) {
+        match save_config_for_product(
+            &config,
+            &self.profile,
+            &self.config_path,
+            self.explicit_config,
+        ) {
             Ok(path) => {
                 self.config_path = path;
                 self.control_ui.config = Some(config);
@@ -4479,6 +4533,7 @@ mod tests {
             trust_worker: None,
             setup: None,
             config_path: PathBuf::from("agent-config.json"),
+            explicit_config: false,
             certificate_confirmation: None,
             status: UiStatus::Waiting,
             agent_instance_id: None,
@@ -5055,6 +5110,48 @@ mod tests {
         assert!(!app.control_ui.config.as_ref().unwrap().default_full_control);
         assert!(app.control_ui.error.is_some());
         std::fs::remove_file(blocker).unwrap();
+    }
+
+    #[test]
+    fn explicit_config_flag_is_preserved_in_ready_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("explicit-agent.json");
+        let profile = ProductProfile {
+            env_prefix: "EXPLICIT_CONFIG_TEST".into(),
+            ..ProductProfile::default()
+        };
+        let config = AgentConfig {
+            relay: "relay.example.invalid:7443".into(),
+            server_name: "relay.example.invalid".into(),
+            ..AgentConfig::default()
+        };
+        config.save_file(&config_path).unwrap();
+        let args = Args::parse_for(
+            &profile,
+            [
+                "remoteops-agent-gui",
+                "--config",
+                config_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        let StartupState::Ready {
+            explicit_config, ..
+        } = args.into_product_startup(&profile)
+        else {
+            panic!("有效显式配置应进入 Ready 状态");
+        };
+        assert!(explicit_config);
+    }
+
+    #[test]
+    fn existing_portable_config_disables_user_fallback() {
+        let directory = tempfile::tempdir().unwrap();
+        let portable = directory.path().join("agent-config.json");
+        assert!(should_allow_portable_fallback(&portable, &portable, false));
+        assert!(!should_allow_portable_fallback(&portable, &portable, true));
+        std::fs::write(&portable, b"{}").unwrap();
+        assert!(!should_allow_portable_fallback(&portable, &portable, false));
     }
 
     #[test]

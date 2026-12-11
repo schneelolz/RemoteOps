@@ -3,10 +3,11 @@
 fn main() {
     use remoteops_desktop_media::{Decoder, Encoder};
     use std::time::{Duration, Instant};
-    let (w, h) = (1920, 1080);
+    let (w, h) = (1920_i32, 1080_i32);
+    let (w_usize, h_usize) = (1920_usize, 1080_usize);
     let mut enc = Encoder::new(w, h, 30, 6_000_000).expect("H.264 编码器");
     let mut dec = Decoder::new().expect("H.264 解码器");
-    let mut img = vec![80; w as usize * h as usize * 4];
+    let mut img = vec![80; w_usize * h_usize * 4];
     let mut compressed = vec![0; 2 * 1024 * 1024];
     let mut canvas = vec![0; img.len()];
     let start = Instant::now();
@@ -14,10 +15,10 @@ fn main() {
     let mut frames = 0_u32;
     let mut bytes = 0usize;
     let mut levels = [false; 2];
-    while start.elapsed() < Duration::from_secs(60) {
+    while start.elapsed() < Duration::from_mins(1) {
         let level = if sent % 30 < 15 { 30 } else { 210 };
         for y in 0..90 {
-            let row = &mut img[y * w as usize * 4..][..320 * 4];
+            let row = &mut img[y * w_usize * 4..][..320 * 4];
             row.fill(level);
         }
         let n = enc.encode(&img, &mut compressed).expect("合成帧编码");

@@ -7,7 +7,7 @@ use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use chrono::{DateTime, Utc};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use rand::{RngCore as _, rngs::OsRng};
-use remoteops_domain::{AgentInstanceId, ControllerOwnerId};
+use remoteops_domain::{AgentInstanceId, ControllerOwnerId, PairingCode};
 use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior, params};
 use serde::{Serialize, de::DeserializeOwned};
 use sha2::{Digest as _, Sha256};
@@ -172,16 +172,56 @@ impl PortalStore {
         mac.update(value);
         mac.finalize().into_bytes().into()
     }
-    fn code(&self, id: Uuid, nonce: i64) -> String {
+    fn candidate_code(&self, id: Uuid, nonce: i64) -> Option<String> {
+        // 保留 L、0、1；签发时避开容易与数字混淆的 I 和 O。
+        const ALPHABET: &[u8] = b"0123456789ABCDEFGHJKLMNPQRSTUVWXYZ";
+        const REJECT_BOUND: u8 = 238; // 34 * 7，消除模偏差
         let bytes = self.mac(
             b"remoteops-portal-code-v1\0",
             format!("{id}:{nonce}").as_bytes(),
         );
-        // 拒绝采样使九位码分布均匀；被拒绝时增加 nonce。
+        let mut candidate = String::with_capacity(9);
+        for &byte in &bytes[..9] {
+            if byte >= REJECT_BOUND {
+                return None;
+            }
+            candidate.push(char::from(ALPHABET[usize::from(byte % 34)]));
+        }
+        if !candidate.bytes().any(|b| b.is_ascii_digit())
+            || !candidate.bytes().any(|b| b.is_ascii_uppercase())
+        {
+            return None;
+        }
+        Some(candidate)
+    }
+    fn legacy_numeric_code(&self, id: Uuid, nonce: i64) -> String {
+        let bytes = self.mac(
+            b"remoteops-portal-code-v1\0",
+            format!("{id}:{nonce}").as_bytes(),
+        );
         format!(
             "{:09}",
             u32::from_be_bytes(bytes[..4].try_into().expect("摘要长度固定")) % 1_000_000_000
         )
+    }
+    fn replay_code(&self, id: Uuid, nonce: i64, expected_hash: &[u8]) -> PortalResult<String> {
+        if let Some(code) = self.candidate_code(id, nonce)
+            && self
+                .mac(b"remoteops-portal-code-index-v1\0", code.as_bytes())
+                .as_slice()
+                == expected_hash
+        {
+            return Ok(code);
+        }
+        let legacy = self.legacy_numeric_code(id, nonce);
+        if self
+            .mac(b"remoteops-portal-code-index-v1\0", legacy.as_bytes())
+            .as_slice()
+            == expected_hash
+        {
+            return Ok(legacy);
+        }
+        Err(PortalError::Storage)
     }
     fn resume_token(&self, id: Uuid) -> String {
         format!(
@@ -394,6 +434,10 @@ impl PortalStore {
         match asset.agent_id {
             Some(existing) if existing != agent_id => return Err(PortalError::Conflict),
             None => {
+                // 仅在首次写入绑定身份时要求目标与主体无待同步管理变更，
+                // 避免在待迁移/ACL 同步窗口内阻断已绑定 Agent 的只读身份复核。
+                admin::require_target_ready(&tx, target_id)?;
+                admin::require_principal_ready(&tx, asset.principal_id)?;
                 let owner = principal(&tx, asset.principal_id)?;
                 check_acl(&owner, &asset.asset_id)?;
                 if find_agent(&tx, agent_id)?.is_some() {
@@ -469,6 +513,52 @@ impl PortalStore {
         reserved_codes: &[String],
         now: DateTime<Utc>,
     ) -> PortalResult<IssuedInvitation> {
+        self.issue_inner(
+            principal_id,
+            asset_id,
+            target,
+            request,
+            reserved_codes,
+            now,
+            true,
+        )
+    }
+
+    /// 显式签发十分钟一次码并保留当前 Agent 会话标识，供三通道混合受管模式使用，避免打断原生 MCP 与人工桌面通道。
+    ///
+    /// # Errors
+    /// 主体无权访问、目标不匹配、活动授权或幂等参数冲突、邀请失效或持久化失败时返回错误。
+    pub fn issue_preserving_session(
+        &self,
+        principal_id: Uuid,
+        asset_id: &str,
+        target: TargetSnapshot,
+        request: IssueInvitationRequest,
+        reserved_codes: &[String],
+        now: DateTime<Utc>,
+    ) -> PortalResult<IssuedInvitation> {
+        self.issue_inner(
+            principal_id,
+            asset_id,
+            target,
+            request,
+            reserved_codes,
+            now,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn issue_inner(
+        &self,
+        principal_id: Uuid,
+        asset_id: &str,
+        target: TargetSnapshot,
+        request: IssueInvitationRequest,
+        reserved_codes: &[String],
+        now: DateTime<Utc>,
+        rotate_session: bool,
+    ) -> PortalResult<IssuedInvitation> {
         if request.idempotency_key.is_nil() {
             return Err(PortalError::InvalidInput);
         }
@@ -478,14 +568,20 @@ impl PortalStore {
         admin::require_target_ready(&tx, &asset.target_id)?;
         check_target(&asset, target)?;
         let fingerprint = encode(&(asset_id, target.agent_id, target.boot_id, &request))?;
-        let prior:Option<(String,String,i64)>=tx.query_row("SELECT id,request_data,nonce FROM portal_invitations WHERE principal_id=?1 AND idempotency_key=?2",params![principal_id.to_string(),request.idempotency_key.to_string()],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
-        if let Some((id, stored, nonce)) = prior {
+        let prior: Option<(String, String, i64, Vec<u8>)> = tx
+            .query_row(
+                "SELECT id,request_data,nonce,code_hash FROM portal_invitations WHERE principal_id=?1 AND idempotency_key=?2",
+                params![principal_id.to_string(), request.idempotency_key.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .optional()?;
+        if let Some((id, stored, nonce, code_hash)) = prior {
             if stored != fingerprint {
                 return Err(PortalError::Conflict);
             }
             let invitation = read_invitation(&tx, &id, now)?;
             require_issued(&invitation)?;
-            let code = self.code(parse_id(&id)?, nonce);
+            let code = self.replay_code(parse_id(&id)?, nonce, &code_hash)?;
             tx.commit()?;
             return Ok(IssuedInvitation {
                 invitation,
@@ -517,23 +613,20 @@ impl PortalStore {
             "UPDATE portal_assets SET revision=?1 WHERE target_id=?2",
             params![sql_revision(revision)?, asset.target_id],
         )?;
-        let target = TargetSnapshot {
-            session_id: remoteops_domain::SessionId::new(),
-            ..target
+        let target = if rotate_session {
+            TargetSnapshot {
+                session_id: remoteops_domain::SessionId::new(),
+                ..target
+            }
+        } else {
+            target
         };
         let id = Uuid::new_v4();
         let mut chosen = None;
-        for nonce in 0_i64..128 {
-            let bytes = self.mac(
-                b"remoteops-portal-code-v1\0",
-                format!("{id}:{nonce}").as_bytes(),
-            );
-            if u32::from_be_bytes(bytes[..4].try_into().map_err(|_| PortalError::Storage)?)
-                >= 4_000_000_000
-            {
+        for nonce in 0_i64..256 {
+            let Some(code) = self.candidate_code(id, nonce) else {
                 continue;
-            }
-            let code = self.code(id, nonce);
+            };
             if reserved_codes.contains(&code) {
                 continue;
             }
@@ -591,26 +684,30 @@ impl PortalStore {
     /// # Errors
     /// 数据库查询失败时返回错误。
     pub fn code_reserved(&self, code: &str, _now: DateTime<Utc>) -> PortalResult<bool> {
-        if code.len() != 9 || !code.bytes().all(|v| v.is_ascii_digit()) {
+        let Ok(parsed) = PairingCode::parse(code) else {
             return Ok(false);
-        }
+        };
         Ok(self.db()?.query_row(
             "SELECT EXISTS(SELECT 1 FROM portal_invitations WHERE code_hash=?1)",
             params![
-                self.mac(b"remoteops-portal-code-index-v1\0", code.as_bytes())
-                    .as_slice()
+                self.mac(
+                    b"remoteops-portal-code-index-v1\0",
+                    parsed.as_str().as_bytes()
+                )
+                .as_slice()
             ],
             |r| r.get(0),
         )?)
     }
     fn lookup_code(&self, db: &Connection, code: &str) -> PortalResult<String> {
-        if code.len() != 9 || !code.bytes().all(|v| v.is_ascii_digit()) {
-            return Err(PortalError::Unauthorized);
-        }
+        let parsed = PairingCode::parse(code).map_err(|_| PortalError::Unauthorized)?;
         db.query_row(
             "SELECT id FROM portal_invitations WHERE code_hash=?1",
             [self
-                .mac(b"remoteops-portal-code-index-v1\0", code.as_bytes())
+                .mac(
+                    b"remoteops-portal-code-index-v1\0",
+                    parsed.as_str().as_bytes(),
+                )
                 .as_slice()],
             |r| r.get(0),
         )

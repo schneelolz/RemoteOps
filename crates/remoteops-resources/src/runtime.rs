@@ -768,6 +768,24 @@ impl ResourceManager {
         tool_name: &str,
         arguments: Value,
     ) -> Result<Value> {
+        if tool_name.starts_with("__remoteops_") {
+            return Err(ResourceError::before(
+                "invalid_call",
+                "工具名或 JSON 参数无效",
+            ));
+        }
+        self.call_internal(session_id, instance_id, tool_name, arguments, false)
+            .await
+    }
+
+    pub(super) async fn call_internal(
+        &self,
+        session_id: &str,
+        instance_id: &str,
+        tool_name: &str,
+        arguments: Value,
+        allow_internal_password: bool,
+    ) -> Result<Value> {
         let handle = self
             .instances()
             .get(instance_id)
@@ -792,11 +810,12 @@ impl ResourceManager {
             .try_lock()
             .map_err(|_| ResourceError::before("instance_busy", "资源实例正在执行另一调用"))?;
         let mut instance = state.take().ok_or_else(ResourceError::unknown)?;
-        if (!instance.tools.iter().any(|tool| tool.name == tool_name)
-            && !matches!(
+        let internal_password = allow_internal_password
+            && matches!(
                 tool_name,
                 "__remoteops_prepare_password" | "__remoteops_fill_password"
-            ))
+            );
+        if (!internal_password && !instance.tools.iter().any(|tool| tool.name == tool_name))
             || !arguments.is_object()
             || serde_json::to_vec(&arguments).map_or(true, |bytes| bytes.len() > 1024 * 1024)
         {
@@ -818,7 +837,7 @@ impl ResourceManager {
         };
         let seconds = instance.tool.timeout_secs;
         let result = tokio::select! {
-            result = timeout(Duration::from_secs(seconds), instance.call(tool_name, arguments)) => result.unwrap_or_else(|_| Err(ResourceError::unknown())),
+            result = timeout(Duration::from_secs(seconds), instance.call(tool_name, arguments, internal_password)) => result.unwrap_or_else(|_| Err(ResourceError::unknown())),
             _ = cancel.changed() => Err(ResourceError::unknown()),
         };
         // Future 在任意 await 被取消时 instance 自动 Drop，state 保持 None。
@@ -1346,11 +1365,18 @@ impl Instance {
         Ok(())
     }
 
-    async fn call(&mut self, name: &str, arguments: Value) -> Result<Value> {
-        if matches!(
-            name,
-            "__remoteops_prepare_password" | "__remoteops_fill_password"
-        ) {
+    async fn call(
+        &mut self,
+        name: &str,
+        arguments: Value,
+        allow_internal_password: bool,
+    ) -> Result<Value> {
+        if allow_internal_password
+            && matches!(
+                name,
+                "__remoteops_prepare_password" | "__remoteops_fill_password"
+            )
+        {
             return self.password_operation(name, arguments).await;
         }
         let mut result = self.call_regular(name, arguments).await?;
@@ -1812,6 +1838,14 @@ mod tests {
                 .unwrap_err()
                 .retry_safe
         );
+        for internal in ["__remoteops_prepare_password", "__remoteops_fill_password"] {
+            let err = manager
+                .call("a", "missing", internal, json!({}))
+                .await
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_call");
+            assert!(err.retry_safe);
+        }
         manager.stop_all().await.unwrap();
     }
 }

@@ -660,6 +660,21 @@ fn io_error<T>(_: T) -> ResourceError {
 /// # Errors
 /// 文件超过 1 GiB、ZIP 损坏或条目不安全时拒绝。
 pub fn validate_archive(path: &Path) -> Result<()> {
+    let target = tempfile::tempdir().map_err(io_error)?;
+    validate_archive_at(path, target.path())
+}
+
+/// 在指定受控父目录内创建临时解压目录并校验 ZIP，避免占用系统全局临时目录。
+///
+/// # Errors
+/// 文件超过 1 GiB、ZIP 损坏或条目不安全时拒绝。
+pub fn validate_archive_in(path: &Path, scratch_parent: &Path) -> Result<()> {
+    reject_link(scratch_parent)?;
+    let target = tempfile::tempdir_in(scratch_parent).map_err(io_error)?;
+    validate_archive_at(path, target.path())
+}
+
+fn validate_archive_at(path: &Path, target: &Path) -> Result<()> {
     reject_link(path)?;
     let size = fs::metadata(path).map_err(io_error)?.len();
     if size == 0 || size > 1024 * 1024 * 1024 {
@@ -668,8 +683,7 @@ pub fn validate_archive(path: &Path) -> Result<()> {
             "ZIP 大小必须在 1 GiB 以内",
         ));
     }
-    let target = tempfile::tempdir().map_err(io_error)?;
-    extract(path, target.path(), "validation")
+    extract(path, target, "validation")
 }
 
 #[cfg(test)]

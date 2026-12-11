@@ -140,6 +140,65 @@ if (Test-Path -LiteralPath $agentGui -PathType Leaf) {
     }
 }
 
+function Get-ManifestPropertyValue {
+    param([object]$Object, [string[]]$Names)
+    foreach ($name in $Names) {
+        $property = $Object.PSObject.Properties[$name]
+        if ($null -ne $property -and $null -ne $property.Value) {
+            return $property.Value
+        }
+    }
+    return $null
+}
+
+# Verify every listed file in all release manifests (Windows array manifests and MCP/Skill object manifests).
+foreach ($manifestFile in Get-ChildItem -LiteralPath $resolvedArtifactRoot -Recurse -File -Filter 'manifest.json') {
+    $manifestDirectory = $manifestFile.DirectoryName
+    $manifestDocument = Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json
+    $filesProperty = if ($manifestDocument -is [array]) { $null } else { $manifestDocument.PSObject.Properties['files'] }
+    $manifestEntries = if ($manifestDocument -is [array]) {
+        @($manifestDocument)
+    }
+    elseif ($null -ne $filesProperty) {
+        @($filesProperty.Value)
+    }
+    else {
+        @()
+    }
+    if ($manifestEntries.Count -eq 0) {
+        throw "manifest.json 缺少文件条目：$($manifestFile.FullName)"
+    }
+    $manifestSeen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $manifestEntries) {
+        $file = [string](Get-ManifestPropertyValue -Object $entry -Names @('file', 'File'))
+        $bytesValue = Get-ManifestPropertyValue -Object $entry -Names @('bytes', 'Length')
+        $expectedHash = [string](Get-ManifestPropertyValue -Object $entry -Names @('sha256', 'Sha256'))
+        if ([string]::IsNullOrWhiteSpace($file) -or
+            $null -eq $bytesValue -or
+            [IO.Path]::IsPathRooted($file) -or
+            $file -match '(^|[\\/])\.\.?([\\/]|$)|:|^/' -or
+            -not $manifestSeen.Add($file) -or
+            [long]$bytesValue -lt 0 -or
+            $expectedHash -notmatch '^[0-9a-fA-F]{64}$') {
+            throw 'manifest.json 包含重复、越界或无效的文件条目。'
+        }
+        $expectedBytes = [long]$bytesValue
+        $normalizedFile = $file.Replace('\', [IO.Path]::DirectorySeparatorChar).Replace('/', [IO.Path]::DirectorySeparatorChar)
+        $path = Join-Path $manifestDirectory $normalizedFile
+        if (-not (Test-Path -LiteralPath $path -PathType Leaf)) {
+            throw "manifest.json 列出的文件不存在：$file"
+        }
+        $item = Get-Item -LiteralPath $path -Force
+        if ($item.Length -ne $expectedBytes) {
+            throw "manifest.json 中的文件大小不匹配：$file"
+        }
+        $actualHash = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($actualHash -cne $expectedHash.ToLowerInvariant()) {
+            throw "manifest.json 中的 SHA-256 不匹配：$file"
+        }
+    }
+}
+
 $userProfile = [Environment]::GetFolderPath('UserProfile')
 $cargoHome = if ([string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
     Join-Path $userProfile '.cargo'
