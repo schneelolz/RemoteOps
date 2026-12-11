@@ -1,8 +1,11 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, ref, watch } from "vue";
 import * as c from "../services/operations";
 import ColumnPicker from "../components/ColumnPicker.vue";
 import EmptyState from "../components/EmptyState.vue";
+
+const page = ref(1);
+const pageSize = ref(50);
 
 const rows = computed(() => c.filteredAgents());
 const eligible = computed(() => rows.value.filter(c.canShutdownAgent));
@@ -13,6 +16,27 @@ const allChecked = computed(
 );
 const onlineCount = computed(
   () => c.agents.filter((a) => a.status === "online").length,
+);
+const offlineCount = computed(() => c.agents.length - onlineCount.value);
+
+const totalPages = computed(() =>
+  Math.max(1, Math.ceil(rows.value.length / pageSize.value)),
+);
+const currentPage = computed(() =>
+  Math.min(totalPages.value, Math.max(1, page.value)),
+);
+const pagedRows = computed(() =>
+  rows.value.slice(
+    (currentPage.value - 1) * pageSize.value,
+    currentPage.value * pageSize.value,
+  ),
+);
+
+watch(
+  () => [c.state.agentKeyword, c.state.agentStatus, pageSize.value],
+  () => {
+    page.value = 1;
+  },
 );
 
 type Agent = (typeof c.agents)[number];
@@ -55,14 +79,14 @@ function isMonoKey(key: string) {
       </div>
       <div class="page-header-actions">
         <button
-          class="btn btn-secondary"
+          class="btn btn-secondary btn-sm"
           :disabled="!c.state.selectedAgents.size || c.state.shutdownBusy"
           @click="c.openAgentShutdown(false)"
         >
           关闭所选（{{ c.state.selectedAgents.size }}）
         </button>
         <button
-          class="btn btn-danger"
+          class="btn btn-danger btn-sm"
           :disabled="!c.agents.some(c.canShutdownAgent) || c.state.shutdownBusy"
           @click="c.openAgentShutdown(true)"
         >
@@ -71,40 +95,65 @@ function isMonoKey(key: string) {
       </div>
     </header>
 
-    <div class="filter-toolbar tools-toolbar">
+    <div class="filter-toolbar tools-toolbar compact-toolbar">
+      <div class="status-pills" role="group" aria-label="按在线状态快速筛选">
+        <button
+          type="button"
+          class="status-pill-btn"
+          :class="{ active: c.state.agentStatus === 'ALL' }"
+          @click="c.state.agentStatus = 'ALL'"
+        >
+          <span>全部</span>
+          <strong>{{ c.agents.length }}</strong>
+        </button>
+        <button
+          type="button"
+          class="status-pill-btn"
+          :class="{ active: c.state.agentStatus === 'online' }"
+          @click="c.state.agentStatus = 'online'"
+        >
+          <span>在线</span>
+          <strong>{{ onlineCount }}</strong>
+        </button>
+        <button
+          type="button"
+          class="status-pill-btn"
+          :class="{ active: c.state.agentStatus === 'offline' }"
+          @click="c.state.agentStatus = 'offline'"
+        >
+          <span>离线</span>
+          <strong>{{ offlineCount }}</strong>
+        </button>
+      </div>
+
       <div class="input-group toolbar-search">
-        <label class="input-label" for="agent-search">搜索节点</label>
+        <label class="sr-only" for="agent-search">搜索节点</label>
         <input
           id="agent-search"
           v-model="c.state.agentKeyword"
           class="input"
           type="search"
-          placeholder="搜索计算机名、Agent ID 或操作系统…"
+          placeholder="搜索计算机名、Agent ID、MAC 或操作系统…"
         />
       </div>
-      <div class="input-group toolbar-select">
-        <label class="input-label" for="agent-status-filter">节点状态</label>
-        <select
-          id="agent-status-filter"
-          v-model="c.state.agentStatus"
-          class="select"
-        >
-          <option value="ALL">全部状态</option>
-          <option value="online">在线</option>
-          <option value="offline">离线</option>
-        </select>
-      </div>
+
+      <button
+        v-if="c.state.agentKeyword || c.state.agentStatus !== 'ALL'"
+        type="button"
+        class="btn btn-ghost btn-sm"
+        @click="
+          c.state.agentKeyword = '';
+          c.state.agentStatus = 'ALL';
+        "
+      >
+        重置
+      </button>
+
       <ColumnPicker scope="agents" :definitions="c.agentColumnDefinitions" />
     </div>
 
     <section class="table-container">
-      <div class="table-header-bar">
-        <span class="table-helper-text">
-          在线 <strong>{{ onlineCount }}</strong> 台 · 当前显示
-          <strong>{{ rows.length }}</strong> / {{ c.agents.length }} 台节点
-        </span>
-      </div>
-      <div v-if="rows.length" class="table-wrapper">
+      <div v-if="pagedRows.length" class="table-wrapper">
         <table class="ops-table">
           <thead>
             <tr>
@@ -131,7 +180,7 @@ function isMonoKey(key: string) {
           </thead>
           <tbody>
             <tr
-              v-for="a in rows"
+              v-for="a in pagedRows"
               :key="a.id"
               :class="{ 'selected-row': c.state.selectedAgents.has(a.id) }"
               @click="c.openAgentDrawer(a.id)"
@@ -194,7 +243,18 @@ function isMonoKey(key: string) {
                   <span class="control-mode-dot" aria-hidden="true"></span>
                   {{ value(a, key) }}
                 </span>
-                <span v-else :class="{ 'font-mono': isMonoKey(key) }">
+                <span
+                  v-else
+                  :class="{
+                    'font-mono': isMonoKey(key),
+                    'agent-mono-cell': key === 'session' || key === 'agentId',
+                  }"
+                  :title="
+                    key === 'session' || key === 'agentId'
+                      ? String(value(a, key))
+                      : undefined
+                  "
+                >
                   {{ value(a, key) }}
                 </span>
               </td>
@@ -229,6 +289,43 @@ function isMonoKey(key: string) {
         title="没有匹配的节点"
         description="调整筛选条件，或等待现场 Agent 主动连接到 Relay。"
       />
+      <footer v-if="rows.length" class="table-pagination">
+        <span role="status">
+          在线 <strong>{{ onlineCount }}</strong> 台 · 匹配
+          <strong>{{ rows.length }}</strong> / {{ c.agents.length }} 台 · 第
+          {{ currentPage }} / {{ totalPages }} 页
+        </span>
+        <div class="table-pagination-controls">
+          <label class="page-size-label">
+            <span>每页</span>
+            <select
+              v-model.number="pageSize"
+              class="select"
+              aria-label="每页节点数"
+            >
+              <option :value="25">25 台</option>
+              <option :value="50">50 台</option>
+              <option :value="100">100 台</option>
+            </select>
+          </label>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            :disabled="currentPage <= 1"
+            @click="page = Math.max(1, currentPage - 1)"
+          >
+            上一页
+          </button>
+          <button
+            type="button"
+            class="btn btn-secondary btn-sm"
+            :disabled="currentPage >= totalPages"
+            @click="page = Math.min(totalPages, currentPage + 1)"
+          >
+            下一页
+          </button>
+        </div>
+      </footer>
     </section>
   </div>
 </template>

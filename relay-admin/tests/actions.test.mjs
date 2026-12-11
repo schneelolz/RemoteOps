@@ -650,7 +650,15 @@ function loadTcpForwardViewScript(apiFetchImpl) {
     .join("\n");
   const context = vm.createContext({
     ref: (value) => ({ value }),
+    computed: (fn) => ({
+      get value() {
+        return fn();
+      },
+    }),
+    watch: () => {},
     onMounted: () => {},
+    onBeforeUnmount: () => {},
+    state: { unsavedViews: new Set() },
     apiFetch: apiFetchImpl,
     randomUuid: () => "11111111-2222-4333-8444-555555555555",
     structuredClone,

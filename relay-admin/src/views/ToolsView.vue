@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, watch } from "vue";
 import { useRoute } from "vue-router";
-import { Plus, Upload, RefreshCw } from "@lucide/vue";
+import { Plus, Upload } from "@lucide/vue";
 import * as c from "../services/operations";
 import type { Catalog, ManagedTool, SyncStatus } from "../models";
 import EmptyState from "../components/EmptyState.vue";
@@ -164,51 +164,36 @@ function platformBadgeClass(t: ManagedTool) {
       <div class="action-row">
         <button
           v-if="section === 'list'"
-          class="btn btn-primary"
+          class="btn btn-primary btn-sm"
           :disabled="disabled"
           @click="c.openToolCenterEditor()"
         >
-          <Plus :size="16" aria-hidden="true" />
+          <Plus :size="15" aria-hidden="true" />
           <span>新增工具</span>
-        </button>
-        <button
-          class="btn btn-secondary"
-          :disabled="tc.busy || tc.loading"
-          @click="c.refreshToolsData()"
-        >
-          <RefreshCw :size="15" aria-hidden="true" />
-          <span>{{ tc.loading ? "正在读取…" : "刷新" }}</span>
         </button>
       </div>
     </header>
     <p v-if="tc.error" class="mcp-error" role="alert">{{ tc.error }}</p>
 
     <template v-if="section === 'settings'">
-      <section class="card tools-policy">
-        <div>
-          <div class="card-title-row">
-            <h2 class="section-title">工具分发与运行</h2>
-            <span
-              class="badge"
-              :class="catalog?.enabled ? 'badge-online' : 'badge-offline'"
-            >
-              <span class="badge-dot" aria-hidden="true"></span>
-              {{ catalog?.enabled ? "已开启" : "已关闭" }}
-            </span>
-          </div>
-          <p class="section-desc">
+      <section class="card compact-policy-bar">
+        <div class="compact-policy-main">
+          <h2 class="compact-policy-title">工具分发与运行</h2>
+          <span
+            class="badge"
+            :class="catalog?.enabled ? 'badge-online' : 'badge-offline'"
+          >
+            <span class="badge-dot" aria-hidden="true"></span>
+            {{ catalog?.enabled ? "已开启" : "已关闭" }}
+          </span>
+          <span class="tag">修订 #{{ catalog?.revision ?? "—" }}</span>
+          <span class="compact-policy-hint">
             {{
               catalog?.enabled
-                ? "已开启，Agent 可按现有授权运行已启用的工具。"
-                : "当前关闭；可维护资料及测试记录，开启后才允许分发、启动与调用。"
+                ? "Agent 可按现有授权运行已启用的工具。"
+                : "当前关闭；可维护资料与测试记录，开启后才允许分发、启动与调用。"
             }}
-          </p>
-          <p class="mcp-note">
-            目录修订
-            {{
-              catalog?.revision ?? "尚未读取"
-            }}。未验证不代表不兼容，测试记录只覆盖实际系统与接口。
-          </p>
+          </span>
         </div>
         <label class="tool-permission permission-pill">
           <input
@@ -293,20 +278,32 @@ function platformBadgeClass(t: ManagedTool) {
 
     <template v-else-if="section === 'sync'">
       <section class="tools-sync-section">
-        <div class="tools-sync-summary">
-          <span
+        <div
+          class="tools-sync-summary"
+          role="group"
+          aria-label="按同步状态快速筛选"
+        >
+          <button
             v-for="(label, key) in labels"
             :key="key"
+            type="button"
             class="sync-stat-chip"
+            :class="{ active: tc.nodeFilter === key }"
+            @click="
+              c.filterToolNodes(
+                tc.nodeFilter === key ? 'all' : key,
+                'nodeFilter',
+              )
+            "
           >
             <span class="sync-stat-label">{{ label }}</span>
             <strong class="font-mono">{{ counts[key] }}</strong>
-          </span>
+          </button>
         </div>
 
-        <div class="filter-toolbar tools-toolbar">
+        <div class="filter-toolbar tools-toolbar compact-toolbar">
           <div class="input-group toolbar-search">
-            <label for="tools-node-search" class="input-label">搜索节点</label>
+            <label for="tools-node-search" class="sr-only">搜索节点</label>
             <input
               id="tools-node-search"
               class="input"
@@ -322,7 +319,7 @@ function platformBadgeClass(t: ManagedTool) {
             />
           </div>
           <div class="input-group toolbar-select">
-            <label for="tools-node-filter" class="input-label">同步状态</label>
+            <label for="tools-node-filter" class="sr-only">同步状态</label>
             <select
               id="tools-node-filter"
               class="select"
@@ -428,9 +425,9 @@ function platformBadgeClass(t: ManagedTool) {
     </template>
 
     <template v-else>
-      <div class="filter-toolbar tools-toolbar">
+      <div class="filter-toolbar tools-toolbar compact-toolbar">
         <div class="input-group toolbar-search">
-          <label for="tools-search" class="input-label">搜索工具</label>
+          <label for="tools-search" class="sr-only">搜索工具</label>
           <input
             id="tools-search"
             v-model="tc.keyword"
@@ -440,7 +437,7 @@ function platformBadgeClass(t: ManagedTool) {
           />
         </div>
         <div class="input-group toolbar-select">
-          <label for="tools-filter" class="input-label">启用状态</label>
+          <label for="tools-filter" class="sr-only">启用状态</label>
           <select id="tools-filter" v-model="tc.filter" class="select">
             <option value="all">全部工具</option>
             <option value="enabled">已启用</option>
@@ -448,11 +445,11 @@ function platformBadgeClass(t: ManagedTool) {
           </select>
         </div>
         <button
-          class="btn btn-secondary"
+          class="btn btn-secondary btn-sm"
           :disabled="disabled"
           @click="c.openToolPackageImport()"
         >
-          <Upload :size="15" aria-hidden="true" />
+          <Upload :size="14" aria-hidden="true" />
           <span>上传 / 导入包</span>
         </button>
       </div>

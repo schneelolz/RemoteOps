@@ -137,7 +137,7 @@ async function save() {
       <p v-if="error" class="mcp-error" role="alert">{{ error }}</p>
 
       <div class="settings-form-actions">
-        <button type="submit" class="btn btn-primary" :disabled="busy">
+        <button type="submit" class="btn btn-primary btn-sm" :disabled="busy">
           {{ busy ? "正在保存…" : "确认修改密码" }}
         </button>
       </div>

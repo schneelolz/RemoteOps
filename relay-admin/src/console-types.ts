@@ -203,6 +203,7 @@ export interface ConsoleState {
   activeModal: string | null;
   modalTargetData: ModalTarget | null;
   stopInputText: string;
+  unsavedViews: Set<string>;
   mcp: McpState;
   toolCenter: ToolCenterState;
   filters: {

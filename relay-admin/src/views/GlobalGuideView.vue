@@ -1,16 +1,32 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RefreshCw, Save } from "@lucide/vue";
 import { apiFetch } from "../services/core.js";
+import { state } from "../services/store.js";
 
 const MAX_BYTES = 32768;
 const markdown = ref("");
+const savedMarkdown = ref("");
 const revision = ref(0);
 const updatedAt = ref<string | null>(null);
 const loading = ref(false);
 const saving = ref(false);
+const loaded = ref(false);
 const error = ref("");
 const saved = ref(false);
+
+const isDirty = computed(
+  () => loaded.value && markdown.value !== savedMarkdown.value,
+);
+
+watch(isDirty, (dirty) => {
+  if (dirty) state.unsavedViews.add("global-guide");
+  else state.unsavedViews.delete("global-guide");
+});
+
+onBeforeUnmount(() => {
+  state.unsavedViews.delete("global-guide");
+});
 
 function byteLength(value: string) {
   return new globalThis.TextEncoder().encode(value).length;
@@ -27,8 +43,10 @@ async function load() {
   try {
     const data = await apiFetch("/api/admin/global-guide");
     markdown.value = String(data?.markdown || "");
+    savedMarkdown.value = markdown.value;
     revision.value = Number(data?.revision || 0);
     updatedAt.value = data?.updated_at || null;
+    loaded.value = true;
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : "全局指引读取失败";
   } finally {
@@ -52,6 +70,7 @@ async function save() {
     });
     revision.value = Number(data?.revision || 0);
     updatedAt.value = data?.updated_at || null;
+    savedMarkdown.value = markdown.value;
     saved.value = true;
   } catch (cause) {
     error.value = cause instanceof Error ? cause.message : "全局指引保存失败";
@@ -74,8 +93,13 @@ onMounted(load);
         </p>
       </div>
       <div class="page-header-actions">
-        <button class="btn btn-secondary" :disabled="loading" @click="load">
-          <RefreshCw :size="15" aria-hidden="true" />
+        <span v-if="isDirty" class="badge badge-degraded">有未保存修改</span>
+        <button
+          class="btn btn-secondary btn-sm"
+          :disabled="loading"
+          @click="load"
+        >
+          <RefreshCw :size="14" aria-hidden="true" />
           <span>{{ loading ? "读取中…" : "重新读取" }}</span>
         </button>
       </div>
@@ -125,8 +149,8 @@ onMounted(load);
 
       <div class="mcp-form-actions">
         <span class="mcp-note">提交时附带期望修订号，防止覆盖并发修改。</span>
-        <button type="submit" class="btn btn-primary" :disabled="saving">
-          <Save :size="16" aria-hidden="true" />
+        <button type="submit" class="btn btn-primary btn-sm" :disabled="saving">
+          <Save :size="15" aria-hidden="true" />
           <span>{{ saving ? "保存中…" : "保存全局指引" }}</span>
         </button>
       </div>

@@ -90,10 +90,12 @@ router.beforeEach((to, from) => {
   }
   if (
     (c.state.toolCenter.guideDraft !== null ||
-      (c.state.toolCenter.draft && c.state.activeModal === "toolCenterEdit")) &&
+      (c.state.toolCenter.draft && c.state.activeModal === "toolCenterEdit") ||
+      c.state.unsavedViews.size > 0) &&
     !confirm("有未保存的修改，确定离开？")
   )
     return false;
+  c.state.unsavedViews.clear();
   return true;
 });
 onMounted(async () => {
@@ -210,7 +212,15 @@ onBeforeUnmount(() => {
             </div>
             <div class="relay-name-box">
               <strong class="relay-name">{{ c.relayInfo.address }}</strong>
-              <span class="relay-addr font-mono">{{ c.relayInfo.host }}</span>
+              <span
+                v-if="
+                  c.relayInfo.host &&
+                  c.relayInfo.host !== '-' &&
+                  c.relayInfo.host !== c.relayInfo.address
+                "
+                class="relay-addr font-mono"
+                >{{ c.relayInfo.host }}</span
+              >
             </div>
           </div>
         </div>

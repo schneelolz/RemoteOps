@@ -109,7 +109,7 @@ import * as c from "../services/operations";
           >
         </div>
         <div>
-          <RouterLink class="btn btn-secondary" to="/mcp"
+          <RouterLink class="btn btn-secondary btn-sm" to="/mcp"
             >前往管理 MCP 客户端</RouterLink
           >
         </div>
