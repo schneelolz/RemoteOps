@@ -68,6 +68,19 @@ fn permission_control(read_only: bool) -> AgentPermissionControl {
     control
 }
 
+fn format_host_error(message: &str) -> String {
+    let trimmed = message.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 80
+        || !trimmed
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.' | ':'))
+    {
+        return "host_rejected".to_string();
+    }
+    format!("host_business_error:{trimmed}")
+}
+
 fn error_code(message: &str) -> &'static str {
     let lower = message.to_lowercase();
     if lower.contains("certificate") || lower.contains("证书") || lower.contains("指纹") {
@@ -293,7 +306,7 @@ async fn main() -> anyhow::Result<()> {
             let Some(method) = message.method.as_deref() else {
                 if let Some(id) = message.id.as_ref().and_then(Value::as_str) {
                     let sender = pending.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(id);
-                    if let Some(sender) = sender { let _ = sender.send(if message.error.is_some() { Err(anyhow::anyhow!("host_rejected")) } else { Ok(message.result.unwrap_or(Value::Null)) }); }
+                    if let Some(sender) = sender { let _ = sender.send(if let Some(err) = message.error { Err(anyhow::anyhow!("{}", format_host_error(&err.message))) } else { Ok(message.result.unwrap_or(Value::Null)) }); }
                 }
                 continue;
             };
@@ -322,7 +335,7 @@ async fn main() -> anyhow::Result<()> {
                                             AgentEvent::Connecting => Some(json!({"state":"connecting"})),
                                             AgentEvent::Reconnecting { message, .. } => Some(json!({"state":"offline","code":error_code(&message)})),
                                             AgentEvent::OperationLog(log) if log.message.starts_with("startup_phase=") => { let _ = event_output.send(Message::request(None, "bridge.timing", json!({"measurement":log.message}))).await; None },
-                                            AgentEvent::LeaseRenewed { lease_expires_at } => { let mut current = event_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner); current["leaseExpiresAt"] = json!(lease_expires_at); None },
+                                            AgentEvent::LeaseRenewed { lease_expires_at } => { let mut current = event_status.lock().unwrap_or_else(std::sync::PoisonError::into_inner); current["leaseExpiresAt"] = json!(lease_expires_at); Some(current.clone()) },
                                             AgentEvent::Stopped => Some(json!({"state":"stopped"})),
                                             _ => None,
                                         };
