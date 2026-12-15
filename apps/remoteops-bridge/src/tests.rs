@@ -120,3 +120,17 @@ fn configure_applies_read_only_default_and_capability_limits() {
     assert!(!options.capability_policy.allows("ssh"));
     let _ = std::fs::remove_dir_all(input.data_root.expect("测试数据目录应存在"));
 }
+
+#[test]
+fn format_host_error_preserves_safe_business_codes() {
+    assert_eq!(
+        format_host_error("hardware_disabled"),
+        "host_business_error:hardware_disabled"
+    );
+    assert_eq!(
+        format_host_error("  tool_unavailable "),
+        "host_business_error:tool_unavailable"
+    );
+    assert_eq!(format_host_error(""), "host_rejected");
+    assert_eq!(format_host_error("bad\nline"), "host_rejected");
+}
