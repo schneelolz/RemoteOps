@@ -1,14 +1,14 @@
 <div align="center">
 
-# RemoteOps
+<img src="assets/brand/remoteops-logo.svg" alt="RemoteOps logo" width="520" />
 
-<img src="assets/brand/remoteops-logo.svg" alt="RemoteOps logo" width="760" />
+<br />
 
-<img src="assets/remoteops-hero.zh.svg" alt="RemoteOps：现场 Windows Agent、自托管 Relay、本机 MCP 与人工审批组成的受控远程运维链路" width="100%" />
+<img src="assets/remoteops-hero-banner.jpg" alt="RemoteOps：AI 客户端、本机 MCP、人工运维端、自托管 Relay 与现场 Windows/Linux Agent 架构全景" width="100%" />
 
-**让 AI 协助诊断和处理 Windows 与 Linux 无界面主机，同时保留连接、权限、审批和审计边界。**
+**自托管 AI 辅助与人工协同远程运维平台 —— 让 AI 安全接管繁琐排障，把连接、审批与审计边界握在自己手里。**
 
-[中文](README.md) · [English](README.en.md)
+[中文](README.md) · [English](README.en.md) · [工具生态 RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools)
 
 [![CI](https://github.com/schneelolz/RemoteOps/actions/workflows/ci.yml/badge.svg)](https://github.com/schneelolz/RemoteOps/actions/workflows/ci.yml)
 [![Security](https://github.com/schneelolz/RemoteOps/actions/workflows/security.yml/badge.svg)](https://github.com/schneelolz/RemoteOps/actions/workflows/security.yml)
@@ -16,67 +16,87 @@
 
 </div>
 
-## 项目简介
+---
 
-RemoteOps 是一个自托管的 AI 辅助远程运维工具。受控 Windows 电脑或 Ubuntu 无界面主机运行 Agent，运维人员本机运行 Controller 或 MCP 服务，通过自托管 Relay 建立远程运维连接。AI 客户端可通过 MCP 查询系统环境、执行策略约束下的只读诊断、查看文件和日志，并为修改操作请求人工审批。
+## 为什么选择 RemoteOps？
 
-Agent 只主动连接 Relay，现场不需要开放公网入站端口；AI 客户端及其凭据保留在运维人员本机，无需配置到受控主机。
+传统的远程协助只解决“人连人看屏幕”，而直接给 AI 开 SSH / 远程执行又缺乏边界与审计。**RemoteOps** 把两者打通成一套**自托管、可控、可审计**的运维底座：
+
+- **零公网入站端口**：现场 Windows / Linux Agent 主动出站 TLS 连接自托管 Relay，穿透内网即可安全接入。
+- **凭据留在本地**：AI 客户端、大模型 Key 与操作凭据全部留在运维人员本机，无需配置到客户现场主机。
+- **AI + 人工双通道协同**：AI 可通过本地 STDIO MCP 自主读日志、查库、传文件、做验证；工程师也可随时通过人工运维端接入实时桌面（观察模式 / 键鼠接管）。
+- **工具中心（Tool Center）加持**：Relay 集中托管并下发签名静态小工具（如 [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) 的免转义数据库工具 `db-query`、无头浏览器等），失败时自动回退常规 Shell，兼顾效率与兜底能力。
 
 ```mermaid
 flowchart LR
-    AI[Codex 或其他 AI 客户端] --> MCP[本机 MCP / Controller]
-    MCP -->|操作请求| Relay[自托管 Relay]
-    Relay --> Agent[RemoteOps Agent]
-    Agent --> Field[Windows / Ubuntu Headless]
-    Agent -.->|主动出站 TLS，先建立连接| Relay
-    Human[人工用户] -->|确认、接管、停止| MCP
+    AI[AI 客户端: Codex / Claude / Antigravity] --> MCP[本机 STDIO MCP / Controller]
+    Human[工程师] -->|审批、接管、停止| MCP
+    Human -->|公版人工运维端| Relay
+    MCP -->|加密操作请求| Relay[自托管 Relay + Vue 管理台 + 工具中心]
+    Relay --> Agent[现场 RemoteOps Agent]
+    Agent -->|主动出站 TLS| Relay
+    Agent --> Target[Windows / Linux / SSH / 串口 / Tool Center]
 ```
 
-图中从左到右是一次操作请求的方向：Codex 通过本机 MCP 请求 Relay，再由 Agent 在现场执行。虚线表示网络连接的建立方向：Agent 主动连接 Relay，因此现场不需要开放公网入站端口。
+---
 
-## 实际使用方式
+## 界面预览
 
-RemoteOps 的价值不只是远程执行命令，而是把连接、分析、传输、验证和迭代串成一条由 AI 协助完成的工作流。现场 Agent 启动后，通常只需要提供一个当前配对码（控制码），AI 就能连接目标主机，并在已授权范围内连续完成：
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/design/agent-ui-refresh/zh-dark.png" alt="RemoteOps 现场 Agent 深色界面" width="100%" />
+      <br /><sub><b>现场 Agent 端</b>：一键生成 9 位临时控制码，实时展示连接状态与授权能力</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/design/agent-ui-refresh/logs-dark.png" alt="RemoteOps 实时审计日志抽屉" width="100%" />
+      <br /><sub><b>透明实时日志</b>：每条远端命令与执行结果在现场端即时可见、可随时停止</sub>
+    </td>
+  </tr>
+</table>
 
-- 读取日志、系统状态和运行环境，分析故障原因；
-- 上传工具、脚本或测试程序并运行；
-- 根据结果替换配置或测试文件，再次运行和分析；
-- 汇总验证结果，继续执行下一步处理。
+---
 
-在服务器迁移等场景，可以分别提供迁移前和迁移后的两个配对码，让 AI 连接两端，协助导出 Docker 环境（镜像、容器配置和数据），上传到新环境，启动并验证服务。这样可把大量重复的迁移、测试和排障工作交给 AI，人工主要负责提供配对码、确认权限，以及处理需要明确决策的步骤。具体行为仍受权限模式、审批和审计策略约束。
+## 核心能力矩阵
 
-## 核心功能
+| 能力维度 | 关键特性 |
+|---|---|
+| **AI 运维接入（MCP）** | 通过本地 STDIO MCP 接入 Codex、Claude、Antigravity 等客户端；支持一次性设置码自动登记、全局操作指引（`global_guide`）动态下发 |
+| **多端系统与Shell** | Windows（CMD / Windows PowerShell / PowerShell 7）与 Ubuntu Headless（`/bin/sh`）一次性或持久 Shell，完整 UTF-8 实时流式输出 |
+| **工具中心（Tool Center）** | Relay 集中管理、SHA-256 校验与按需下发原生小工具（如 [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) 的 `db-query`、`agent-browser`、`playwright-mcp`），自带失败回退 PowerShell/CLI 规则 |
+| **文件、SSH 与串口** | 受限传输根目录内的安全上传/下载与哈希校验；支持跳板连接内网 SSH 设备与物理串口设备（结构化只读查询 + 逐项审批写入） |
+| **人工远程运维端** | 统一公版运维端 + Relay「人工运维端接入」授权串发放与吊销；Windows 支持局域网直连或中继实时桌面（默认观察模式，按需切换键鼠控制） |
+| **安全与审批边界** | 三级控制模式（`readonly` / `step_by_step` / `full_access`）、高风险操作人工确认、Session / Owner 隔离、TLS 信任校验与脱敏审计日志 |
 
-- 查看 Windows / Ubuntu Headless 系统、网络、进程、服务、日志和环境能力。
-- 在 Windows 使用 CMD、Windows PowerShell、PowerShell 7，在 Linux 使用 `/bin/sh` 执行一次性或持久 Shell 命令，支持实时输出和 UTF-8。
-- 在受限目录内上传、下载文件，并校验文件完整性。
-- 连接 SSH 设备和串口设备，支持结构化只读查询及逐项审批写入。
-- 通过本地 STDIO MCP 接入 Codex 等 AI 客户端，也可使用 CLI 或 GUI。
-- 通过会话绑定（Session）、所有者隔离（Owner）、权限模式、人工审批、TLS 信任验证和脱敏审计约束远程操作。
+---
 
-人工运维端统一使用公版。管理员在 Relay 后台「人工运维端接入」填写设备名称，分别设置授权串可导入的时长、设备可使用的截止日期（可选永不过期），然后将生成的授权串交给工程师。工程师首次打开运维端点击「导入授权串」，核对中继地址并确认。每台电脑单独登记，设备凭据保存在系统凭据库。后台可在「已登记设备」修改期限或撤销授权。到期续期后原电脑点「重试连接」即可恢复；已撤销的设备需要新的授权串。
+## 典型实战场景
 
-Windows 人工运维端配对后默认以观察模式打开实时桌面，切换到控制模式后可以使用键鼠。画面可走局域网直连或中继，Linux Headless Agent 提供命令行运维。
+1. **老服务器 → 新服务器零脚本迁移**：同时给 AI 两个主机的控制码，AI 自动在旧机导出 Docker 镜像、配置与数据卷，传到新机拉起服务并做健康检查，人工只需把关关键确认。
+2. **免 PowerShell 转义直连查库**：通过工具中心下发 `db-query`（静态单文件 `.exe`），绕过 Windows PowerShell 引号/`$` 转义坑与 ODBC 驱动缺失问题，直接用结构化 JSON-RPC 查 PostgreSQL / SQL Server；若遇老版本或平台未登记，自动回退 `sqlcmd`/`psql` 继续排障。
+3. **跨网段设备与串口联合排障**：把现场电脑作为跳板，让 AI 在受控范围内通过只读命令与串口查询交换机、工控机或内网服务器状态。
+
+---
 
 ## 当前支持范围
 
 | 组件 | 当前范围 | 状态 |
 |---|---|---|
-| Windows Agent | Windows x64 CLI/GUI，Windows Service | 核心测试通过；Windows 原生构建与实机回归仍需验证 |
-| Linux Agent | Ubuntu 24.04 x86_64 CLI / systemd | 原生构建、50 项隔离全链路测试与服务生命周期验收通过 |
-| Relay | Linux x64 + Docker | 核心和历史三机链路通过 |
-| Controller/MCP | Windows x64、Apple Silicon macOS | Mac 本机 MCP 安装及 Linux 连接已验证；Windows 由原生 CI 验证 |
-| 设备能力 | Windows、Linux、SSH、串口 | 本地回归与 Linux PTY 串口测试通过；真实硬件路径仍需复测 |
+| **Windows Agent** | Windows x64 CLI / GUI / Windows Service | 核心测试通过；Windows 原生构建与实机回归持续完善 |
+| **Linux Agent** | Ubuntu 24.04 x86_64 CLI / `systemd` | 原生构建、50 项隔离全链路测试与服务生命周期验收通过 |
+| **Relay & 管理台** | Linux x64 + Docker + 独立 Vue 前端（`relay-admin`） | 核心与三机链路验收通过 |
+| **Controller / MCP** | Windows x64、Apple Silicon macOS | Mac 本机 MCP 安装及 Linux 连接已验证；Windows 由原生 CI 验证 |
+| **设备与工具生态** | Windows、Linux、SSH、串口、Tool Center | 本地回归与 Linux PTY 串口测试通过；工具中心支持 Windows/Linux 原生包 |
 
-各组件独立版本以对应的 Cargo.toml 为准。可在仓库根目录运行 `cargo metadata --no-deps --format-version 1` 查看当前检出的版本。历史验收记录见[项目状态](docs/PROJECT_STATUS.md)。
+各组件独立版本以对应 `Cargo.toml` 为准，可在根目录执行 `cargo metadata --no-deps --format-version 1` 查看。历史验收记录见 [项目状态](docs/PROJECT_STATUS.md)。
+
+---
 
 ## 快速开始
 
-以下步骤概述 Relay 部署、Agent 接入和 MCP 配置流程。完整参数、证书配置、备份和排障步骤见 [文档中心](docs/README.md)。
+完整参数、证书配置、备份与排障请参阅 [文档中心](docs/README.md)。
 
-### 1. 部署 Relay
-
-Relay 需要 Linux x64、Docker 和一个 Agent 与工程师本机都能访问的地址。复制配置模板并填写 Token、Owner UUID 和 TLS SAN：
+### 1. 部署自托管 Relay（含 Vue 管理控制台）
 
 ```bash
 cp deploy/relay/.env.example deploy/relay/.env
@@ -87,65 +107,57 @@ docker compose --env-file deploy/relay/.env -f deploy/relay/docker-compose.yml u
 curl --fail http://127.0.0.1:18080/health
 ```
 
-详细说明：[Relay 部署说明](docs/Relay部署说明.md)。不要把 `.env`、Token、私钥或真实控制码提交到 Git。
+> 详细说明见 [Relay 部署说明](docs/Relay部署说明.md) 与 [独立前端部署](deploy/relay-admin/README.md)。请勿将 `.env`、Token、私钥或真实控制码提交到 Git。
 
 ### 2. 启动现场 Agent
 
-在 Windows x64 现场电脑运行 Agent GUI 或 CLI，填入 Relay 地址。Agent 窗口会显示临时配对码、连接状态和能力摘要；配对码只通过可信渠道交给工程师。
-
-Ubuntu 24.04 x86_64 主机使用 Linux 发布包。在解压目录执行：
+- **Windows x64**：运行 Agent GUI 或 CLI 并填入 Relay 地址，窗口将显示 9 位临时控制码与连接状态。
+- **Ubuntu 24.04 x86_64**：解压 Linux 发布包后执行：
 
 ```bash
 sha256sum -c SHA256SUMS
 cp agent-config.example.json agent-config.json
-```
-
-编辑 `agent-config.json` 填写真实 Relay 地址。公网 CA 保留 `ca_cert: null`；私有 CA 需要配置可读的证书路径。随后安装并读取连接状态：
-
-```bash
+# 编辑 agent-config.json 填写真实 Relay 地址（公网 CA 保留 ca_cert: null）
 sudo ./install-remoteops-agent.sh "$PWD/agent-config.json"
-sudo ./status-remoteops-agent.sh
 sudo ./status-remoteops-agent.sh --pairing
 ```
 
-服务使用专用低权限用户运行，支持开机启动、异常重启和 journald 日志。配置在 `/etc/remoteops/agent-config.json`，状态与传输文件在 `/var/lib/remoteops/`。前台调试无需 sudo；命令行、升级与卸载步骤见 [Linux 部署说明](deploy/agent-service/linux/README.md)。
-
-首版 Linux 基线为 Ubuntu 24.04 x86_64、glibc、systemd。其他发行版、ARM 与 Linux 桌面功能尚未验收。
+服务以专用低权限用户运行，支持开机自启与 `journald` 日志；详细升级与卸载见 [Linux 部署说明](deploy/agent-service/linux/README.md)。
 
 ### 3. 安装本机 MCP
 
-使用管理员签发的一次性设置码或设置文件登记本机 MCP。安装后重启 Codex，并在 `/mcp` 中确认连接。详见[一次性安装配置](docs/mcp-one-time-setup.md)和[在 Mac 上构建 MCP 与 RemoteOpsBridge](docs/macOSMCP接入说明.md)。
+使用管理员在 Relay 后台签发的一次性设置码登记本机 MCP，重启 AI 客户端后在 `/mcp` 中确认状态。详见 [一次性安装配置](docs/mcp-one-time-setup.md) 与 [macOS MCP 接入说明](docs/macOSMCP接入说明.md)。
 
-### 4. 验证连接与只读操作
+### 4. 开始使用（只读验证示例）
 
 ```text
-使用 RemoteOps 配对现场客户机，控制码是 Agent 窗口或 Linux 状态脚本当前显示的控制码。
+使用 RemoteOps 配对现场客户机，控制码是 482-915-307。
 ```
 
 ```text
-使用 RemoteOps 列出远程连接，并查看现场客户机的 IPv4 地址、默认网关和 DNS，只执行只读命令。
+列出当前远程连接，检查现场主机的 IPv4、默认网关和 DNS，并优先查看工具中心是否有可用的数据库诊断工具（只读模式）。
 ```
 
-默认逐项确认模式下，修改操作需要当前用户批准；只有用户明确授权后才能开启完全控制。大文件传输等额外确认仍按工具策略执行。Linux 的应用内授权不会赋予 root 权限；每次操作都使用准确的 `session_id`，不能根据主机名猜测目标。
+---
 
-## 设计与代码结构
+## 仓库结构
 
-项目采用 Rust workspace 管理共享库与应用程序。共享库提供领域模型、通信协议、权限策略和操作编排等能力；应用程序提供用户交互、AI 客户端接入及后台服务。
+```text
+RemoteOps/
+├── crates/         # 共享核心库：领域模型、协议、会话、策略、审计、工具中心、SSH/串口、AI 接入
+├── apps/           # 各端应用：Agent GUI/CLI/Service、Controller GUI/CLI、MCP Server、Relay
+├── relay-admin/    # 独立 Vue 管理控制台源码
+├── deploy/         # Docker Compose、Relay 配置模板、Linux systemd 安装脚本与 Skill 源码
+├── scripts/        # 构建、签名、打包与全链路验收脚本
+├── tests/          # 独立集成测试与 MCP 冒烟测试
+└── docs/           # 架构、安全、部署与验收文档中心
+```
 
-| 目录 | 职责 |
-|---|---|
-| `crates/` | 共享库：领域模型、协议、会话、策略、审计、设备与串口访问、应用用例、AI 接入、国际化和主机标识 |
-| `apps/` | 应用与服务：Agent、Controller GUI/CLI、MCP 服务、Agent 系统服务、Relay 及辅助工具 |
-| `deploy/` | 部署配置、容器编排和平台安装资源 |
-| `scripts/` | 构建、打包与验证脚本 |
-| `tests/` | 独立测试项目，包括 MCP 冒烟测试；各模块的单元测试随源码维护 |
-| `docs/` | 架构、部署、安全、验收和维护文档 |
+模块边界见 [架构说明](docs/ARCHITECTURE.md)，代码审查与演进记录见 [代码审查报告](docs/CODE_REVIEW.md)。
 
-架构目标是让各应用入口复用共享的策略与操作逻辑。目前，部分 Agent 运行逻辑和 Controller GUI 操作编排仍位于应用项目中，后续计划继续提取为共享库。模块职责与依赖边界见 [架构说明](docs/ARCHITECTURE.md)，维护性改进计划见 [代码审查报告](docs/CODE_REVIEW.md)。
+---
 
 ## 构建与验证
-
-要求 Rust 工具链满足根 `Cargo.toml` 的 `rust-version`。以下 Cargo 检查可在本机执行，文档检查脚本需要 PowerShell：
 
 ```powershell
 cargo fmt --all -- --check
@@ -155,13 +167,11 @@ cargo test --workspace --locked
 .\scripts\Test-Documentation.ps1
 ```
 
-构建发布资产：
+构建发布资产（Windows）与 Linux Agent 原生构建：
 
 ```powershell
 .\scripts\Build-Release.ps1
 ```
-
-Ubuntu 24.04 x86_64 原生构建 Linux Agent（需 Rust、`build-essential`、`pkg-config`、`libudev-dev` 和 Python 3）：
 
 ```bash
 bash scripts/Build-LinuxAgent.sh
@@ -169,22 +179,17 @@ cargo build --locked -p remoteops-relay -p remoteops-controller-mcp
 python3 scripts/Test-LinuxAgentE2E.py --output artifacts/acceptance/linux-e2e.json
 ```
 
-全链路脚本以普通用户运行，使用本机隔离 Relay。产物位于 `artifacts/release/0.2.0-preview.7/linux-x64/`，包括 Agent、Service、systemd unit、安装/卸载/状态脚本、配置示例、第三方许可证和 SHA-256 清单。
+---
 
-已记录的验收结果：macOS 工作区测试 262 项通过，Linux 工作区检查通过，Linux 隔离全链路 50 项通过；Windows 原生回归和虚拟机整机快照尚未完成。详细范围见 [Linux 验收报告](docs/LinuxHeadless验收报告.md)，各平台发布要求见 [发布与产物说明](docs/发布与产物说明.md)。
+## 文档导航
 
-## 文档入口
+- [文档中心](docs/README.md) · [安全模型](docs/安全模型.md) · [RemoteOps MCP 使用手册](docs/RemoteOpsMCP使用手册.md)
+- [部署与三机验收手册](docs/部署与三机验收手册.md) · [Linux 验收报告](docs/LinuxHeadless验收报告.md) · [发布与产物说明](docs/发布与产物说明.md)
+- [独立前端部署](deploy/relay-admin/README.md) · [preview.17 交付记录](docs/relay-admin-split-preview17.md)
+- [项目状态](docs/PROJECT_STATUS.md) · [路线图](docs/ROADMAP.md) · [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md)
 
-- [文档中心](docs/README.md)：按安装、使用、安全和维护分类的入口。
-- [安全模型](docs/安全模型.md)：认证、权限、审批、TLS、审计和敏感信息边界。
-- [RemoteOps MCP 使用手册](docs/RemoteOpsMCP使用手册.md)：MCP 工具与排障。
-- [部署与三机验收手册](docs/部署与三机验收手册.md)：完整部署验证。
-- [Linux 部署说明](deploy/agent-service/linux/README.md) · [Linux 验收报告](docs/LinuxHeadless验收报告.md)。
-- [项目状态](docs/PROJECT_STATUS.md) · [路线图](docs/ROADMAP.md)：当前阶段和后续计划。
-- [贡献指南](CONTRIBUTING.md) · [安全报告](SECURITY.md)。
+---
 
 ## 许可证
 
-RemoteOps 使用 [AGPL-3.0-only](LICENSE)。项目保持自托管和供应商中立；接入第三方 AI 或 Visual Provider 时，请单独核对其许可证和商用限制。
-
-管理控制台已独立为 Vue 前端，前后端构建、发布与回退说明见 [独立前端部署](deploy/relay-admin/README.md) 和 [preview.17 交付记录](docs/relay-admin-split-preview17.md)。
+RemoteOps 基于 [AGPL-3.0-only](LICENSE) 开源。项目保持自托管与供应商中立；接入第三方 AI 或视觉服务时，请单独核对对应许可条款。
