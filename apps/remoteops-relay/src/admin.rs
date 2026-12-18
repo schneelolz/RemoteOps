@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 use tokio::{net::TcpListener, sync::Mutex};
 use uuid::Uuid;
 
-use crate::relay::{AdminAuditEvent, Relay};
+use crate::relay::{AdminAuditEvent, AdminReleaseCatalogSnapshot, Relay};
 
 #[derive(Clone)]
 pub(crate) struct AdminState {
@@ -260,6 +260,13 @@ pub(crate) async fn serve(
                 .layer(DefaultBodyLimit::max(40 * 1024))
                 .layer(axum::middleware::from_fn(tools::no_store)),
         )
+        .route(
+            "/api/admin/release-catalog",
+            get(release_catalog)
+                .put(update_release_catalog)
+                .layer(DefaultBodyLimit::max(128 * 1024))
+                .layer(axum::middleware::from_fn(tools::no_store)),
+        )
         .layer(DefaultBodyLimit::max(40 * 1024))
         .merge(tools::router())
         .merge(tcp::router())
@@ -321,6 +328,51 @@ async fn update_global_guide(
                 } else {
                     StatusCode::INTERNAL_SERVER_ERROR
                 },
+                Json(ErrorResponse {
+                    error: error.to_string(),
+                }),
+            )
+        })
+}
+
+#[derive(Debug, Deserialize)]
+struct ReleaseCatalogUpdate {
+    releases: Vec<remoteops_protocol::release::ReleaseEntry>,
+}
+
+async fn release_catalog(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+) -> Result<Json<AdminReleaseCatalogSnapshot>, (StatusCode, Json<ErrorResponse>)> {
+    authorize(&state, &headers).await?;
+    Ok(Json(state.relay.admin_release_catalog()))
+}
+
+async fn update_release_catalog(
+    State(state): State<AdminState>,
+    headers: HeaderMap,
+    ExtractJson(request): ExtractJson<ReleaseCatalogUpdate>,
+) -> Result<Json<AdminReleaseCatalogSnapshot>, (StatusCode, Json<ErrorResponse>)> {
+    authorize(&state, &headers).await?;
+    state
+        .relay
+        .admin_set_release_catalog(
+            state
+                .username
+                .as_deref()
+                .map_or("admin:token", |value| value),
+            request.releases,
+        )
+        .await
+        .map(Json)
+        .map_err(|error| {
+            let status = if error.to_string().starts_with("release_catalog_invalid") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            (
+                status,
                 Json(ErrorResponse {
                     error: error.to_string(),
                 }),

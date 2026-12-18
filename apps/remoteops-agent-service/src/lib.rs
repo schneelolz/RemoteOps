@@ -150,6 +150,9 @@ struct RuntimeStatus {
     pairing_code: Option<String>,
     /// 控制码过期时间。
     pairing_code_expires_at: Option<DateTime<Utc>>,
+    /// Relay 公告的可更新版本号。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    latest_update: Option<String>,
     /// 当前控制端数量。
     active_connections: usize,
 }
@@ -204,20 +207,25 @@ fn update_status_from_event(path: &Path, status: &mut RuntimeStatus, event: Agen
             status.agent_instance_id = Some(agent_instance_id);
             status.relay = Some(relay);
         }
-        AgentEvent::Connecting => "connecting".clone_into(&mut status.status),
+        AgentEvent::Connecting => {
+            "connecting".clone_into(&mut status.status);
+            status.latest_update = None;
+        }
         AgentEvent::Connected {
             pairing_code,
             lease_expires_at,
-            ..
+            latest_update,
         } => {
             "waiting".clone_into(&mut status.status);
             status.pairing_code = Some(pairing_code);
             status.pairing_code_expires_at = Some(lease_expires_at);
+            status.latest_update = latest_update;
         }
-        AgentEvent::Registered { .. } => {
+        AgentEvent::Registered { latest_update, .. } => {
             "registered_waiting".clone_into(&mut status.status);
             status.pairing_code = None;
             status.pairing_code_expires_at = None;
+            status.latest_update = latest_update;
         }
         AgentEvent::LeaseRenewed { lease_expires_at } => {
             if status.pairing_code.is_some() {

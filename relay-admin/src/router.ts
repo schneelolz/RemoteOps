@@ -52,6 +52,11 @@ export const router = createRouter({
       component: () => import("./views/GlobalGuideView.vue"),
     },
     {
+      path: "/release-catalog",
+      name: "release-catalog",
+      component: () => import("./views/ReleaseCatalogView.vue"),
+    },
+    {
       path: "/identity",
       name: "identity",
       component: () => import("./views/IdentityView.vue"),

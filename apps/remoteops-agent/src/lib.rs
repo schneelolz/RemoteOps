@@ -83,8 +83,8 @@ use remoteops_protocol::{
     open_credential, read_frame, write_frame,
 };
 use remoteops_serial::{
-    SerialDirection, SerialObservedChunk, SerialQueryError, SerialQueryPlan, SerialQueryRunner,
-    SerialQueryTransport, SerialTranscript,
+    SerialBatchPlan, SerialBatchRunner, SerialDirection, SerialObservedChunk, SerialQueryError,
+    SerialQueryPlan, SerialQueryRunner, SerialQueryTransport, SerialTranscript,
 };
 use remoteops_visual::VisualProvider;
 #[cfg(test)]
@@ -108,6 +108,7 @@ const MAX_SHELL_SESSIONS: usize = 8;
 const MAX_SHELL_SESSIONS_PER_SESSION: usize = 4;
 const MAX_SERIAL_SESSIONS: usize = 8;
 const MAX_SERIAL_SESSIONS_PER_SESSION: usize = 4;
+const SERIAL_CLOSE_GRACE_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_FILE_UPLOAD_SESSIONS: usize = 8;
 const MAX_FILE_UPLOAD_SESSIONS_PER_SESSION: usize = 4;
 const AGENT_CONFIG_FILE_NAME: &str = "agent-config.json";
@@ -1023,12 +1024,13 @@ impl SerialQueryTransport for AgentSerialQueryTransport {
         if self.runtime.cancelled.load(Ordering::Acquire) {
             return Err(SerialQueryError::Transport("串口会话已关闭".to_owned()));
         }
-        let written = self
-            .runtime
-            .port
-            .write(bytes.to_vec())
-            .await
-            .map_err(|error| SerialQueryError::Transport(error.to_string()))?;
+        let written = match self.runtime.port.write(bytes.to_vec()).await {
+            Ok(written) => written,
+            Err(error) => {
+                self.runtime.activity.notify_waiters();
+                return Err(SerialQueryError::Transport(error.to_string()));
+            }
+        };
         if written != bytes.len() {
             return Err(SerialQueryError::Transport(format!(
                 "期望写入 {} 字节，实际写入 {written} 字节",
@@ -3204,6 +3206,9 @@ fn set_operation_readonly(operation: &mut RemoteOperation, readonly: bool) {
         }
         | RemoteOperation::RunSerialQuery {
             readonly: declared, ..
+        }
+        | RemoteOperation::RunSerialBatch {
+            readonly: declared, ..
         } => *declared = readonly,
         _ => {}
     }
@@ -4416,6 +4421,115 @@ async fn execute_operation(
                 "redacted_text": redacted_text
             }));
         }
+        RemoteOperation::RunSerialBatch {
+            serial_session_id,
+            commands,
+            line_ending,
+            profile,
+            stop_on_error,
+            expect_rules,
+            max_expect_rounds,
+            per_command_timeout_millis,
+            overall_timeout_millis,
+            idle_timeout_millis,
+            max_bytes_per_command,
+            max_pages_per_command,
+            ..
+        } => {
+            let serial_session_id = serial_session_id
+                .parse::<SerialSessionId>()
+                .map_err(|error| anyhow!(error))?;
+            let runtime = serial_sessions
+                .lock()
+                .await
+                .get(&serial_session_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("串口会话不存在"))?;
+            if runtime.session_id != request.session_id {
+                bail!("串口会话不属于指定 session_id");
+            }
+            if !runtime.writable {
+                bail!("串口会话以只读模式打开，不能主动执行批量串口命令");
+            }
+            let _operation_guard = runtime.operation_lock.lock().await;
+            let result = SerialBatchRunner
+                .run(
+                    &AgentSerialQueryTransport {
+                        runtime: runtime.clone(),
+                    },
+                    SerialBatchPlan {
+                        commands: commands.clone(),
+                        line_ending: *line_ending,
+                        profile: *profile,
+                        stop_on_error: *stop_on_error,
+                        expect_rules: expect_rules.clone(),
+                        max_expect_rounds: *max_expect_rounds,
+                        per_command_timeout_millis: *per_command_timeout_millis,
+                        overall_timeout_millis: *overall_timeout_millis,
+                        idle_timeout_millis: *idle_timeout_millis,
+                        max_bytes_per_command: *max_bytes_per_command,
+                        max_pages_per_command: *max_pages_per_command,
+                    },
+                )
+                .await?;
+            let observer_guard = runtime_state
+                .log_observer
+                .as_ref()
+                .and_then(|observer| observer.lock().ok());
+            let steps = result
+                .steps
+                .iter()
+                .map(|step| {
+                    let redacted_text = observer_guard.as_ref().map_or_else(
+                        || remoteops_serial::redact_serial_text(&step.redacted_text),
+                        |observer| {
+                            observer.serial_result(
+                                request.session_id,
+                                serial_session_id,
+                                &step.redacted_text,
+                            )
+                        },
+                    );
+                    serde_json::json!({
+                        "index": step.index,
+                        "command": step.command,
+                        "completion": step.completion,
+                        "error_detected": step.error_detected,
+                        "error_line": step.error_line,
+                        "expect_replies": step.expect_replies,
+                        "pages": step.pages,
+                        "received_bytes": step.received_bytes,
+                        "elapsed_millis": step.elapsed_millis,
+                        "redacted_text": redacted_text,
+                    })
+                })
+                .collect::<Vec<_>>();
+            drop(observer_guard);
+            response.summary = if result.stopped_on_error {
+                format!(
+                    "串口批量执行在第 {} 条命令中止（已完成 {}/{} 条，耗时 {} ms）",
+                    result.failed_index.map_or(0, |index| index + 1),
+                    result.completed_commands,
+                    result.total_commands,
+                    result.elapsed_millis
+                )
+            } else {
+                format!(
+                    "串口批量执行完成：共 {}/{} 条命令，耗时 {} ms",
+                    result.completed_commands, result.total_commands, result.elapsed_millis
+                )
+            };
+            response.details = Some(serde_json::json!({
+                "total_commands": result.total_commands,
+                "completed_commands": result.completed_commands,
+                "stopped_on_error": result.stopped_on_error,
+                "failed_index": result.failed_index,
+                "failed_command": result.failed_command,
+                "remaining_commands": result.remaining_commands,
+                "elapsed_millis": result.elapsed_millis,
+                "steps": steps,
+            }));
+        }
         RemoteOperation::CloseSerial { serial_session_id } => {
             let serial_session_id = serial_session_id
                 .parse::<SerialSessionId>()
@@ -4429,10 +4543,22 @@ async fn execute_operation(
             if runtime.session_id != request.session_id {
                 bail!("串口会话不属于指定 session_id");
             }
-            let _operation_guard = runtime.operation_lock.lock().await;
+            // 先标记取消并立即摘除会话，避免驱动故障（如 FTDI os error 31）时阻塞 operation_lock 拖垮主连接。
+            runtime.cancelled.store(true, Ordering::Release);
+            runtime.activity.notify_waiters();
             remove_serial_runtime(serial_sessions, serial_session_id, &runtime.cancelled).await;
-            close_serial_runtime(&runtime).await;
-            response.summary.push_str("串口会话已关闭");
+            let _operation_guard =
+                timeout(SERIAL_CLOSE_GRACE_TIMEOUT, runtime.operation_lock.lock())
+                    .await
+                    .ok();
+            let detached = close_serial_runtime(&runtime).await;
+            if detached {
+                response
+                    .summary
+                    .push_str("串口会话已关闭（底层驱动读取超时，句柄已转交后台释放）");
+            } else {
+                response.summary.push_str("串口会话已关闭");
+            }
         }
         RemoteOperation::CloseConnection => {
             close_session_resources(shell_sessions, serial_sessions, request.session_id).await;
@@ -5164,13 +5290,32 @@ async fn remove_serial_runtime(
     }
 }
 
-async fn close_serial_runtime(runtime: &SerialRuntime) {
+async fn close_serial_runtime(runtime: &SerialRuntime) -> bool {
+    close_serial_runtime_with_timeout(runtime, SERIAL_CLOSE_GRACE_TIMEOUT).await
+}
+
+async fn close_serial_runtime_with_timeout(
+    runtime: &SerialRuntime,
+    grace_timeout: Duration,
+) -> bool {
     runtime.cancelled.store(true, Ordering::Release);
     runtime.activity.notify_waiters();
     let reader = runtime.reader_task.lock().await.take();
-    if let Some(reader) = reader {
-        let _ = reader.await;
+    let Some(mut reader) = reader else {
+        return false;
+    };
+    if timeout(grace_timeout, &mut reader).await.is_err() {
+        warn!(
+            port = %runtime.port_name,
+            timeout_ms = grace_timeout.as_millis(),
+            "串口读取任务关闭超时，已转交后台回收以避免阻塞 Agent 连接"
+        );
+        tokio::spawn(async move {
+            let _ = reader.await;
+        });
+        return true;
     }
+    false
 }
 
 fn validate_shell_binding(
@@ -5953,15 +6098,23 @@ fn print_agent_event(event: &AgentEvent) {
             println!("按 Ctrl+C 可随时停止远程协助");
         }
         AgentEvent::Connecting => println!("正在连接 Relay…"),
-        AgentEvent::Registered { .. } => println!("Relay 已连接，受管目标等待门户邀请"),
+        AgentEvent::Registered { latest_update, .. } => {
+            println!("Relay 已连接，受管目标等待门户邀请");
+            if let Some(latest) = latest_update {
+                println!("发现新版本：可更新至 v{latest}");
+            }
+        }
         AgentEvent::Connected {
             pairing_code,
             lease_expires_at,
-            ..
+            latest_update,
         } => {
             println!("Relay 已连接");
             println!("控制码：{pairing_code}");
             println!("控制码租约到期时间：{}", lease_expires_at.to_rfc3339());
+            if let Some(latest) = latest_update {
+                println!("发现新版本：可更新至 v{latest}");
+            }
         }
         AgentEvent::LeaseRenewed { lease_expires_at } => {
             println!(
@@ -9410,6 +9563,46 @@ mod tests {
             assert!(!assert_serial_logs_hide_secret(&local_receiver, secret));
             close_serial_runtime(&runtime).await;
         }
+    }
+
+    #[tokio::test]
+    async fn close_serial_runtime_detaches_stuck_reader_within_timeout() {
+        struct DummySerialPort;
+        #[async_trait::async_trait]
+        impl AgentSerialPort for DummySerialPort {
+            async fn read(
+                &self,
+                _max_bytes: usize,
+            ) -> Result<Vec<u8>, remoteops_device::DeviceError> {
+                Ok(Vec::new())
+            }
+            async fn write(&self, bytes: Vec<u8>) -> Result<usize, remoteops_device::DeviceError> {
+                Ok(bytes.len())
+            }
+        }
+        let release_reader = Arc::new(Notify::new());
+        let wait_release = release_reader.clone();
+        let stuck_reader = tokio::spawn(async move {
+            wait_release.notified().await;
+        });
+        let runtime = SerialRuntime {
+            owner_binding: String::new(),
+            session_id: SessionId::new(),
+            port_name: "COM5".to_owned(),
+            writable: true,
+            port: Arc::new(DummySerialPort),
+            transcript: Arc::new(Mutex::new(SerialTranscript::default())),
+            activity: Arc::new(Notify::new()),
+            operation_lock: Arc::new(Mutex::new(())),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            reader_task: Arc::new(Mutex::new(Some(stuck_reader))),
+        };
+        let started = Instant::now();
+        let detached = close_serial_runtime_with_timeout(&runtime, Duration::from_millis(80)).await;
+        assert!(detached, "底层读取挂起时应在宽限超时后转交后台释放");
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(runtime.cancelled.load(Ordering::Acquire));
+        release_reader.notify_one();
     }
     fn coalescing_request() -> RemoteRequest {
         RemoteRequest {

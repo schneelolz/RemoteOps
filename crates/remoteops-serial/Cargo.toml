@@ -11,6 +11,7 @@ description = "RemoteOps 可复用串口终端、查询编排和只读授权核�
 [dependencies]
 async-trait.workspace = true
 chrono.workspace = true
+regex.workspace = true
 remoteops-domain = { path = "../remoteops-domain" }
 serde.workspace = true
 thiserror.workspace = true

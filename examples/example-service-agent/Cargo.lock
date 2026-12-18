@@ -1610,7 +1610,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remoteops-agent"
-version = "0.2.0-preview.44"
+version = "0.2.0-preview.45"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -1799,6 +1799,7 @@ version = "0.2.0-preview.5"
 dependencies = [
  "async-trait",
  "chrono",
+ "regex",
  "remoteops-domain",
  "serde",
  "thiserror 2.0.21",

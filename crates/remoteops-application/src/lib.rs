@@ -2600,6 +2600,7 @@ fn resource_tools_supported(context: &TargetContext) -> bool {
         })
 }
 
+#[allow(clippy::too_many_lines)]
 fn audit_operation(operation: &RemoteOperation) -> String {
     match operation {
         RemoteOperation::CallResourceTool {
@@ -2657,6 +2658,30 @@ fn audit_operation(operation: &RemoteOperation) -> String {
             command.len(),
             sha256_bytes(command.as_bytes())
         ),
+        RemoteOperation::RunSerialBatch {
+            serial_session_id,
+            commands,
+            profile,
+            stop_on_error,
+            expect_rules,
+            max_expect_rounds,
+            per_command_timeout_millis,
+            overall_timeout_millis,
+            idle_timeout_millis,
+            max_bytes_per_command,
+            max_pages_per_command,
+            readonly,
+            ..
+        } => {
+            let joined = commands.join("\n");
+            format!(
+                "run_serial_batch serial_session_id={serial_session_id} profile={profile:?} readonly={readonly} command_count={} commands_bytes={} commands_sha256={} stop_on_error={stop_on_error} expect_rules={} max_expect_rounds={max_expect_rounds} per_command_timeout_millis={per_command_timeout_millis} overall_timeout_millis={overall_timeout_millis} idle_timeout_millis={idle_timeout_millis} max_bytes_per_command={max_bytes_per_command} max_pages_per_command={max_pages_per_command}",
+                commands.len(),
+                joined.len(),
+                sha256_bytes(joined.as_bytes()),
+                expect_rules.len(),
+            )
+        }
         RemoteOperation::GetFileMetadata {
             remote_path,
             include_sha256,
@@ -4649,6 +4674,36 @@ mod tests {
             assert!(!audit.contains(command));
             assert!(audit.contains("command_bytes=29"));
             assert!(audit.contains("command_sha256="));
+        }
+    }
+
+    #[test]
+    fn structured_serial_batch_audit_never_records_command_plaintext() {
+        let secret_command = "local-user admin password irreversible-cipher TopSecret!";
+        let operation = RemoteOperation::RunSerialBatch {
+            serial_session_id: "serial-2".to_owned(),
+            commands: vec!["system-view".to_owned(), secret_command.to_owned()],
+            line_ending: remoteops_domain::SerialLineEnding::Cr,
+            profile: remoteops_domain::SerialTerminalProfile::HuaweiVrp,
+            stop_on_error: true,
+            expect_rules: Vec::new(),
+            max_expect_rounds: 6,
+            per_command_timeout_millis: 30_000,
+            overall_timeout_millis: 180_000,
+            idle_timeout_millis: 1_200,
+            max_bytes_per_command: 128 * 1024,
+            max_pages_per_command: 50,
+            readonly: false,
+        };
+
+        let request_audit = audit_operation(&operation);
+        let event_audit = audit_event_payload(&EventPayload::OperationRequested { operation });
+
+        for audit in [&request_audit, &event_audit] {
+            assert!(!audit.contains("TopSecret!"));
+            assert!(!audit.contains("system-view"));
+            assert!(audit.contains("command_count=2"));
+            assert!(audit.contains("commands_sha256="));
         }
     }
 

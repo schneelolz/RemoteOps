@@ -128,8 +128,13 @@ pub(super) async fn run(
                 let current=client.is_connected();
                 if online!=Some(current){
                     let text=if current{"Relay 已连接"}else{"Relay 已断开，正在重新连接"};
-                    let release = options["version"].as_str().and_then(|v| client.published_version(
-                        "remoteops-human-desktop", v));
+                    let product = options["product"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty())
+                        .unwrap_or("remoteops-human-desktop");
+                    let release = options["version"]
+                        .as_str()
+                        .and_then(|v| client.published_version(product, v));
                     let update = release.filter(|(_,status)| *status == "update_available").map(|(v,_)| v);
                     if out.try_send(json!({"kind":"connection","online":current,"text":text,"update":update})).is_ok(){
                         online=Some(current);
