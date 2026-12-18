@@ -11,6 +11,7 @@ import {
   MonitorCheck,
   Boxes,
   FileText,
+  Tag,
   Network,
   KeyRound,
   ShieldCheck,
@@ -35,6 +36,7 @@ const menus = [
   ["human", "人工运维端接入"],
   ["tools", "工具中心"],
   ["global-guide", "全局指引"],
+  ["release-catalog", "版本公告"],
   ["tcp-forward", "TCP 转发策略"],
   ["identity", "Relay 身份凭据"],
   ["settings", "安全设置"],
@@ -44,7 +46,7 @@ const menus = [
 const sectionHeaders: Record<number, string> = {
   0: "运维监控",
   3: "能力与策略",
-  8: "系统与安全",
+  9: "系统与安全",
 };
 
 const icons = [
@@ -55,6 +57,7 @@ const icons = [
   MonitorCheck,
   Boxes,
   FileText,
+  Tag,
   Network,
   KeyRound,
   ShieldCheck,

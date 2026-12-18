@@ -28,8 +28,9 @@ use remoteops_audit::sha256_bytes;
 use remoteops_domain::{
     AccessCode, ApprovalId, Capability, ControllerInstanceId, ControllerOwnerId, EventSource,
     FileTransferId, PermissionMode, PowerAction, RemoteOperation, RequestId, SerialDataBits,
-    SerialFlowControl, SerialLineEnding, SerialParity, SerialSettings, SerialStopBits,
-    SerialTerminalProfile, ServiceAction, SessionId, ShellId, ShellKind, VisualTarget,
+    SerialExpectRule, SerialFlowControl, SerialLineEnding, SerialParity, SerialSettings,
+    SerialStopBits, SerialTerminalProfile, ServiceAction, SessionId, ShellId, ShellKind,
+    VisualTarget,
 };
 use remoteops_protocol::{
     ControlBasis, ControlProof, ControlSource, ControlStateRequest, ControllerControlMode,
@@ -824,6 +825,8 @@ struct TcpForwardCloseOutput {
 struct RemoteOpsInfoOutput {
     latest_mcp_version: Option<String>,
     mcp_release_status: String,
+    /// 若 Relay 公告了更新版本，给出面向用户的升级提示；否则为空。
+    mcp_update_notice: Option<String>,
     mcp_version: String,
     protocol: u16,
     relay_connected: bool,
@@ -980,6 +983,58 @@ struct RunSerialQueryInput {
     idle_timeout_millis: Option<u64>,
     max_bytes: Option<usize>,
     max_pages: Option<u16>,
+    readonly: bool,
+    approval_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+struct SerialExpectRuleInput {
+    /// 匹配设备输出尾部新文本的模式（默认字面量匹配；开启 `is_regex` 时按正则表达式匹配）。
+    pattern: String,
+    /// 命中模式后自动发送给设备的应答内容，例如 `Y`、`2048`、`vrpcfg.zip`。
+    reply: String,
+    /// 是否将 `pattern` 作为正则表达式解析，默认 `false`。
+    is_regex: Option<bool>,
+    /// 写入 `reply` 后是否自动追加命令行结束符，默认 `true`。
+    append_line_ending: Option<bool>,
+}
+
+impl From<SerialExpectRuleInput> for SerialExpectRule {
+    fn from(value: SerialExpectRuleInput) -> Self {
+        Self {
+            pattern: value.pattern,
+            reply: value.reply,
+            is_regex: value.is_regex.unwrap_or(false),
+            append_line_ending: value.append_line_ending.unwrap_or(true),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct RunSerialBatchInput {
+    session_id: String,
+    serial_session_id: String,
+    /// 按顺序逐条执行的完整命令列表（1..=100 条，不含行结束符）。
+    commands: Vec<String>,
+    line_ending: Option<SerialLineEndingInput>,
+    profile: Option<SerialProfileInput>,
+    /// 命中设备报错或异常超时时是否立即中止后续命令，默认 `true`。
+    stop_on_error: Option<bool>,
+    /// 可选的交互确认自动应答规则（最多 32 条；`readonly=true` 时不得携带）。
+    expect_rules: Option<Vec<SerialExpectRuleInput>>,
+    /// 单条命令允许的最大自动应答轮次（默认 6，上限 20）。
+    max_expect_rounds: Option<u16>,
+    /// 单条命令超时毫秒数（默认 30000）。
+    per_command_timeout_millis: Option<u64>,
+    /// 整批总超时毫秒数（默认 180000，上限 600000）。
+    overall_timeout_millis: Option<u64>,
+    /// 空闲判定毫秒数（默认 1200）。
+    idle_timeout_millis: Option<u64>,
+    /// 单条命令最大接收字节数（默认 131072）。
+    max_bytes_per_command: Option<usize>,
+    /// 单条命令最大自动翻页次数（默认 50）。
+    max_pages_per_command: Option<u16>,
+    /// 是否声明为只读批量查询；为 `true` 时列表中每一条命令都必须通过只读白名单校验。
     readonly: bool,
     approval_id: Option<String>,
 }
@@ -1186,6 +1241,22 @@ enum ApprovalActionInput {
         max_pages: Option<u16>,
         readonly: bool,
     },
+    /// 申请批量执行串口命令。
+    RunSerialBatch {
+        serial_session_id: String,
+        commands: Vec<String>,
+        line_ending: Option<SerialLineEndingInput>,
+        profile: Option<SerialProfileInput>,
+        stop_on_error: Option<bool>,
+        expect_rules: Option<Vec<SerialExpectRuleInput>>,
+        max_expect_rounds: Option<u16>,
+        per_command_timeout_millis: Option<u64>,
+        overall_timeout_millis: Option<u64>,
+        idle_timeout_millis: Option<u64>,
+        max_bytes_per_command: Option<usize>,
+        max_pages_per_command: Option<u16>,
+        readonly: bool,
+    },
     /// 申请执行 SSH 命令。
     RunSsh {
         host: String,
@@ -1317,11 +1388,15 @@ struct ConnectionOutput {
     target_context_status: String,
     /// 指引仅为辅助资料，不能覆盖用户授权、硬权限或公共安全要求。
     guidance_is_advisory: bool,
+    /// 若本机 MCP 版本落后于 Relay 公告的最新版本，给出主动升级提示。
+    mcp_update_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 struct ConnectionsOutput {
     connections: Vec<ConnectionOutput>,
+    /// 若本机 MCP 版本落后于 Relay 公告的最新版本，给出主动升级提示。
+    mcp_update_notice: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -1714,21 +1789,36 @@ impl RemoteOpsMcp {
         &self,
         Parameters(_input): Parameters<RefreshGlobalGuideInput>,
     ) -> Json<RemoteOpsInfoOutput> {
+        let release = self.mcp_release_info();
+        let mcp_update_notice = self.mcp_update_notice();
+        Json(RemoteOpsInfoOutput {
+            mcp_release_status: release.as_ref().map_or("unknown", |(_, s)| *s).into(),
+            latest_mcp_version: release.map(|(v, _)| v),
+            mcp_update_notice,
+            mcp_version: env!("CARGO_PKG_VERSION").into(),
+            protocol: PROTOCOL_VERSION,
+            relay_connected: self.client.is_connected(),
+            tcp_forward_version: self.client.supports_tcp_forward().then_some(2),
+        })
+    }
+
+    fn mcp_release_info(&self) -> Option<(String, &'static str)> {
         let product = if option_env!("REMOTEOPS_PRODUCT_RELAY").is_some() {
             "jlai-mcp"
         } else {
             "remoteops-mcp"
         };
-        let release = self
-            .client
-            .published_version(product, env!("CARGO_PKG_VERSION"));
-        Json(RemoteOpsInfoOutput {
-            mcp_release_status: release.as_ref().map_or("unknown", |(_, s)| *s).into(),
-            latest_mcp_version: release.map(|(v, _)| v),
-            mcp_version: env!("CARGO_PKG_VERSION").into(),
-            protocol: PROTOCOL_VERSION,
-            relay_connected: self.client.is_connected(),
-            tcp_forward_version: self.client.supports_tcp_forward().then_some(2),
+        self.client
+            .published_version(product, env!("CARGO_PKG_VERSION"))
+    }
+
+    fn mcp_update_notice(&self) -> Option<String> {
+        let (latest, status) = self.mcp_release_info()?;
+        (status == "update_available").then(|| {
+            format!(
+                "当前 MCP 版本为 v{}，Relay 已公告最新版本 v{latest}，请及时更新",
+                env!("CARGO_PKG_VERSION")
+            )
         })
     }
 
@@ -2229,6 +2319,7 @@ impl RemoteOpsMcp {
         )
     )]
     async fn list_connections(&self) -> Json<ConnectionsOutput> {
+        let mcp_update_notice = self.mcp_update_notice();
         let mut connections = Vec::new();
         for connection in self.client.list_connections().await {
             let mut output = connection_output(connection);
@@ -2242,10 +2333,14 @@ impl RemoteOpsMcp {
             output.control_revision = state.revision;
             output.control_sync_status = state.sync_status;
             output.control_message = Some(state.message);
+            output.mcp_update_notice.clone_from(&mcp_update_notice);
             connections.push(output);
         }
         self.report_current_control_modes().await;
-        Json(ConnectionsOutput { connections })
+        Json(ConnectionsOutput {
+            connections,
+            mcp_update_notice,
+        })
     }
 
     /// 在 MCP 运行期间配对一个新 Agent。
@@ -2346,6 +2441,7 @@ impl RemoteOpsMcp {
         output.control_revision = state.revision;
         output.control_sync_status = state.sync_status;
         output.control_message = Some(state.message);
+        output.mcp_update_notice = self.mcp_update_notice();
         Ok(Json(output))
     }
 
@@ -3566,6 +3662,60 @@ impl RemoteOpsMcp {
     }
 
     #[tool(
+        name = "run_serial_batch",
+        description = "在 Agent 串口本地循环内按顺序逐条执行一批有界串口命令（发 1 条等提示符/翻页/交互应答再发下 1 条），支持华为 VRP 自动翻页、交互确认自动应答（expect_rules）、报错立即刹车（stop_on_error）与按行脱敏输出；readonly=true 时要求全部命令匹配只读白名单且不含 expect_rules，非只读批量操作必须走变更授权。",
+        annotations(
+            title = "批量执行串口命令",
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false,
+            open_world_hint = true
+        )
+    )]
+    async fn run_serial_batch(
+        &self,
+        Parameters(input): Parameters<RunSerialBatchInput>,
+        context: RequestContext<RoleServer>,
+    ) -> Result<Json<ActionOutput>, String> {
+        let session_id = parse_session_id(&input.session_id)?;
+        let operation = build_serial_batch_operation(
+            input.serial_session_id,
+            input.commands,
+            input.line_ending,
+            input.profile,
+            input.stop_on_error,
+            input.expect_rules,
+            input.max_expect_rounds,
+            input.per_command_timeout_millis,
+            input.overall_timeout_millis,
+            input.idle_timeout_millis,
+            input.max_bytes_per_command,
+            input.max_pages_per_command,
+            input.readonly,
+        )?;
+        let authorization = if input.readonly {
+            None
+        } else {
+            Some(
+                self.authorize_mutation(
+                    &context,
+                    session_id,
+                    "非只读批量串口命令",
+                    input.approval_id,
+                )
+                .await?,
+            )
+        };
+        if let Some(authorization) = authorization {
+            self.execute_authorized(session_id, operation, authorization, None)
+                .await
+        } else {
+            self.execute_simple(session_id.to_string(), operation, None, None)
+                .await
+        }
+    }
+
+    #[tool(
         name = "close_serial",
         description = "关闭指定串口会话并释放设备。",
         annotations(
@@ -4760,6 +4910,35 @@ impl RemoteOpsMcp {
                 max_pages: max_pages.unwrap_or(50),
                 readonly,
             }),
+            ApprovalActionInput::RunSerialBatch {
+                serial_session_id,
+                commands,
+                line_ending,
+                profile,
+                stop_on_error,
+                expect_rules,
+                max_expect_rounds,
+                per_command_timeout_millis,
+                overall_timeout_millis,
+                idle_timeout_millis,
+                max_bytes_per_command,
+                max_pages_per_command,
+                readonly,
+            } => build_serial_batch_operation(
+                serial_session_id,
+                commands,
+                line_ending,
+                profile,
+                stop_on_error,
+                expect_rules,
+                max_expect_rounds,
+                per_command_timeout_millis,
+                overall_timeout_millis,
+                idle_timeout_millis,
+                max_bytes_per_command,
+                max_pages_per_command,
+                readonly,
+            ),
             ApprovalActionInput::RunSsh {
                 host,
                 port,
@@ -5404,6 +5583,7 @@ fn connection_output(connection: remoteops_domain::ConnectionDescriptor) -> Conn
         target_context,
         target_context_status: if reported { "reported" } else { "unknown" }.to_owned(),
         guidance_is_advisory: true,
+        mcp_update_notice: None,
         capabilities: connection
             .capabilities
             .iter()
@@ -5420,6 +5600,91 @@ fn details_object(value: serde_json::Value) -> serde_json::Map<String, serde_jso
         serde_json::Value::Object(fields) => fields,
         value => serde_json::Map::from_iter([("agent_details".into(), value)]),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_serial_batch_operation(
+    serial_session_id: String,
+    commands: Vec<String>,
+    line_ending: Option<SerialLineEndingInput>,
+    profile: Option<SerialProfileInput>,
+    stop_on_error: Option<bool>,
+    expect_rules: Option<Vec<SerialExpectRuleInput>>,
+    max_expect_rounds: Option<u16>,
+    per_command_timeout_millis: Option<u64>,
+    overall_timeout_millis: Option<u64>,
+    idle_timeout_millis: Option<u64>,
+    max_bytes_per_command: Option<usize>,
+    max_pages_per_command: Option<u16>,
+    readonly: bool,
+) -> Result<RemoteOperation, String> {
+    if commands.is_empty() {
+        return Err("commands 不能为空".to_owned());
+    }
+    if commands.len() > 100 {
+        return Err("commands 最多支持 100 条命令".to_owned());
+    }
+    let mut normalized_commands = Vec::with_capacity(commands.len());
+    for (index, command) in commands.into_iter().enumerate() {
+        let trimmed = command.trim();
+        if trimmed.is_empty() {
+            return Err(format!("第 {} 条串口命令不能为空", index + 1));
+        }
+        if trimmed
+            .chars()
+            .any(|value| matches!(value, '\r' | '\n' | '\0'))
+        {
+            return Err(format!("第 {} 条串口命令不能包含换行或空字符", index + 1));
+        }
+        normalized_commands.push(trimmed.to_owned());
+    }
+    let rules = expect_rules
+        .unwrap_or_default()
+        .into_iter()
+        .map(SerialExpectRule::from)
+        .collect::<Vec<_>>();
+    if rules.len() > 32 {
+        return Err("expect_rules 最多支持 32 条规则".to_owned());
+    }
+    for (index, rule) in rules.iter().enumerate() {
+        if rule.pattern.is_empty() || rule.pattern.len() > 256 {
+            return Err(format!(
+                "第 {} 条 expect_rules.pattern 长度必须在 1..=256 字节之间",
+                index + 1
+            ));
+        }
+        if rule.reply.len() > 1024
+            || rule
+                .reply
+                .chars()
+                .any(|value| matches!(value, '\r' | '\n' | '\0'))
+        {
+            return Err(format!(
+                "第 {} 条 expect_rules.reply 无效或包含换行字符",
+                index + 1
+            ));
+        }
+    }
+    if readonly && !rules.is_empty() {
+        return Err(
+            "readonly=true 时不允许携带 expect_rules，请关闭 readonly 并走变更授权".to_owned(),
+        );
+    }
+    Ok(RemoteOperation::RunSerialBatch {
+        serial_session_id,
+        commands: normalized_commands,
+        line_ending: line_ending.map_or(SerialLineEnding::Cr, Into::into),
+        profile: profile.map_or(SerialTerminalProfile::HuaweiVrp, Into::into),
+        stop_on_error: stop_on_error.unwrap_or(true),
+        expect_rules: rules,
+        max_expect_rounds: max_expect_rounds.unwrap_or(6).clamp(1, 20),
+        per_command_timeout_millis: per_command_timeout_millis.unwrap_or(30_000),
+        overall_timeout_millis: overall_timeout_millis.unwrap_or(180_000),
+        idle_timeout_millis: idle_timeout_millis.unwrap_or(1_200),
+        max_bytes_per_command: max_bytes_per_command.unwrap_or(128 * 1024),
+        max_pages_per_command: max_pages_per_command.unwrap_or(50),
+        readonly,
+    })
 }
 
 // 只识别远端明确给出的绝对路径，不按控制端操作系统解析或拼接远端位置。
@@ -7048,5 +7313,80 @@ mod tests {
             serde_json::from_value::<ApprovalRequestInput>(input).is_err(),
             "命令审批申请不得夹带批准或拒绝决定"
         );
+    }
+
+    #[test]
+    fn serial_batch_builder_validates_bounds_and_rejects_readonly_expect_rules() {
+        assert!(
+            build_serial_batch_operation(
+                "serial-1".to_owned(),
+                Vec::new(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .is_err()
+        );
+        assert!(
+            build_serial_batch_operation(
+                "serial-1".to_owned(),
+                vec!["display version".to_owned()],
+                None,
+                None,
+                None,
+                Some(vec![SerialExpectRuleInput {
+                    pattern: "[Y/N]:".to_owned(),
+                    reply: "Y".to_owned(),
+                    is_regex: Some(false),
+                    append_line_ending: Some(true),
+                }]),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                true,
+            )
+            .is_err(),
+            "readonly=true 不允许携带 expect_rules"
+        );
+        let operation = build_serial_batch_operation(
+            "serial-1".to_owned(),
+            vec!["system-view".to_owned(), "stp disable".to_owned()],
+            None,
+            None,
+            Some(true),
+            Some(vec![SerialExpectRuleInput {
+                pattern: "[Y/N]:".to_owned(),
+                reply: "Y".to_owned(),
+                is_regex: Some(false),
+                append_line_ending: Some(true),
+            }]),
+            Some(6),
+            None,
+            None,
+            None,
+            None,
+            None,
+            false,
+        )
+        .expect("合法批量参数应构造成功");
+        assert!(matches!(
+            operation,
+            RemoteOperation::RunSerialBatch {
+                stop_on_error: true,
+                readonly: false,
+                ..
+            }
+        ));
     }
 }

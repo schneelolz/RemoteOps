@@ -113,6 +113,29 @@ impl Default for SerialSettings {
     }
 }
 
+/// 串口批量执行时的交互提示自动应答规则。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SerialExpectRule {
+    /// 匹配设备输出尾部新文本的模式（默认按字面量匹配，也可开启正则）。
+    pub pattern: String,
+    /// 命中模式后自动写入的应答内容。
+    pub reply: String,
+    /// 是否按正则表达式解析 `pattern`。
+    #[serde(default)]
+    pub is_regex: bool,
+    /// 写入应答后是否自动追加命令行结束符。
+    #[serde(default = "default_true")]
+    pub append_line_ending: bool,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+const fn default_serial_max_expect_rounds() -> u16 {
+    6
+}
+
 /// 串口命令行结束符。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -457,6 +480,38 @@ pub enum RemoteOperation {
         /// 是否声明为只读查询。
         readonly: bool,
     },
+    /// 按顺序逐条执行一批有界的结构化串口命令。
+    RunSerialBatch {
+        /// 串口会话标识。
+        serial_session_id: String,
+        /// 按顺序逐条执行的完整命令列表（不含行结束符）。
+        commands: Vec<String>,
+        /// 行结束符。
+        line_ending: SerialLineEnding,
+        /// 终端配置。
+        profile: SerialTerminalProfile,
+        /// 命中设备报错或执行异常时是否立即中止后续命令。
+        #[serde(default = "default_true")]
+        stop_on_error: bool,
+        /// 可选的交互提示自动应答规则。
+        #[serde(default)]
+        expect_rules: Vec<SerialExpectRule>,
+        /// 单条命令允许的最大自动应答轮次。
+        #[serde(default = "default_serial_max_expect_rounds")]
+        max_expect_rounds: u16,
+        /// 单条命令超时毫秒数。
+        per_command_timeout_millis: u64,
+        /// 整批执行总超时毫秒数。
+        overall_timeout_millis: u64,
+        /// 空闲完成毫秒数。
+        idle_timeout_millis: u64,
+        /// 单条命令最大接收字节数。
+        max_bytes_per_command: usize,
+        /// 单条命令最大自动翻页次数。
+        max_pages_per_command: u16,
+        /// 是否声明为只读批量查询。
+        readonly: bool,
+    },
     /// 关闭串口会话。
     CloseSerial {
         /// 串口会话标识。
@@ -738,6 +793,42 @@ mod tests {
         assert!(json.contains("\"kind\":\"run_serial_query\""));
         assert!(json.contains("\"profile\":\"huawei_vrp\""));
         assert!(json.contains("\"max_pages\":50"));
+    }
+
+    #[test]
+    fn structured_serial_batch_round_trips_with_expect_rules() {
+        let operation = RemoteOperation::RunSerialBatch {
+            serial_session_id: "serial-session-8".to_owned(),
+            commands: vec![
+                "display version".to_owned(),
+                "display ip interface brief".to_owned(),
+            ],
+            line_ending: SerialLineEnding::Cr,
+            profile: SerialTerminalProfile::HuaweiVrp,
+            stop_on_error: true,
+            expect_rules: vec![SerialExpectRule {
+                pattern: "[Y/N]:".to_owned(),
+                reply: "Y".to_owned(),
+                is_regex: false,
+                append_line_ending: true,
+            }],
+            max_expect_rounds: 6,
+            per_command_timeout_millis: 30_000,
+            overall_timeout_millis: 180_000,
+            idle_timeout_millis: 1_200,
+            max_bytes_per_command: 128 * 1024,
+            max_pages_per_command: 50,
+            readonly: true,
+        };
+
+        let json = serde_json::to_string(&operation).expect("批量串口操作应能序列化");
+        let restored =
+            serde_json::from_str::<RemoteOperation>(&json).expect("批量串口操作应能反序列化");
+
+        assert_eq!(restored, operation);
+        assert!(json.contains("\"kind\":\"run_serial_batch\""));
+        assert!(json.contains("\"stop_on_error\":true"));
+        assert!(json.contains("\"[Y/N]:\""));
     }
 
     #[test]

@@ -197,14 +197,24 @@ impl ConsoleState {
 
     fn observe(&mut self, event: &AgentEvent) {
         match event {
-            AgentEvent::Connected { pairing_code, .. } => {
+            AgentEvent::Connected {
+                pairing_code,
+                latest_update,
+                ..
+            } => {
                 self.clear_connection();
                 self.connected = true;
                 self.pairing_code = Some(pairing_code.clone());
+                if let Some(latest) = latest_update {
+                    println!("发现新版本：可更新至 v{latest}");
+                }
             }
-            AgentEvent::Registered { .. } => {
+            AgentEvent::Registered { latest_update, .. } => {
                 self.clear_connection();
                 self.connected = true;
+                if let Some(latest) = latest_update {
+                    println!("发现新版本：可更新至 v{latest}");
+                }
             }
             AgentEvent::ConnectionEpoch(_)
             | AgentEvent::ControllerCountChanged {

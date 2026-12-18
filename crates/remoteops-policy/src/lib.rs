@@ -7,8 +7,37 @@ use regex::Regex;
 use remoteops_domain::{
     ApprovalId, ApprovalState, EventSource, PermissionMode, RemoteOperation, SessionId, ShellKind,
 };
-use remoteops_serial::{SerialQueryRisk, classify_serial_query};
+use remoteops_serial::{
+    MAX_BATCH_COMMANDS, SerialQueryRisk, classify_serial_batch, classify_serial_query,
+};
 use serde::{Deserialize, Serialize};
+
+fn deny_invalid_serial_batch(operation: &RemoteOperation) -> Option<String> {
+    let RemoteOperation::RunSerialBatch {
+        commands,
+        profile,
+        expect_rules,
+        readonly,
+        ..
+    } = operation
+    else {
+        return None;
+    };
+    if commands.is_empty() || commands.len() > MAX_BATCH_COMMANDS {
+        return Some(format!(
+            "串口批量命令条数必须在 1..={MAX_BATCH_COMMANDS} 之间，已拒绝执行"
+        ));
+    }
+    if *readonly
+        && (!expect_rules.is_empty()
+            || classify_serial_batch(*profile, commands) != SerialQueryRisk::ReadOnly)
+    {
+        return Some(
+            "串口批量命令包含未匹配设备只读白名单的项或携带交互应答规则，已拒绝执行".to_owned(),
+        );
+    }
+    None
+}
 
 /// 操作风险等级。
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Serialize, Deserialize)]
@@ -195,6 +224,9 @@ impl DefaultPolicy {
                 reason: "串口命令未匹配设备只读白名单，已拒绝执行".to_owned(),
             };
         }
+        if let Some(reason) = deny_invalid_serial_batch(operation) {
+            return PolicyDecision::Deny { reason };
+        }
         if matches!(
             operation,
             RemoteOperation::RunShellCommand { readonly: true, .. }
@@ -258,6 +290,7 @@ impl DefaultPolicy {
 
     /// 返回操作风险等级。
     #[must_use]
+    #[allow(clippy::too_many_lines)]
     pub fn classify(&self, operation: &RemoteOperation) -> RiskLevel {
         match operation {
             RemoteOperation::RunCommand { shell, command, .. } => {
@@ -352,6 +385,16 @@ impl DefaultPolicy {
             } => match classify_serial_query(*profile, command) {
                 SerialQueryRisk::ReadOnly => RiskLevel::ReadOnly,
                 SerialQueryRisk::Mutating => RiskLevel::Mutating,
+                SerialQueryRisk::Unknown => RiskLevel::High,
+            },
+            RemoteOperation::RunSerialBatch {
+                commands,
+                profile,
+                expect_rules,
+                ..
+            } => match classify_serial_batch(*profile, commands) {
+                SerialQueryRisk::ReadOnly if expect_rules.is_empty() => RiskLevel::ReadOnly,
+                SerialQueryRisk::ReadOnly | SerialQueryRisk::Mutating => RiskLevel::Mutating,
                 SerialQueryRisk::Unknown => RiskLevel::High,
             },
         }
@@ -2051,6 +2094,86 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn readonly_serial_batch_denies_mixed_write_command_and_allows_pure_display() {
+        let policy = DefaultPolicy::default();
+        let pure_readonly = RemoteOperation::RunSerialBatch {
+            serial_session_id: "serial-1".to_owned(),
+            commands: vec![
+                "display version".to_owned(),
+                "display ip interface brief".to_owned(),
+            ],
+            line_ending: SerialLineEnding::Cr,
+            profile: SerialTerminalProfile::HuaweiVrp,
+            stop_on_error: true,
+            expect_rules: Vec::new(),
+            max_expect_rounds: 6,
+            per_command_timeout_millis: 30_000,
+            overall_timeout_millis: 180_000,
+            idle_timeout_millis: 1_200,
+            max_bytes_per_command: 128 * 1024,
+            max_pages_per_command: 50,
+            readonly: true,
+        };
+        assert_eq!(
+            policy.evaluate_with_mode(PermissionMode::ReadOnly, EventSource::Ai, &pure_readonly),
+            PolicyDecision::Allow
+        );
+
+        let mixed_readonly = RemoteOperation::RunSerialBatch {
+            serial_session_id: "serial-1".to_owned(),
+            commands: vec!["display version".to_owned(), "system-view".to_owned()],
+            line_ending: SerialLineEnding::Cr,
+            profile: SerialTerminalProfile::HuaweiVrp,
+            stop_on_error: true,
+            expect_rules: Vec::new(),
+            max_expect_rounds: 6,
+            per_command_timeout_millis: 30_000,
+            overall_timeout_millis: 180_000,
+            idle_timeout_millis: 1_200,
+            max_bytes_per_command: 128 * 1024,
+            max_pages_per_command: 50,
+            readonly: true,
+        };
+        assert!(matches!(
+            policy
+                .evaluate_with_mode(PermissionMode::FullAccess, EventSource::Ai, &mixed_readonly,),
+            PolicyDecision::Deny { .. }
+        ));
+
+        let mutating = RemoteOperation::RunSerialBatch {
+            serial_session_id: "serial-1".to_owned(),
+            commands: vec!["system-view".to_owned(), "stp disable".to_owned()],
+            line_ending: SerialLineEnding::Cr,
+            profile: SerialTerminalProfile::HuaweiVrp,
+            stop_on_error: true,
+            expect_rules: vec![remoteops_domain::SerialExpectRule {
+                pattern: "[Y/N]:".to_owned(),
+                reply: "Y".to_owned(),
+                is_regex: false,
+                append_line_ending: true,
+            }],
+            max_expect_rounds: 6,
+            per_command_timeout_millis: 30_000,
+            overall_timeout_millis: 180_000,
+            idle_timeout_millis: 1_200,
+            max_bytes_per_command: 128 * 1024,
+            max_pages_per_command: 50,
+            readonly: false,
+        };
+        assert!(matches!(
+            policy.evaluate(EventSource::Ai, &mutating),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::High,
+                ..
+            }
+        ));
+        assert_eq!(
+            policy.evaluate_with_mode(PermissionMode::FullAccess, EventSource::Ai, &mutating),
+            PolicyDecision::Allow
+        );
     }
 
     #[test]

@@ -8,7 +8,8 @@ use std::{
 
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-pub use remoteops_domain::{SerialLineEnding, SerialTerminalProfile};
+use regex::RegexBuilder;
+pub use remoteops_domain::{SerialExpectRule, SerialLineEnding, SerialTerminalProfile};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
@@ -16,6 +17,12 @@ use thiserror::Error;
 pub const DEFAULT_TRANSCRIPT_ENTRIES: usize = 2_000;
 /// 默认保留的串口记录字节数。
 pub const DEFAULT_TRANSCRIPT_BYTES: usize = 128 * 1024;
+/// 批量串口单次允许的最大命令条数。
+pub const MAX_BATCH_COMMANDS: usize = 100;
+/// 批量串口单次允许的最大交互应答规则数。
+pub const MAX_EXPECT_RULES: usize = 32;
+/// 批量串口单条命令允许的最大交互应答轮次。
+pub const MAX_EXPECT_ROUNDS: u16 = 20;
 
 /// 串口数据方向。
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -379,6 +386,32 @@ pub fn classify_serial_query(profile: SerialTerminalProfile, command: &str) -> S
     }
 }
 
+/// 聚合评估批量串口命令列表的最高风险等级。
+///
+/// 仅当命令列表非空且每一条命令都属于结构化只读查询时，才返回 `ReadOnly`。
+#[must_use]
+pub fn classify_serial_batch(
+    profile: SerialTerminalProfile,
+    commands: &[String],
+) -> SerialQueryRisk {
+    if commands.is_empty() || commands.len() > MAX_BATCH_COMMANDS {
+        return SerialQueryRisk::Unknown;
+    }
+    let mut highest = SerialQueryRisk::ReadOnly;
+    for command in commands {
+        match classify_serial_query(profile, command) {
+            SerialQueryRisk::ReadOnly => {}
+            SerialQueryRisk::Mutating => {
+                if highest == SerialQueryRisk::ReadOnly {
+                    highest = SerialQueryRisk::Mutating;
+                }
+            }
+            SerialQueryRisk::Unknown => return SerialQueryRisk::Unknown,
+        }
+    }
+    highest
+}
+
 fn is_huawei_readonly_display(command: &str) -> bool {
     if !command.starts_with("display ")
         || command
@@ -529,6 +562,104 @@ pub enum SerialQueryCompletion {
     MaxBytes,
     /// 达到最大分页次数。
     MaxPages,
+    /// 达到单条命令最大交互应答轮次上限。
+    MaxExpectRounds,
+}
+
+/// 批量串口运行参数。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SerialBatchPlan {
+    /// 按顺序逐条执行的完整命令列表（不含行结束符）。
+    pub commands: Vec<String>,
+    /// 命令行结束符。
+    pub line_ending: SerialLineEnding,
+    /// 设备终端配置。
+    pub profile: SerialTerminalProfile,
+    /// 命中设备报错或异常超时后是否立即中止后续命令。
+    pub stop_on_error: bool,
+    /// 可选的交互提示自动应答规则。
+    pub expect_rules: Vec<SerialExpectRule>,
+    /// 单条命令允许的最大自动应答轮次。
+    pub max_expect_rounds: u16,
+    /// 单条命令超时毫秒数。
+    pub per_command_timeout_millis: u64,
+    /// 整批执行总超时毫秒数。
+    pub overall_timeout_millis: u64,
+    /// 收到部分结果后的空闲完成时间。
+    pub idle_timeout_millis: u64,
+    /// 单条命令最大接收字节数。
+    pub max_bytes_per_command: usize,
+    /// 单条命令最多自动翻页次数。
+    pub max_pages_per_command: u16,
+}
+
+impl SerialBatchPlan {
+    /// 返回约束到安全范围后的批量参数。
+    #[must_use]
+    pub fn normalized(mut self) -> Self {
+        for command in &mut self.commands {
+            *command = command.trim().to_owned();
+        }
+        self.max_expect_rounds = self.max_expect_rounds.clamp(1, MAX_EXPECT_ROUNDS);
+        self.overall_timeout_millis = self.overall_timeout_millis.clamp(500, 600_000);
+        self.per_command_timeout_millis = self
+            .per_command_timeout_millis
+            .clamp(500, self.overall_timeout_millis.min(120_000));
+        self.idle_timeout_millis = self
+            .idle_timeout_millis
+            .clamp(100, self.per_command_timeout_millis);
+        self.max_bytes_per_command = self.max_bytes_per_command.clamp(1, 1024 * 1024);
+        self.max_pages_per_command = self.max_pages_per_command.min(200);
+        self
+    }
+}
+
+/// 批量串口执行中单条命令的结构化结果。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SerialBatchStepResult {
+    /// 命令在批量列表中的零基索引。
+    pub index: usize,
+    /// 经按行脱敏后的命令文本。
+    pub command: String,
+    /// 本机内存中的原始输出文本。
+    pub text: String,
+    /// 可发送给 AI 的按行脱敏输出文本。
+    pub redacted_text: String,
+    /// 本条命令的完成原因。
+    pub completion: SerialQueryCompletion,
+    /// 本条命令是否命中设备报错特征。
+    pub error_detected: bool,
+    /// 命中的设备报错行（已脱敏）。
+    pub error_line: Option<String>,
+    /// 本条命令触发交互自动应答的次数。
+    pub expect_replies: u16,
+    /// 本条命令自动翻页次数。
+    pub pages: u16,
+    /// 本条命令接收字节数。
+    pub received_bytes: usize,
+    /// 本条命令实际耗时毫秒数。
+    pub elapsed_millis: u64,
+}
+
+/// 一次批量串口执行的结构化结果。
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct SerialBatchResult {
+    /// 已执行步骤的逐条结果。
+    pub steps: Vec<SerialBatchStepResult>,
+    /// 请求中的命令总条数。
+    pub total_commands: usize,
+    /// 实际已执行的命令条数。
+    pub completed_commands: usize,
+    /// 是否因错误或异常提前刹车中止。
+    pub stopped_on_error: bool,
+    /// 触发中止的命令零基索引。
+    pub failed_index: Option<usize>,
+    /// 触发中止的命令文本（已按行脱敏）。
+    pub failed_command: Option<String>,
+    /// 提前刹车后尚未执行的剩余命令列表（已按行脱敏）。
+    pub remaining_commands: Vec<String>,
+    /// 整批执行总耗时毫秒数。
+    pub elapsed_millis: u64,
 }
 
 /// 一次结构化串口查询结果。
@@ -580,6 +711,27 @@ pub enum SerialQueryError {
     /// 查询命令无效。
     #[error("串口查询命令不能为空")]
     EmptyCommand,
+    /// 批量命令列表为空。
+    #[error("串口批量命令列表不能为空")]
+    EmptyBatch,
+    /// 批量命令超出安全上限。
+    #[error("串口批量命令超出上限（最多 {limit} 条）")]
+    TooManyCommands {
+        /// 允许的最大命令条数。
+        limit: usize,
+    },
+    /// 命令文本包含不允许的控制字符（如换行）。
+    #[error("串口命令不能包含换行或空字符")]
+    InvalidCommand,
+    /// 交互应答规则数量超出安全上限。
+    #[error("串口交互应答规则超出上限（最多 {limit} 条）")]
+    TooManyExpectRules {
+        /// 允许的最大规则条数。
+        limit: usize,
+    },
+    /// 交互应答规则无效。
+    #[error("串口交互应答规则无效：{0}")]
+    InvalidExpectRule(String),
     /// 传输层失败。
     #[error("串口传输失败：{0}")]
     Transport(String),
@@ -675,6 +827,287 @@ impl SerialQueryRunner {
     }
 }
 
+enum CompiledExpectMatcher {
+    Literal(String),
+    Regex(regex::Regex),
+}
+
+impl CompiledExpectMatcher {
+    fn is_match(&self, text: &str) -> bool {
+        match self {
+            Self::Literal(pattern) => text.contains(pattern),
+            Self::Regex(regex) => regex.is_match(text),
+        }
+    }
+}
+
+struct CompiledExpectRule {
+    matcher: CompiledExpectMatcher,
+    reply: String,
+    append_line_ending: bool,
+}
+
+fn compile_expect_rules(
+    rules: &[SerialExpectRule],
+) -> Result<Vec<CompiledExpectRule>, SerialQueryError> {
+    if rules.len() > MAX_EXPECT_RULES {
+        return Err(SerialQueryError::TooManyExpectRules {
+            limit: MAX_EXPECT_RULES,
+        });
+    }
+    let mut compiled = Vec::with_capacity(rules.len());
+    for (index, rule) in rules.iter().enumerate() {
+        if rule.pattern.is_empty() || rule.pattern.len() > 256 {
+            return Err(SerialQueryError::InvalidExpectRule(format!(
+                "第 {} 条规则 pattern 长度必须在 1..=256 字节之间",
+                index + 1
+            )));
+        }
+        if rule.reply.len() > 1024
+            || rule
+                .reply
+                .chars()
+                .any(|value| matches!(value, '\r' | '\n' | '\0'))
+        {
+            return Err(SerialQueryError::InvalidExpectRule(format!(
+                "第 {} 条规则 reply 无效或包含换行字符",
+                index + 1
+            )));
+        }
+        let matcher = if rule.is_regex {
+            let regex = RegexBuilder::new(&rule.pattern)
+                .size_limit(64 * 1024)
+                .dfa_size_limit(64 * 1024)
+                .build()
+                .map_err(|error| {
+                    SerialQueryError::InvalidExpectRule(format!(
+                        "第 {} 条规则正则无效：{error}",
+                        index + 1
+                    ))
+                })?;
+            CompiledExpectMatcher::Regex(regex)
+        } else {
+            CompiledExpectMatcher::Literal(rule.pattern.clone())
+        };
+        compiled.push(CompiledExpectRule {
+            matcher,
+            reply: rule.reply.clone(),
+            append_line_ending: rule.append_line_ending,
+        });
+    }
+    Ok(compiled)
+}
+
+/// 确定性逐条执行批量串口命令、分页、交互自动应答与错误刹车的编排器。
+#[derive(Default)]
+pub struct SerialBatchRunner;
+
+impl SerialBatchRunner {
+    /// 逐条串行执行批量串口命令；绝不一次性灌入全部命令。
+    pub async fn run<T: SerialQueryTransport>(
+        &self,
+        transport: &T,
+        plan: SerialBatchPlan,
+    ) -> Result<SerialBatchResult, SerialQueryError> {
+        let plan = plan.normalized();
+        if plan.commands.is_empty() {
+            return Err(SerialQueryError::EmptyBatch);
+        }
+        if plan.commands.len() > MAX_BATCH_COMMANDS {
+            return Err(SerialQueryError::TooManyCommands {
+                limit: MAX_BATCH_COMMANDS,
+            });
+        }
+        for command in &plan.commands {
+            if command.is_empty() {
+                return Err(SerialQueryError::EmptyCommand);
+            }
+            if command
+                .chars()
+                .any(|value| matches!(value, '\r' | '\n' | '\0'))
+            {
+                return Err(SerialQueryError::InvalidCommand);
+            }
+        }
+        let rules = compile_expect_rules(&plan.expect_rules)?;
+        let batch_started = Instant::now();
+        let overall_timeout = Duration::from_millis(plan.overall_timeout_millis);
+        let per_command_timeout = Duration::from_millis(plan.per_command_timeout_millis);
+        let idle_timeout = Duration::from_millis(plan.idle_timeout_millis);
+
+        let total_commands = plan.commands.len();
+        let mut steps = Vec::with_capacity(total_commands);
+        let mut stopped_on_error = false;
+        let mut failed_index = None;
+        let mut failed_command = None;
+        let mut remaining_commands = Vec::new();
+
+        for (index, command) in plan.commands.iter().enumerate() {
+            let batch_elapsed = batch_started.elapsed();
+            if batch_elapsed >= overall_timeout {
+                stopped_on_error = true;
+                failed_index = Some(index);
+                failed_command = Some(redact_serial_text(command));
+                remaining_commands = plan.commands[index..]
+                    .iter()
+                    .map(|item| redact_serial_text(item))
+                    .collect();
+                break;
+            }
+            let step_timeout =
+                per_command_timeout.min(overall_timeout.saturating_sub(batch_elapsed));
+            let step = run_batch_step(
+                transport,
+                index,
+                command,
+                plan.line_ending,
+                plan.profile,
+                &rules,
+                plan.max_expect_rounds,
+                step_timeout,
+                idle_timeout,
+                plan.max_bytes_per_command,
+                plan.max_pages_per_command,
+            )
+            .await?;
+
+            let should_stop = plan.stop_on_error
+                && (step.error_detected
+                    || matches!(
+                        step.completion,
+                        SerialQueryCompletion::Timeout | SerialQueryCompletion::MaxExpectRounds
+                    ));
+            steps.push(step);
+            if should_stop {
+                stopped_on_error = true;
+                failed_index = Some(index);
+                failed_command = Some(redact_serial_text(command));
+                remaining_commands = plan.commands[index + 1..]
+                    .iter()
+                    .map(|item| redact_serial_text(item))
+                    .collect();
+                break;
+            }
+        }
+
+        let completed_commands = steps.len();
+        Ok(SerialBatchResult {
+            steps,
+            total_commands,
+            completed_commands,
+            stopped_on_error,
+            failed_index,
+            failed_command,
+            remaining_commands,
+            elapsed_millis: u64::try_from(batch_started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_batch_step<T: SerialQueryTransport>(
+    transport: &T,
+    index: usize,
+    command: &str,
+    line_ending: SerialLineEnding,
+    profile: SerialTerminalProfile,
+    rules: &[CompiledExpectRule],
+    max_expect_rounds: u16,
+    step_timeout: Duration,
+    idle_timeout: Duration,
+    max_bytes: usize,
+    max_pages: u16,
+) -> Result<SerialBatchStepResult, SerialQueryError> {
+    let started = Instant::now();
+    let mut cursor = transport.latest_sequence().await?;
+    let mut wire = command.as_bytes().to_vec();
+    wire.extend_from_slice(line_ending.bytes());
+    transport.write_all(&wire).await?;
+
+    let mut received = Vec::new();
+    let mut pages = 0_u16;
+    let mut expect_replies = 0_u16;
+    let mut handled_visible_len = 0_usize;
+
+    let completion = loop {
+        let elapsed = started.elapsed();
+        if elapsed >= step_timeout {
+            break SerialQueryCompletion::Timeout;
+        }
+        let wait = idle_timeout.min(step_timeout.saturating_sub(elapsed));
+        let chunks = transport.wait_for_chunks(cursor, wait).await?;
+        if chunks.is_empty() {
+            break SerialQueryCompletion::Idle;
+        }
+        let mut hit_max_bytes = false;
+        for chunk in chunks {
+            cursor = cursor.max(chunk.sequence);
+            if chunk.direction == SerialDirection::Receive {
+                let remaining = max_bytes.saturating_sub(received.len());
+                received.extend(chunk.bytes.into_iter().take(remaining));
+                if received.len() >= max_bytes {
+                    hit_max_bytes = true;
+                    break;
+                }
+            }
+        }
+        if hit_max_bytes {
+            break SerialQueryCompletion::MaxBytes;
+        }
+
+        let visible = visible_terminal_text(&received);
+        let pending = visible.get(handled_visible_len..).unwrap_or_default();
+
+        if pending.contains("---- More ----") {
+            if pages >= max_pages {
+                break SerialQueryCompletion::MaxPages;
+            }
+            transport.write_all(b" ").await?;
+            pages = pages.saturating_add(1);
+            handled_visible_len = visible.len();
+            continue;
+        }
+
+        if let Some(rule) = rules.iter().find(|rule| rule.matcher.is_match(pending)) {
+            if expect_replies >= max_expect_rounds {
+                break SerialQueryCompletion::MaxExpectRounds;
+            }
+            let mut reply_bytes = rule.reply.as_bytes().to_vec();
+            if rule.append_line_ending {
+                reply_bytes.extend_from_slice(line_ending.bytes());
+            }
+            transport.write_all(&reply_bytes).await?;
+            expect_replies = expect_replies.saturating_add(1);
+            handled_visible_len = visible.len();
+            continue;
+        }
+
+        if !pending.is_empty() && detects_prompt(profile, &visible) {
+            break SerialQueryCompletion::Prompt;
+        }
+    };
+
+    let visible = visible_terminal_text(&received);
+    let error_line = detect_serial_error_line(profile, &visible).map(redact_serial_text);
+    let error_detected = error_line.is_some();
+    let text = String::from_utf8_lossy(&received).into_owned();
+    let redacted_text = redact_serial_text(&text);
+
+    Ok(SerialBatchStepResult {
+        index,
+        command: redact_serial_text(command),
+        received_bytes: received.len(),
+        text,
+        redacted_text,
+        completion,
+        error_detected,
+        error_line,
+        expect_replies,
+        pages,
+        elapsed_millis: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+    })
+}
+
 fn query_result(
     bytes: &[u8],
     completion: SerialQueryCompletion,
@@ -713,15 +1146,59 @@ fn detects_prompt(profile: SerialTerminalProfile, visible: &str) -> bool {
         .find(|line| !line.is_empty())
         .unwrap_or_default();
     match profile {
-        SerialTerminalProfile::HuaweiVrp => {
-            (last.starts_with('<') && last.ends_with('>'))
-                || (last.starts_with('[') && last.ends_with(']'))
+        SerialTerminalProfile::HuaweiVrp => is_huawei_prompt_line(last),
+        SerialTerminalProfile::Ansi => {
+            !last.ends_with(':') && (last.ends_with(['>', '#', '$']) || last.ends_with("% "))
         }
-        SerialTerminalProfile::Ansi => last.ends_with(['>', '#', '$']) || last.ends_with("% "),
     }
 }
 
-/// 遮盖常见网络设备凭据行，保留原始数据只在调用方本机内存中。
+/// 识别华为 VRP 命令提示符（适配任意改名后的 `sysname` 与视图），排除交互确认和脱敏占位符。
+#[must_use]
+pub fn is_huawei_prompt_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    let inner = if let Some(rest) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        rest
+    } else if let Some(rest) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let lower = rest.to_ascii_lowercase();
+        if matches!(lower.as_str(), "y/n" | "yes/no" | "more") {
+            return false;
+        }
+        rest
+    } else {
+        return false;
+    };
+    if inner.is_empty() {
+        return false;
+    }
+    inner.bytes().all(|byte| {
+        byte.is_ascii_graphic() && !matches!(byte, b'?' | b':' | b'=' | b'<' | b'>' | b'[' | b']')
+    })
+}
+
+/// 检测设备原始可见输出中是否命中已知 CLI 错误特征行。
+#[must_use]
+pub fn detect_serial_error_line(profile: SerialTerminalProfile, visible: &str) -> Option<&str> {
+    visible.lines().map(str::trim).find(|line| {
+        if line.is_empty() {
+            return false;
+        }
+        let lower = line.to_ascii_lowercase();
+        match profile {
+            SerialTerminalProfile::HuaweiVrp => {
+                lower.starts_with("error:")
+                    || lower.contains("error: unrecognized command")
+                    || lower.contains("error: wrong parameter")
+                    || lower.contains("error: incomplete command")
+                    || lower.contains("error: too many parameters")
+                    || lower.contains("error: invalid file name")
+            }
+            SerialTerminalProfile::Ansi => lower.starts_with("error:"),
+        }
+    })
+}
+
+/// 遮盖常见网络设备凭据行，仅对命中的当前行脱敏，不影响同一会话后续普通输出。
 #[must_use]
 pub fn redact_serial_text(text: &str) -> String {
     let mut output = String::new();
@@ -737,6 +1214,11 @@ pub fn redact_serial_text(text: &str) -> String {
             " authentication-key",
             " privacy-key",
             " private-key",
+            " passphrase ",
+            " passphrase=",
+            " pre-shared-key",
+            " shared-key",
+            " key-string",
         ]
         .iter()
         .any(|pattern| lower.contains(pattern))
@@ -749,9 +1231,15 @@ pub fn redact_serial_text(text: &str) -> String {
                 "authentication-key",
                 "privacy-key",
                 "private-key",
+                "passphrase ",
+                "passphrase=",
+                "pre-shared-key",
+                "shared-key",
+                "key-string",
             ]
             .iter()
-            .any(|prefix| trimmed.starts_with(prefix));
+            .any(|prefix| trimmed.starts_with(prefix))
+            || has_inline_password_prompt_value(trimmed);
         if sensitive {
             output.push_str("[敏感行已遮盖]");
         } else {
@@ -763,6 +1251,17 @@ pub fn redact_serial_text(text: &str) -> String {
         output.pop();
     }
     output
+}
+
+fn has_inline_password_prompt_value(trimmed_lower: &str) -> bool {
+    for label in ["password:", "passwd:", "passphrase:", "secret:"] {
+        if let Some((_, rest)) = trimmed_lower.split_once(label)
+            && !rest.trim().is_empty()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(test)]
@@ -997,5 +1496,283 @@ mod tests {
         assert!(!redacted.contains("irreversible-cipher value"));
         assert!(!redacted.contains("plain-value"));
         assert!(!redacted.contains("another-value"));
+    }
+
+    #[test]
+    fn huawei_prompt_detection_supports_renamed_sysname_and_rejects_confirmations() {
+        assert!(detects_prompt(
+            SerialTerminalProfile::HuaweiVrp,
+            "info\r\n<WB-SW01>"
+        ));
+        assert!(detects_prompt(
+            SerialTerminalProfile::HuaweiVrp,
+            "info\r\n[~WB-SW01-Vlanif1]"
+        ));
+        assert!(detects_prompt(
+            SerialTerminalProfile::HuaweiVrp,
+            "info\r\n[~WB-SW01-10GE1/0/1]"
+        ));
+        assert!(detects_prompt(
+            SerialTerminalProfile::HuaweiVrp,
+            "info\r\n[*HUAWEI]"
+        ));
+        assert!(!detects_prompt(
+            SerialTerminalProfile::HuaweiVrp,
+            "Warning: Continue? [Y/N]:"
+        ));
+        assert!(!detects_prompt(
+            SerialTerminalProfile::HuaweiVrp,
+            "Continue? [Y/N]"
+        ));
+        assert!(!detects_prompt(SerialTerminalProfile::HuaweiVrp, "[Y/N]"));
+        assert!(!detects_prompt(
+            SerialTerminalProfile::HuaweiVrp,
+            "Please input the modulus [default = 3072]:"
+        ));
+        assert!(!detects_prompt(
+            SerialTerminalProfile::HuaweiVrp,
+            "[身份认证输入回显已隐藏]"
+        ));
+        assert!(!detects_prompt(
+            SerialTerminalProfile::HuaweiVrp,
+            "[敏感行已遮盖]"
+        ));
+    }
+
+    #[tokio::test]
+    async fn batch_runner_handles_fragmented_confirmation_and_pager() {
+        let transport = FakeTransport::with_batches(vec![
+            vec![
+                b"stp disable\r\nWarning: The global STP state will be changed. Continue? [Y/"
+                    .to_vec(),
+            ],
+            vec![b"N]:".to_vec()],
+            vec![b"Y\r\n[~WB-SW01]".to_vec()],
+            vec![b"display current-configuration\r\npage1\r\n  ---- More ----\x1b[16D".to_vec()],
+            vec![b"page2\r\n[~WB-SW01]".to_vec()],
+        ]);
+        let result = SerialBatchRunner
+            .run(
+                &transport,
+                SerialBatchPlan {
+                    commands: vec![
+                        "stp disable".to_owned(),
+                        "display current-configuration".to_owned(),
+                    ],
+                    line_ending: SerialLineEnding::Cr,
+                    profile: SerialTerminalProfile::HuaweiVrp,
+                    stop_on_error: true,
+                    expect_rules: vec![SerialExpectRule {
+                        pattern: "Continue? [Y/N]:".to_owned(),
+                        reply: "Y".to_owned(),
+                        is_regex: false,
+                        append_line_ending: true,
+                    }],
+                    max_expect_rounds: 6,
+                    per_command_timeout_millis: 5_000,
+                    overall_timeout_millis: 15_000,
+                    idle_timeout_millis: 500,
+                    max_bytes_per_command: 64 * 1024,
+                    max_pages_per_command: 10,
+                },
+            )
+            .await
+            .expect("批量执行应成功");
+
+        assert!(!result.stopped_on_error);
+        assert_eq!(result.completed_commands, 2);
+        assert_eq!(result.steps[0].expect_replies, 1);
+        assert_eq!(result.steps[0].completion, SerialQueryCompletion::Prompt);
+        assert_eq!(result.steps[1].pages, 1);
+        assert_eq!(result.steps[1].completion, SerialQueryCompletion::Prompt);
+        assert!(result.steps[1].redacted_text.contains("page2"));
+        assert_eq!(
+            transport.writes(),
+            vec![
+                b"stp disable\r".to_vec(),
+                b"Y\r".to_vec(),
+                b"display current-configuration\r".to_vec(),
+                b" ".to_vec(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_runner_handles_multi_stage_save_interaction() {
+        let transport = FakeTransport::with_batches(vec![
+            vec![b"save\r\nWarning: The current configuration will be written to the device. Continue? [Y/N]:".to_vec()],
+            vec![b"Y\r\nInfo: Please input the file name(*.cfg, *.zip, *.dat):".to_vec()],
+            vec![b"vrpcfg.zip\r\nNow saving the current configuration...\r\n<WB-SW01>".to_vec()],
+        ]);
+        let result = SerialBatchRunner
+            .run(
+                &transport,
+                SerialBatchPlan {
+                    commands: vec!["save".to_owned()],
+                    line_ending: SerialLineEnding::Cr,
+                    profile: SerialTerminalProfile::HuaweiVrp,
+                    stop_on_error: true,
+                    expect_rules: vec![
+                        SerialExpectRule {
+                            pattern: "[Y/N]:".to_owned(),
+                            reply: "Y".to_owned(),
+                            is_regex: false,
+                            append_line_ending: true,
+                        },
+                        SerialExpectRule {
+                            pattern: "Please input the file name".to_owned(),
+                            reply: "vrpcfg.zip".to_owned(),
+                            is_regex: false,
+                            append_line_ending: true,
+                        },
+                    ],
+                    max_expect_rounds: 6,
+                    per_command_timeout_millis: 5_000,
+                    overall_timeout_millis: 15_000,
+                    idle_timeout_millis: 500,
+                    max_bytes_per_command: 64 * 1024,
+                    max_pages_per_command: 10,
+                },
+            )
+            .await
+            .expect("多级保存应完成");
+
+        assert!(!result.stopped_on_error);
+        assert_eq!(result.steps[0].expect_replies, 2);
+        assert_eq!(result.steps[0].completion, SerialQueryCompletion::Prompt);
+        assert_eq!(
+            transport.writes(),
+            vec![
+                b"save\r".to_vec(),
+                b"Y\r".to_vec(),
+                b"vrpcfg.zip\r".to_vec()
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_runner_stops_immediately_on_vrp_error_without_sending_next_command() {
+        let transport = FakeTransport::with_batches(vec![
+            vec![b"system-view\r\n[~WB-SW01]".to_vec()],
+            vec![b"bad-cmd foo\r\n       ^\r\nError: Unrecognized command found at '^' position.\r\n[~WB-SW01]".to_vec()],
+            vec![b"commit\r\n[~WB-SW01]".to_vec()],
+        ]);
+        let result = SerialBatchRunner
+            .run(
+                &transport,
+                SerialBatchPlan {
+                    commands: vec![
+                        "system-view".to_owned(),
+                        "bad-cmd foo".to_owned(),
+                        "commit".to_owned(),
+                        "quit".to_owned(),
+                    ],
+                    line_ending: SerialLineEnding::Cr,
+                    profile: SerialTerminalProfile::HuaweiVrp,
+                    stop_on_error: true,
+                    expect_rules: Vec::new(),
+                    max_expect_rounds: 6,
+                    per_command_timeout_millis: 5_000,
+                    overall_timeout_millis: 15_000,
+                    idle_timeout_millis: 500,
+                    max_bytes_per_command: 64 * 1024,
+                    max_pages_per_command: 10,
+                },
+            )
+            .await
+            .expect("批量执行应返回结构化刹车结果");
+
+        assert!(result.stopped_on_error);
+        assert_eq!(result.completed_commands, 2);
+        assert_eq!(result.failed_index, Some(1));
+        assert_eq!(result.failed_command.as_deref(), Some("bad-cmd foo"));
+        assert_eq!(result.remaining_commands, vec!["commit", "quit"]);
+        assert!(result.steps[1].error_detected);
+        assert!(
+            result.steps[1]
+                .error_line
+                .as_deref()
+                .is_some_and(|line| line.contains("Unrecognized command"))
+        );
+        // 第 3 条 commit 绝对不能被发送到串口
+        assert_eq!(
+            transport.writes(),
+            vec![b"system-view\r".to_vec(), b"bad-cmd foo\r".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_runner_redacts_password_lines_without_polluting_following_display() {
+        let transport = FakeTransport::with_batches(vec![
+            vec![
+                b"local-user admin password irreversible-cipher TopSecret123!\r\n[~WB-SW01-aaa]"
+                    .to_vec(),
+            ],
+            vec![
+                b"display ip interface brief\r\nVlanif1 10.0.0.1/24 up up\r\n[~WB-SW01-aaa]"
+                    .to_vec(),
+            ],
+        ]);
+        let result = SerialBatchRunner
+            .run(
+                &transport,
+                SerialBatchPlan {
+                    commands: vec![
+                        "local-user admin password irreversible-cipher TopSecret123!".to_owned(),
+                        "display ip interface brief".to_owned(),
+                    ],
+                    line_ending: SerialLineEnding::Cr,
+                    profile: SerialTerminalProfile::HuaweiVrp,
+                    stop_on_error: true,
+                    expect_rules: Vec::new(),
+                    max_expect_rounds: 6,
+                    per_command_timeout_millis: 5_000,
+                    overall_timeout_millis: 15_000,
+                    idle_timeout_millis: 500,
+                    max_bytes_per_command: 64 * 1024,
+                    max_pages_per_command: 10,
+                },
+            )
+            .await
+            .expect("批量执行应成功");
+
+        assert_eq!(result.steps[0].command, "[敏感行已遮盖]");
+        assert!(!result.steps[0].redacted_text.contains("TopSecret123!"));
+        assert!(result.steps[0].redacted_text.contains("[敏感行已遮盖]"));
+        assert_eq!(result.steps[1].command, "display ip interface brief");
+        assert!(
+            result.steps[1]
+                .redacted_text
+                .contains("Vlanif1 10.0.0.1/24 up up")
+        );
+        assert!(!result.steps[1].redacted_text.contains("[敏感行已遮盖]"));
+    }
+
+    #[test]
+    fn batch_classifier_rejects_mixed_write_command_in_readonly_batch() {
+        assert_eq!(
+            classify_serial_batch(
+                SerialTerminalProfile::HuaweiVrp,
+                &[
+                    "display version".to_owned(),
+                    "display ip interface brief".to_owned()
+                ]
+            ),
+            SerialQueryRisk::ReadOnly
+        );
+        assert_eq!(
+            classify_serial_batch(
+                SerialTerminalProfile::HuaweiVrp,
+                &["display version".to_owned(), "system-view".to_owned()]
+            ),
+            SerialQueryRisk::Mutating
+        );
+        assert_eq!(
+            classify_serial_batch(
+                SerialTerminalProfile::HuaweiVrp,
+                &["display version".to_owned(), "interface Vlanif1".to_owned()]
+            ),
+            SerialQueryRisk::Unknown
+        );
     }
 }

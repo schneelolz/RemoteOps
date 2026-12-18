@@ -409,14 +409,15 @@ impl SerialLogStream {
         let visible = String::from_utf8_lossy(input);
         self.prompt_tail.push_str(&visible);
         self.prompt_tail = tail_text(&self.prompt_tail);
-        let last = self
+        let raw_last = self
             .prompt_tail
-            .rsplit(['\r', '\n'])
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_ascii_lowercase();
-        let authentication = [
+            .lines()
+            .rev()
+            .map(str::trim)
+            .find(|line| !line.is_empty())
+            .unwrap_or("");
+        let last = raw_last.to_ascii_lowercase();
+        let is_auth_label = [
             "password",
             "passwd",
             "login",
@@ -426,13 +427,17 @@ impl SerialLogStream {
         ]
         .iter()
         .any(|word| last.contains(word));
-        let hint = if authentication {
-            self.authentication_prompt = true;
-            last.ends_with([':', '：'])
-                .then_some(SerialPromptHint::Authentication)
-        } else if last.ends_with(['>', '#', '$']) {
+        let is_command_prompt = remoteops_serial::is_huawei_prompt_line(raw_last)
+            || (!last.ends_with([':', '：']) && last.ends_with(['>', '#', '$']));
+        let hint = if is_command_prompt {
+            // 回到正常设备命令提示符后立即退出认证阶段并清零临时隐藏状态，避免粘滞污染后续普通命令。
             self.authentication_prompt = false;
+            self.suppress_output = false;
+            self.hidden_echo.clear();
             Some(SerialPromptHint::Command)
+        } else if is_auth_label && last.ends_with([':', '：']) {
+            self.authentication_prompt = true;
+            Some(SerialPromptHint::Authentication)
         } else {
             None
         };
@@ -586,27 +591,56 @@ impl LogObserver {
             self.device_requests
                 .insert((request.session_id, request.request_id));
         }
-        if matches!(request.operation, RemoteOperation::RunSerialQuery { .. }) {
+        if matches!(
+            request.operation,
+            RemoteOperation::RunSerialQuery { .. } | RemoteOperation::RunSerialBatch { .. }
+        ) {
             self.serial_queries
                 .insert((request.session_id, request.request_id));
         }
         let mut hidden = false;
-        if let RemoteOperation::RunSerialQuery {
-            serial_session_id,
-            command,
-            ..
-        } = &request.operation
-        {
-            let stream = serial_session_id
-                .parse::<SerialSessionId>()
-                .ok()
-                .and_then(|resource| self.serial_streams.get_mut(&(request.session_id, resource)));
-            hidden = stream
-                .as_ref()
-                .is_none_or(|stream| stream.authentication_prompt);
-            if hidden && let Some(stream) = stream {
-                stream.remember_hidden(command.trim());
+        match &request.operation {
+            RemoteOperation::RunSerialQuery {
+                serial_session_id,
+                command,
+                ..
+            } => {
+                let stream =
+                    serial_session_id
+                        .parse::<SerialSessionId>()
+                        .ok()
+                        .and_then(|resource| {
+                            self.serial_streams.get_mut(&(request.session_id, resource))
+                        });
+                hidden = stream
+                    .as_ref()
+                    .is_none_or(|stream| stream.authentication_prompt);
+                if hidden && let Some(stream) = stream {
+                    stream.remember_hidden(command.trim());
+                }
             }
+            RemoteOperation::RunSerialBatch {
+                serial_session_id,
+                commands,
+                ..
+            } => {
+                let stream =
+                    serial_session_id
+                        .parse::<SerialSessionId>()
+                        .ok()
+                        .and_then(|resource| {
+                            self.serial_streams.get_mut(&(request.session_id, resource))
+                        });
+                hidden = stream
+                    .as_ref()
+                    .is_none_or(|stream| stream.authentication_prompt);
+                if hidden && let Some(stream) = stream {
+                    for command in commands {
+                        stream.remember_hidden(command.trim());
+                    }
+                }
+            }
+            _ => {}
         }
         record_request(self.sender.as_ref(), request, self.epoch, hidden, shell);
     }
@@ -767,6 +801,7 @@ impl LogObserver {
         resource: SerialSessionId,
         text: &str,
     ) -> String {
+        let line_redacted = remoteops_serial::redact_serial_text(text);
         let mut buffer = OutputBuffer {
             policy: OutputPolicy {
                 unlimited: true,
@@ -774,11 +809,16 @@ impl LogObserver {
             },
             ..OutputBuffer::default()
         };
-        let mut lines = buffer.push(text, &self.redactor);
+        let mut lines = buffer.push(&line_redacted, &self.redactor);
         if let Some(line) = buffer.finish_line(&self.redactor) {
             lines.push(line);
         }
-        if let Some(stream) = self.serial_streams.get(&(session, resource)) {
+        // 仅在仍处于认证输入阶段时叠加会话级认证回显隐藏；回到正常命令提示符后只做按行凭据脱敏。
+        if let Some(stream) = self
+            .serial_streams
+            .get(&(session, resource))
+            .filter(|stream| stream.authentication_prompt)
+        {
             lines = lines
                 .into_iter()
                 .map(|line| stream.sanitize_echo(line))
@@ -1319,6 +1359,9 @@ pub(super) fn record_request(
         | RemoteOperation::RunSerialQuery {
             serial_session_id, ..
         }
+        | RemoteOperation::RunSerialBatch {
+            serial_session_id, ..
+        }
         | RemoteOperation::CloseSerial { serial_session_id } => {
             (AgentOperationKind::Serial, Some(serial_session_id.clone()))
         }
@@ -1367,6 +1410,20 @@ pub(super) fn record_request(
                 format!("收到{}：{command}", operation_label(operation))
             }
         }
+        RemoteOperation::RunSerialBatch { commands, .. } => {
+            if hide_command {
+                format!(
+                    "收到{}：[身份认证阶段输入已隐藏]",
+                    operation_label(operation)
+                )
+            } else {
+                format!(
+                    "收到{}：共 {} 条命令",
+                    operation_label(operation),
+                    commands.len()
+                )
+            }
+        }
         _ => format!("收到操作：{}", operation_label(operation)),
     };
     emit_scoped(
@@ -1409,6 +1466,13 @@ fn record_presentation_request(
                     command.to_owned()
                 }
             }
+            RemoteOperation::RunSerialBatch { commands, .. } => {
+                if hide_command {
+                    "[身份认证阶段输入已隐藏]".to_owned()
+                } else {
+                    format!("批量串口命令（{} 条）", commands.len())
+                }
+            }
             _ => operation_label(operation).to_owned(),
         };
         emit_scoped(
@@ -1437,6 +1501,7 @@ fn presented_operation(operation: &RemoteOperation) -> bool {
             | RemoteOperation::ListSerial
             | RemoteOperation::WriteSerial { .. }
             | RemoteOperation::RunSerialQuery { .. }
+            | RemoteOperation::RunSerialBatch { .. }
             | RemoteOperation::CloseSerial { .. }
             | RemoteOperation::UploadFile { .. }
             | RemoteOperation::BeginUploadFile { .. }
@@ -1512,6 +1577,7 @@ fn operation_label(operation: &RemoteOperation) -> &'static str {
         | RemoteOperation::ListSerial
         | RemoteOperation::WriteSerial { .. }
         | RemoteOperation::RunSerialQuery { .. }
+        | RemoteOperation::RunSerialBatch { .. }
         | RemoteOperation::CloseSerial { .. } => "串口操作",
         RemoteOperation::RunSsh { .. } => "SSH 命令",
         RemoteOperation::CloseConnection => "关闭连接",
@@ -3035,6 +3101,67 @@ mod tests {
             !messages(&receiver)
                 .iter()
                 .any(|line| line.contains("private-input"))
+        );
+    }
+    #[test]
+    fn serial_redaction_does_not_stick_after_password_login_and_huawei_system_view() {
+        let (sender, receiver) = crate::bounded_agent_events(128);
+        let mut observer = LogObserver::with_sink(Some(AgentEventSink::Bounded(sender)));
+        let session = SessionId::new();
+        let resource = SerialSessionId::new();
+        observer.open_serial(session, resource, RequestId::new(), EventSource::Human);
+
+        // 1) 登录阶段输入密码（含多次输入模拟，不应永久粘滞）
+        observer.serial_output(session, resource, b"Password:");
+        let auth_request = RemoteRequest {
+            request_id: RequestId::new(),
+            session_id: session,
+            source: EventSource::Ai,
+            operation: RemoteOperation::RunSerialQuery {
+                serial_session_id: resource.to_string(),
+                command: "AdminSecret!2026".to_owned(),
+                line_ending: remoteops_domain::SerialLineEnding::Cr,
+                profile: remoteops_domain::SerialTerminalProfile::HuaweiVrp,
+                overall_timeout_millis: 1000,
+                idle_timeout_millis: 100,
+                max_bytes: 4096,
+                max_pages: 1,
+                readonly: false,
+            },
+            approval_id: None,
+            payload_base64: None,
+            control_proof: None,
+        };
+        observer.record_request(&auth_request, None);
+        observer.serial_output(session, resource, b"AdminSecret!2026\r\n<WB-SW01>");
+
+        // 2) 进入华为系统视图并配置本地用户密码（不应重新进入粘滞隐藏）
+        observer.serial_output(session, resource, b"system-view\r\n[~WB-SW01]");
+        let cfg_result = observer.serial_result(
+            session,
+            resource,
+            "local-user admin password irreversible-cipher TopSecret999\ninterface Vlanif1\n ip address 10.10.10.1 24\n[~WB-SW01]",
+        );
+        assert!(!cfg_result.contains("TopSecret999"));
+        assert!(cfg_result.contains("[敏感行已遮盖]"));
+        assert!(cfg_result.contains("interface Vlanif1"));
+        assert!(cfg_result.contains("ip address 10.10.10.1 24"));
+        assert!(!cfg_result.contains("[身份认证输入回显已隐藏]"));
+
+        // 3) 同一会话后续普通 display 命令应保持明文可见
+        let display_result = observer.serial_result(
+            session,
+            resource,
+            "display ip interface brief\nVlanif1 10.10.10.1/24 up up\n[~WB-SW01]",
+        );
+        assert!(display_result.contains("Vlanif1 10.10.10.1/24 up up"));
+        assert!(!display_result.contains("[身份认证输入回显已隐藏]"));
+
+        observer.close_serial(session, resource);
+        assert!(
+            !messages(&receiver)
+                .iter()
+                .any(|line| line.contains("AdminSecret!2026"))
         );
     }
     #[test]

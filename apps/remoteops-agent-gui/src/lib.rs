@@ -601,6 +601,8 @@ struct RemoteOpsAgentApp {
     pairing_code: Option<String>,
     /// 当前控制码的 Relay 租约到期时间。
     pairing_code_expires_at: Option<DateTime<Utc>>,
+    /// Relay 公告的可更新版本号。
+    latest_update: Option<String>,
     /// 当前活动控制端数量。
     active_connections: usize,
     /// 当前 Owner、Controller 类型和权限绑定。
@@ -775,6 +777,7 @@ impl RemoteOpsAgentApp {
             capabilities: CapabilitySet::default(),
             pairing_code: None,
             pairing_code_expires_at: None,
+            latest_update: None,
             active_connections: 0,
             controller_bindings: Vec::new(),
             operation_logs: VecDeque::new(),
@@ -953,24 +956,27 @@ impl RemoteOpsAgentApp {
             }
             AgentEvent::Connecting => {
                 self.clear_controller_state();
+                self.latest_update = None;
                 self.status = UiStatus::Connecting;
             }
             AgentEvent::Connected {
                 pairing_code,
                 lease_expires_at,
-                ..
+                latest_update,
             } => {
                 self.pairing_code = Some(pairing_code);
                 self.pairing_code_expires_at = Some(lease_expires_at);
+                self.latest_update = latest_update;
                 self.status = if self.active_connections > 0 {
                     UiStatus::Controlled
                 } else {
                     UiStatus::Waiting
                 };
             }
-            AgentEvent::Registered { .. } => {
+            AgentEvent::Registered { latest_update, .. } => {
                 self.pairing_code = None;
                 self.pairing_code_expires_at = None;
+                self.latest_update = latest_update;
                 self.status = UiStatus::Waiting;
             }
             AgentEvent::LeaseRenewed { lease_expires_at } => {
@@ -2393,7 +2399,17 @@ impl RemoteOpsAgentApp {
                 self.resource_settings.open = true;
                 ui.close();
             }
-            ui.weak(format!("{} v{}", self.profile.name, self.profile.version));
+            if let Some(latest) = &self.latest_update {
+                ui.colored_label(
+                    egui::Color32::from_rgb(217, 119, 6),
+                    format!(
+                        "{} v{} · 可更新至 v{latest}",
+                        self.profile.name, self.profile.version
+                    ),
+                );
+            } else {
+                ui.weak(format!("{} v{}", self.profile.name, self.profile.version));
+            }
             ui.weak(format!("RemoteOps {}", env!("CARGO_PKG_VERSION")));
         })
         .response
@@ -4542,6 +4558,7 @@ mod tests {
             capabilities: CapabilitySet::default(),
             pairing_code: None,
             pairing_code_expires_at: None,
+            latest_update: None,
             active_connections: 1,
             controller_bindings: Vec::new(),
             operation_logs: VecDeque::new(),

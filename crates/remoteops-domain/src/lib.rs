@@ -25,8 +25,8 @@ pub use environment::{
 pub use error::DomainError;
 pub use event::{
     ApprovalState, AuditEvent, EventPayload, EventSource, PowerAction, RemoteEvent,
-    RemoteOperation, SerialDataBits, SerialFlowControl, SerialLineEnding, SerialParity,
-    SerialSettings, SerialStopBits, SerialTerminalProfile, ServiceAction,
+    RemoteOperation, SerialDataBits, SerialExpectRule, SerialFlowControl, SerialLineEnding,
+    SerialParity, SerialSettings, SerialStopBits, SerialTerminalProfile, ServiceAction,
 };
 pub use identifiers::{
     AgentBootId, AgentInstanceId, ApprovalId, ControllerInstanceId, ControllerOwnerId,

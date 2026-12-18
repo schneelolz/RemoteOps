@@ -626,9 +626,26 @@ type ShutdownWaiter = (
 );
 type ShutdownWaiters = Arc<Mutex<BTreeMap<RequestId, ShutdownWaiter>>>;
 
+/// 管理后台读取与保存客户端版本目录时返回的快照。
+#[derive(Clone, Debug, Serialize)]
+pub(crate) struct AdminReleaseCatalogSnapshot {
+    pub schema_version: u16,
+    pub releases: Vec<remoteops_protocol::release::ReleaseEntry>,
+    pub persisted: bool,
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+#[derive(Default)]
+struct ReleaseCatalogState {
+    path: Option<PathBuf>,
+    catalog: Option<remoteops_protocol::release::ReleaseCatalog>,
+    last_modified: Option<std::time::SystemTime>,
+    updated_at: Option<DateTime<Utc>>,
+}
+
 pub struct Relay {
     rtc_turn: Option<crate::turn::Issuer>,
-    release_catalog: Option<remoteops_protocol::release::ReleaseCatalog>,
+    release_catalog: std::sync::RwLock<ReleaseCatalogState>,
     state: Arc<Mutex<RelayState>>,
     state_path: Option<PathBuf>,
     tool_center: Option<Arc<remoteops_tool_center::ToolCenter>>,
@@ -658,12 +675,183 @@ impl Relay {
         self
     }
 
+    #[allow(dead_code)]
     pub(crate) fn with_release_catalog(
-        mut self,
+        self,
         catalog: Option<remoteops_protocol::release::ReleaseCatalog>,
     ) -> Self {
-        self.release_catalog = catalog;
+        self.with_release_catalog_path(None, catalog)
+    }
+
+    pub(crate) fn with_release_catalog_path(
+        self,
+        path: Option<PathBuf>,
+        catalog: Option<remoteops_protocol::release::ReleaseCatalog>,
+    ) -> Self {
+        let last_modified = path
+            .as_deref()
+            .and_then(|file| std::fs::metadata(file).ok())
+            .and_then(|meta| meta.modified().ok());
+        let updated_at = last_modified
+            .map(DateTime::<Utc>::from)
+            .or_else(|| catalog.as_ref().map(|_| Utc::now()));
+        if let Ok(mut guard) = self.release_catalog.write() {
+            if let Some(path) = path {
+                guard.path = Some(path);
+            }
+            if catalog.is_some() {
+                guard.catalog = catalog;
+                guard.last_modified = last_modified;
+                guard.updated_at = updated_at;
+            }
+        }
         self
+    }
+
+    /// 读取当前生效的客户端版本目录；若磁盘上的 `release-catalog.json` 已更新则自动热加载。
+    pub(crate) fn current_release_catalog(
+        &self,
+    ) -> Option<remoteops_protocol::release::ReleaseCatalog> {
+        let (path, cached_mtime, cached_catalog) = {
+            let guard = self
+                .release_catalog
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                guard.path.clone(),
+                guard.last_modified,
+                guard.catalog.clone(),
+            )
+        };
+        let Some(path) = path else {
+            return cached_catalog;
+        };
+        let Ok(metadata) = std::fs::metadata(&path) else {
+            return cached_catalog;
+        };
+        let current_mtime = metadata.modified().ok();
+        if current_mtime.is_some() && current_mtime == cached_mtime {
+            return cached_catalog;
+        }
+        if metadata.len() > 131_072 {
+            warn!(path = %path.display(), "版本目录文件超过 128 KiB，保留上一次有效缓存");
+            return cached_catalog;
+        }
+        let loaded = std::fs::read(&path)
+            .ok()
+            .and_then(|bytes| {
+                serde_json::from_slice::<remoteops_protocol::release::ReleaseCatalog>(&bytes).ok()
+            })
+            .filter(|catalog| catalog.validate().is_ok());
+        let Some(loaded) = loaded else {
+            warn!(path = %path.display(), "热加载版本目录失败或校验未通过，保留上一次有效缓存");
+            return cached_catalog;
+        };
+        let mut guard = self
+            .release_catalog
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.catalog = Some(loaded.clone());
+        guard.last_modified = current_mtime;
+        guard.updated_at = current_mtime
+            .map(DateTime::<Utc>::from)
+            .or_else(|| Some(Utc::now()));
+        Some(loaded)
+    }
+
+    /// 返回管理后台使用的版本目录只读快照。
+    pub(crate) fn admin_release_catalog(&self) -> AdminReleaseCatalogSnapshot {
+        let current = self.current_release_catalog();
+        let guard = self
+            .release_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        AdminReleaseCatalogSnapshot {
+            schema_version: current.as_ref().map_or(1, |catalog| catalog.schema_version),
+            releases: current.map_or_else(Vec::new, |catalog| catalog.releases),
+            persisted: guard.path.is_some(),
+            updated_at: guard.updated_at,
+        }
+    }
+
+    /// 管理员更新客户端版本公告目录；校验合法后原子落盘并立即对后续握手生效。
+    pub(crate) async fn admin_set_release_catalog(
+        &self,
+        actor: &str,
+        releases: Vec<remoteops_protocol::release::ReleaseEntry>,
+    ) -> anyhow::Result<AdminReleaseCatalogSnapshot> {
+        let catalog = remoteops_protocol::release::ReleaseCatalog {
+            schema_version: 1,
+            releases,
+        };
+        catalog
+            .validate()
+            .map_err(|reason| anyhow!("release_catalog_invalid：{reason}"))?;
+        let target_path = self
+            .release_catalog
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .path
+            .clone();
+        let bytes = serde_json::to_vec_pretty(&catalog).context("序列化版本目录失败")?;
+        anyhow::ensure!(
+            bytes.len() <= 131_072,
+            "release_catalog_invalid：版本目录超过 128 KiB 上限"
+        );
+        let persisted_mtime = if let Some(path) = target_path.as_deref() {
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).context("创建版本目录所在文件夹失败")?;
+            }
+            let temporary = path.with_extension("json.tmp");
+            std::fs::write(&temporary, &bytes).context("写入临时版本目录文件失败")?;
+            if let Ok(file) = std::fs::OpenOptions::new().read(true).open(&temporary) {
+                let _ = file.sync_all();
+            }
+            #[cfg(windows)]
+            if path.exists() {
+                std::fs::remove_file(path).context("替换旧版本目录文件失败")?;
+            }
+            std::fs::rename(&temporary, path).context("原子替换版本目录文件失败")?;
+            std::fs::metadata(path)
+                .ok()
+                .and_then(|meta| meta.modified().ok())
+        } else {
+            None
+        };
+        let now = Utc::now();
+        {
+            let mut guard = self
+                .release_catalog
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.catalog = Some(catalog.clone());
+            guard.last_modified = persisted_mtime;
+            guard.updated_at = Some(now);
+        }
+        {
+            let summary = format!(
+                "已更新客户端版本公告目录（共 {} 条）",
+                catalog.releases.len()
+            );
+            let mut state = self.state.lock().await;
+            append_audit(
+                &mut state,
+                "release_catalog_update",
+                None,
+                true,
+                actor,
+                &summary,
+            );
+            if let Err(error) = self.persist_state_locked(&state) {
+                warn!(error = %error, "无法持久化版本目录更新审计事件");
+            }
+        }
+        Ok(AdminReleaseCatalogSnapshot {
+            schema_version: catalog.schema_version,
+            releases: catalog.releases,
+            persisted: target_path.is_some(),
+            updated_at: Some(now),
+        })
     }
 
     /// 返回当前 `RemoteOps` 全局操作指引的只读快照。
@@ -749,7 +937,7 @@ impl Relay {
             policy: DefaultPolicy::default(),
             started_at: Utc::now(),
             rtc_turn: None,
-            release_catalog: None,
+            release_catalog: std::sync::RwLock::default(),
             shutdown_waiters: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
@@ -1460,6 +1648,9 @@ impl Relay {
             ai_controller_token,
         );
         relay.state_path = Some(state_path.clone());
+        if let Ok(mut guard) = relay.release_catalog.write() {
+            guard.path = Some(state_path.with_file_name("release-catalog.json"));
+        }
         relay.tool_center = Some(Arc::new(remoteops_tool_center::ToolCenter::open(
             state_path
                 .parent()
@@ -2038,7 +2229,7 @@ impl Relay {
                 tool_center_schema_version: (hello.protocol_version >= 19).then_some(1),
                 protocol_version: hello.protocol_version,
                 global_guide: Some(self.global_guide().await),
-                release_catalog: self.release_catalog.clone(),
+                release_catalog: self.current_release_catalog(),
             })
             .is_err()
         {
@@ -2862,7 +3053,7 @@ impl Relay {
             let allow_agent_disconnect = replacement.managed_target_id.is_none()
                 || replacement.hello.pairing_mode == PairingMode::HybridManaged;
             let welcome = AgentWelcome {
-                release_catalog: self.release_catalog.clone(),
+                release_catalog: self.current_release_catalog(),
                 allow_agent_ai_disconnect: allow_agent_disconnect,
                 allow_agent_human_disconnect: allow_agent_disconnect,
                 test_key_accepted: replacement.hello.test_key_fingerprint.is_some(),
@@ -2939,7 +3130,7 @@ impl Relay {
         let allow_agent_disconnect =
             managed_target_id.is_none() || hello.pairing_mode == PairingMode::HybridManaged;
         let welcome = AgentWelcome {
-            release_catalog: self.release_catalog.clone(),
+            release_catalog: self.current_release_catalog(),
             allow_agent_ai_disconnect: allow_agent_disconnect,
             allow_agent_human_disconnect: allow_agent_disconnect,
             test_key_accepted: test_pairing.is_some(),
@@ -5588,6 +5779,9 @@ fn set_operation_readonly(operation: &mut RemoteOperation, readonly: bool) {
         }
         | RemoteOperation::RunSerialQuery {
             readonly: declared, ..
+        }
+        | RemoteOperation::RunSerialBatch {
+            readonly: declared, ..
         } => *declared = readonly,
         _ => {}
     }
@@ -6389,6 +6583,70 @@ mod tests {
         assert!(matches!(
             policy.evaluate(EventSource::Ai, &normalized),
             PolicyDecision::RequireApproval { .. }
+        ));
+    }
+
+    #[test]
+    fn serial_batch_readonly_is_recomputed_from_all_commands() {
+        let policy = DefaultPolicy::default();
+
+        let pure_display = RemoteOperation::RunSerialBatch {
+            serial_session_id: "serial-1".to_owned(),
+            commands: vec![
+                "display version".to_owned(),
+                "display ip interface brief".to_owned(),
+            ],
+            line_ending: remoteops_domain::SerialLineEnding::Cr,
+            profile: remoteops_domain::SerialTerminalProfile::HuaweiVrp,
+            stop_on_error: true,
+            expect_rules: Vec::new(),
+            max_expect_rounds: 6,
+            per_command_timeout_millis: 30_000,
+            overall_timeout_millis: 180_000,
+            idle_timeout_millis: 1_200,
+            max_bytes_per_command: 128 * 1024,
+            max_pages_per_command: 50,
+            readonly: false,
+        };
+        let normalized = normalize_operation(&policy, pure_display);
+        assert!(matches!(
+            normalized,
+            RemoteOperation::RunSerialBatch { readonly: true, .. }
+        ));
+        assert_eq!(
+            policy.evaluate(EventSource::Ai, &normalized),
+            PolicyDecision::Allow
+        );
+
+        let mixed = RemoteOperation::RunSerialBatch {
+            serial_session_id: "serial-1".to_owned(),
+            commands: vec!["display version".to_owned(), "system-view".to_owned()],
+            line_ending: remoteops_domain::SerialLineEnding::Cr,
+            profile: remoteops_domain::SerialTerminalProfile::HuaweiVrp,
+            stop_on_error: true,
+            expect_rules: Vec::new(),
+            max_expect_rounds: 6,
+            per_command_timeout_millis: 30_000,
+            overall_timeout_millis: 180_000,
+            idle_timeout_millis: 1_200,
+            max_bytes_per_command: 128 * 1024,
+            max_pages_per_command: 50,
+            readonly: true,
+        };
+        let normalized = normalize_operation(&policy, mixed);
+        assert!(matches!(
+            normalized,
+            RemoteOperation::RunSerialBatch {
+                readonly: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            policy.evaluate(EventSource::Ai, &normalized),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::Mutating,
+                ..
+            }
         ));
     }
 
@@ -9235,5 +9493,97 @@ mod tests {
                 .await
                 .success
         );
+    }
+
+    #[tokio::test]
+    async fn release_catalog_hot_reloads_and_persists_via_admin_api() {
+        let dir =
+            std::env::temp_dir().join(format!("remoteops-release-catalog-test-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("创建临时目录");
+        let state_path = dir.join("relay-state.json");
+        let catalog_path = dir.join("release-catalog.json");
+        let relay = Relay::new_with_state_path(
+            Duration::minutes(10),
+            30,
+            ControllerOwnerId::new(),
+            "human-token".to_owned(),
+            "ai-token".to_owned(),
+            &state_path,
+        )
+        .expect("创建持久化 Relay");
+
+        // 1) 通过管理接口保存并落盘，立即可见
+        let snapshot = relay
+            .admin_set_release_catalog(
+                "admin",
+                vec![
+                    remoteops_protocol::release::ReleaseEntry {
+                        product: "remoteops-mcp".to_owned(),
+                        os: "windows".to_owned(),
+                        arch: "x86_64".to_owned(),
+                        version: "0.2.0-preview.40".to_owned(),
+                    },
+                    remoteops_protocol::release::ReleaseEntry {
+                        product: "remoteops-agent".to_owned(),
+                        os: "windows".to_owned(),
+                        arch: "x86_64".to_owned(),
+                        version: "0.2.0-preview.45".to_owned(),
+                    },
+                ],
+            )
+            .await
+            .expect("保存合法版本目录应成功");
+        assert!(snapshot.persisted);
+        assert_eq!(snapshot.releases.len(), 2);
+        assert!(catalog_path.is_file());
+
+        // 2) 非法 SemVer 或重复条目被拒绝，且不影响已保存缓存
+        let invalid = relay
+            .admin_set_release_catalog(
+                "admin",
+                vec![remoteops_protocol::release::ReleaseEntry {
+                    product: "remoteops-mcp".to_owned(),
+                    os: "windows".to_owned(),
+                    arch: "x86_64".to_owned(),
+                    version: "not-a-semver".to_owned(),
+                }],
+            )
+            .await;
+        assert!(invalid.is_err());
+        assert_eq!(
+            relay
+                .current_release_catalog()
+                .expect("旧缓存应保留")
+                .releases
+                .len(),
+            2
+        );
+
+        // 3) 外部更新磁盘上的 release-catalog.json 后自动热加载
+        let updated_json = r#"{
+            "schema_version": 1,
+            "releases": [
+                { "product": "remoteops-mcp", "os": "windows", "arch": "x86_64", "version": "0.2.0-preview.99" }
+            ]
+        }"#;
+        std::fs::write(&catalog_path, updated_json).expect("更新磁盘版本目录");
+        if let Ok(mut guard) = relay.release_catalog.write() {
+            guard.last_modified = None;
+        }
+        let reloaded = relay.current_release_catalog().expect("应热加载最新目录");
+        assert_eq!(reloaded.releases.len(), 1);
+        assert_eq!(reloaded.releases[0].version, "0.2.0-preview.99");
+
+        // 4) 磁盘文件损坏时保留上次合法缓存，不中断服务
+        std::fs::write(&catalog_path, "{ invalid json").expect("写入损坏文件");
+        if let Ok(mut guard) = relay.release_catalog.write() {
+            guard.last_modified = None;
+        }
+        let fallback = relay
+            .current_release_catalog()
+            .expect("损坏时应回退上次合法缓存");
+        assert_eq!(fallback.releases[0].version, "0.2.0-preview.99");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

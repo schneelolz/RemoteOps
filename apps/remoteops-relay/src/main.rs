@@ -185,6 +185,10 @@ async fn main() -> anyhow::Result<()> {
         .as_deref()
         .map(turn::Issuer::load)
         .transpose()?;
+    let catalog_path = args
+        .release_catalog
+        .clone()
+        .unwrap_or_else(|| args.state_file.with_file_name("release-catalog.json"));
     let catalog = optional_config(args.release_catalog, "release-catalog.json")?
         .as_ref()
         .map(|path| -> anyhow::Result<_> {
@@ -214,7 +218,7 @@ async fn main() -> anyhow::Result<()> {
                 args.state_file.display()
             )
         })?
-        .with_release_catalog(catalog)
+        .with_release_catalog_path(Some(catalog_path), catalog)
         .with_turn(issuer),
     );
     relay

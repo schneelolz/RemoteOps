@@ -612,7 +612,8 @@ fn required_capability(operation: &RemoteOperation) -> Option<&'static str> {
         Op::ListSerial
         | Op::OpenSerial { .. }
         | Op::WriteSerial { .. }
-        | Op::RunSerialQuery { .. } => Some("serial"),
+        | Op::RunSerialQuery { .. }
+        | Op::RunSerialBatch { .. } => Some("serial"),
         Op::TestPort { .. } => Some("port_probe"),
         Op::TcpExchange { .. } => Some("tcp_exchange"),
         Op::CreateTcpForward { .. } => Some("tcp_forward"),
