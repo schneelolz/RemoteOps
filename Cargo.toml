@@ -61,7 +61,7 @@ crossterm = "0.29"
 futures-util = "0.3"
 hex = "0.4"
 hpke = { version = "0.14", default-features = false, features = ["alloc", "chacha", "getrandom", "x25519"] }
-process-wrap = { version = "9.1", features = ["tokio1"] }
+process-wrap = { version = "10.0", features = ["tokio1"] }
 rand = "0.8"
 regex = "1.11"
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
