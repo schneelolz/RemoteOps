@@ -82,15 +82,16 @@ lipo -archs "$bin/libremoteops_view_decoder.dylib" | grep -qw "$clang_arch"
 
 iconset="$stage/RemoteOps.iconset"
 mkdir "$iconset"
-for size in 16 32 128; do
+icon_source="$root/assets/brand/remoteops-desktop-macos.png"
+for size in 16 32 128 256 512; do
     for scale in 1 2; do
+        px="$((size * scale))"
         suffix=""
         if [[ "$scale" == 2 ]]; then suffix="@2x"; fi
-        sips -z "$((size * scale))" "$((size * scale))" assets/brand/remoteops-mark.png \
+        sips -z "$px" "$px" "$icon_source" \
             --out "$iconset/icon_${size}x${size}${suffix}.png" >/dev/null
     done
 done
-cp assets/brand/remoteops-mark.png "$iconset/icon_256x256.png"
 iconutil -c icns "$iconset" -o "$resources/RemoteOps.icns"
 
 plist="$app/Contents/Info.plist"
