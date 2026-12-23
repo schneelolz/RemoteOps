@@ -7,13 +7,13 @@ publish = false
 
 [target.'cfg(windows)'.dependencies]
 keyring-core = "1.0"
-remoteops-desktop-media = { path = "../remoteops-desktop-media" }
 
 [lib]
 crate-type = ["cdylib", "rlib"]
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 keyring = "4.1"
+remoteops-desktop-media = { path = "../remoteops-desktop-media" }
 
 [dependencies]
 remoteops-enrollment = { path = "../remoteops-enrollment", features = ["reqwest"] }

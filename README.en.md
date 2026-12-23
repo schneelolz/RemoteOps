@@ -65,7 +65,7 @@ flowchart LR
 | **Cross-Platform Shells** | Streaming UTF-8 one-shot & persistent shells: CMD / Windows PowerShell / PowerShell 7 on Windows; `/bin/sh` on Ubuntu Headless |
 | **Tool Center Ecosystem** | Relay-managed, SHA-256 verified native packages (`db-query` from [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools), `agent-browser`, `playwright-mcp`) with built-in PowerShell/CLI fallback |
 | **Files, SSH & Serial** | Integrity-checked file transfer inside restricted roots; jump-host access to internal SSH targets and hardware serial ports |
-| **Human Remote Desktop** | Unified desktop controller with Relay-issued authorization strings, device revocation, LAN direct or relayed desktop streaming |
+| **Human Remote Desktop** | Unified desktop controller (Windows x64 / macOS) with Relay-issued authorization strings, device revocation, LAN direct or relayed desktop streaming, bidirectional clipboard, and macOS VideoToolbox decoding |
 | **Security & Guardrails** | Three control modes (`readonly` / `step_by_step` / `full_access`), human approval for mutations, session/owner isolation, and redacted audit logs |
 
 ---
@@ -85,6 +85,7 @@ flowchart LR
 | **Windows Agent** | Windows x64 CLI / GUI / Windows Service | Core tests pass; native Windows build & runtime regression ongoing |
 | **Linux Agent** | Ubuntu 24.04 x86_64 CLI / `systemd` | Native build, 50 isolated E2E checks & service lifecycle pass |
 | **Relay & Admin UI** | Linux x64 + Docker + standalone Vue frontend (`relay-admin`) | Core & three-machine validation pass |
+| **Human Desktop Client** | Windows x64, macOS (Apple Silicon / Intel) | Windows native and macOS (VideoToolbox decode, Keychain, bidirectional clipboard, key mapping) CI verified |
 | **Controller / MCP** | Windows x64, Apple Silicon macOS | macOS MCP & Linux connection verified; Windows verified via native CI |
 | **Devices & Tool Center** | Windows, Linux, SSH, Serial, Tool Center | Local regression & Linux PTY serial tests pass |
 
@@ -177,6 +178,13 @@ Build release assets (Windows) and native Linux Agent:
 bash scripts/Build-LinuxAgent.sh
 cargo build --locked -p remoteops-relay -p remoteops-controller-mcp
 python3 scripts/Test-LinuxAgentE2E.py --output artifacts/acceptance/linux-e2e.json
+```
+
+Build the macOS Human Desktop app (Apple Silicon or Intel; requires .NET 10 SDK and Xcode Command Line Tools):
+
+```bash
+bash scripts/Build-MacosDesktop.sh
+# For Intel macOS: REMOTEOPS_MACOS_ARCH=x86_64 bash scripts/Build-MacosDesktop.sh
 ```
 
 ---

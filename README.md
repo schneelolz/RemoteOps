@@ -65,7 +65,7 @@ flowchart LR
 | **多端系统与Shell** | Windows（CMD / Windows PowerShell / PowerShell 7）与 Ubuntu Headless（`/bin/sh`）一次性或持久 Shell，完整 UTF-8 实时流式输出 |
 | **工具中心（Tool Center）** | Relay 集中管理、SHA-256 校验与按需下发原生小工具（如 [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) 的 `db-query`、`agent-browser`、`playwright-mcp`），自带失败回退 PowerShell/CLI 规则 |
 | **文件、SSH 与串口** | 受限传输根目录内的安全上传/下载与哈希校验；支持跳板连接内网 SSH 设备与物理串口设备（结构化只读查询 + 逐项审批写入） |
-| **人工远程运维端** | 统一公版运维端 + Relay「人工运维端接入」授权串发放与吊销；Windows 支持局域网直连或中继实时桌面（默认观察模式，按需切换键鼠控制） |
+| **人工远程运维端** | 统一公版运维端（Windows x64 / macOS）+ Relay「人工运维端接入」授权串发放与吊销；支持局域网直连或中继实时桌面、默认观察模式按需切换键鼠控制、双向剪贴板与 macOS VideoToolbox 硬件解码 |
 | **安全与审批边界** | 三级控制模式（`readonly` / `step_by_step` / `full_access`）、高风险操作人工确认、Session / Owner 隔离、TLS 信任校验与脱敏审计日志 |
 
 ---
@@ -85,6 +85,7 @@ flowchart LR
 | **Windows Agent** | Windows x64 CLI / GUI / Windows Service | 核心测试通过；Windows 原生构建与实机回归持续完善 |
 | **Linux Agent** | Ubuntu 24.04 x86_64 CLI / `systemd` | 原生构建、50 项隔离全链路测试与服务生命周期验收通过 |
 | **Relay & 管理台** | Linux x64 + Docker + 独立 Vue 前端（`relay-admin`） | 核心与三机链路验收通过 |
+| **人工运维端（Desktop）** | Windows x64、macOS（Apple Silicon / Intel） | Windows 原生及 macOS（VideoToolbox 解码、Keychain、双向剪贴板与键位映射）打包与 CI 验证 |
 | **Controller / MCP** | Windows x64、Apple Silicon macOS | Mac 本机 MCP 安装及 Linux 连接已验证；Windows 由原生 CI 验证 |
 | **设备与工具生态** | Windows、Linux、SSH、串口、Tool Center | 本地回归与 Linux PTY 串口测试通过；工具中心支持 Windows/Linux 原生包 |
 
@@ -177,6 +178,13 @@ cargo test --workspace --locked
 bash scripts/Build-LinuxAgent.sh
 cargo build --locked -p remoteops-relay -p remoteops-controller-mcp
 python3 scripts/Test-LinuxAgentE2E.py --output artifacts/acceptance/linux-e2e.json
+```
+
+构建 macOS 人工运维端（支持 Apple Silicon 与 Intel，需 .NET 10 SDK 与 Xcode Command Line Tools）：
+
+```bash
+bash scripts/Build-MacosDesktop.sh
+# 指定 Intel 架构：REMOTEOPS_MACOS_ARCH=x86_64 bash scripts/Build-MacosDesktop.sh
 ```
 
 ---

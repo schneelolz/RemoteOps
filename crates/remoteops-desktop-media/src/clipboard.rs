@@ -1,4 +1,4 @@
-//! 有效人工桌面租约使用的 Windows 系统剪贴板。OLE 由独立 STA 线程驱动。
+//! 有效人工桌面租约使用的系统剪贴板（Windows OLE / macOS `NSPasteboard`）。
 // Clipboard is an FFI handle whose ownership is released exactly once in Drop.
 #![allow(unsafe_code)]
 
@@ -54,5 +54,47 @@ impl Clipboard {
 impl Drop for Clipboard {
     fn drop(&mut self) {
         unsafe { ro_clip_free(self.handle.as_ptr()) }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod macos_tests {
+    use super::Clipboard;
+    use std::time::{Duration, Instant};
+
+    fn poll_until(clip: &mut Clipboard, timeout: Duration) -> Option<Vec<u8>> {
+        let start = Instant::now();
+        while start.elapsed() < timeout {
+            if let Some(bytes) = clip.next_packet().expect("剪贴板通道应保持可用") {
+                return Some(bytes.to_vec());
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    }
+
+    #[test]
+    fn macos_clipboard_emits_hello_and_rejects_file_pull() {
+        let mut clip = Clipboard::open().expect("macOS 剪贴板工作线程应可启动");
+        let hello = poll_until(&mut clip, Duration::from_secs(2)).expect("应发出握手包 Hello");
+        assert_eq!(hello, vec![6]);
+
+        assert!(clip.receive(&[6]));
+        assert!(clip.receive(&[5]));
+
+        // 发送 Pull(offer=1, index=0, offset=0, req=42, length=64)，期望收到 Block(req=42, ok=0)。
+        let mut pull = vec![3_u8];
+        pull.extend_from_slice(&1_u64.to_le_bytes());
+        pull.extend_from_slice(&0_u32.to_le_bytes());
+        pull.extend_from_slice(&0_u64.to_le_bytes());
+        pull.extend_from_slice(&42_u64.to_le_bytes());
+        pull.extend_from_slice(&64_u32.to_le_bytes());
+        assert!(clip.receive(&pull));
+
+        let reply = poll_until(&mut clip, Duration::from_secs(2)).expect("应回复 Block 拒绝包");
+        let mut expected = vec![4_u8];
+        expected.extend_from_slice(&42_u64.to_le_bytes());
+        expected.push(0);
+        assert_eq!(reply, expected);
     }
 }
