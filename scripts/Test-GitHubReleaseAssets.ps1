@@ -21,6 +21,7 @@ $expectedNames = @(
     "RemoteOps-Agent-linux-x64-$Version.tar.gz",
     "RemoteOps-MCP-Windows-x64-$Version.zip",
     "RemoteOps-MCP-macOS-arm64-$Version.tar.gz",
+    "RemoteOps-Desktop-macOS-arm64-$Version.zip",
     "RemoteOps-Relay-Linux-x64-$Version.tar.gz",
     'SHA256SUMS.txt'
 )

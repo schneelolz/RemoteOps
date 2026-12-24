@@ -149,7 +149,7 @@ impl Desktop {
                 let (mut epoch, mut controlled, mut requested)=(0,false,false);
                 let mut releasing=false;
                 let mut clip_supported=false;
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "macos"))]
                 let mut clipboard=None::<(u64,RequestId,remoteops_desktop_media::clipboard::Clipboard)>;
                 let mut clip_tick=interval(Duration::from_millis(15));
                 clip_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -164,7 +164,7 @@ impl Desktop {
                         send(action).await?;
                         route_status(&format!("TCP 中继 · 正在连接 {}",backend.name()))?;
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "macos"))]
                     if !controlled || releasing || clipboard.as_ref().is_some_and(|c|c.0!=epoch){clipboard=None;}
                     tokio::select! {
                         biased;
@@ -341,7 +341,7 @@ impl Desktop {
                                     }
                                 }
                                 Action::Geometry{epoch:next,lan,clipboard:advertised,#[cfg(windows)] mini_rtc,#[cfg(windows)] crossdesk,..}=>{
-                                    clip_supported=advertised && cfg!(windows);
+                                    clip_supported=advertised && cfg!(any(windows, target_os = "macos"));
                                     let _=out.try_send(json!({"kind":"clipboard_support","session":session,"view":view,"available":clip_supported}));
                                     if !geometry_ready {
                                         let mode=*picture_rx.borrow_and_update();
@@ -386,7 +386,7 @@ impl Desktop {
                                     let text=if enabled {"控制模式"} else if denied {"当前授权或在途任务暂不允许控制，已保持观察"} else if returned {"键鼠已释放，画面继续观察"} else {"观察模式"};
                                     status(if enabled {"control"} else {"view"},text,epoch)?;
                                 }
-                                #[cfg(windows)]
+                                #[cfg(any(windows, target_os = "macos"))]
                                 Action::ClipboardData{epoch:seen,channel,packet} if controlled && seen==epoch=>{
                                     if let Some((_,id,local))=&mut clipboard && *id==channel && let Some(data)=packet.decode() {
                                         local.receive(&data);
@@ -396,7 +396,7 @@ impl Desktop {
                             }
                         }
                         _=clip_tick.tick(), if controlled && clip_supported=>{
-                            #[cfg(windows)]
+                            #[cfg(any(windows, target_os = "macos"))]
                             if let Some((_,channel,local))=&mut clipboard {
                                 match local.next_packet() {
                                     Ok(Some(bytes))=>if let Some(packet)=remoteops_protocol::desktop::clipboard::Packet::encode(bytes) {
@@ -423,7 +423,7 @@ impl Desktop {
                                     send(Action::Control{epoch,enabled:false}).await?;
                                     status("releasing","正在切回观察",epoch)?;
                                 }
-                                #[cfg(windows)]
+                                #[cfg(any(windows, target_os = "macos"))]
                                 Some("clipboard") if clip_supported && controlled && cmd["epoch"].as_u64()==Some(epoch)=>{
                                     if cmd["enabled"].as_bool()==Some(true) {
                                         if clipboard.is_none() && let Some(local)=remoteops_desktop_media::clipboard::Clipboard::open() {
