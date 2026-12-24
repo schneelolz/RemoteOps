@@ -632,6 +632,16 @@ pub enum WireMessage {
         request_id: String,
         response: serde_json::Value,
     },
+    /// 工具中心主动问题反馈请求（独立于工具管理权限，仅需已认证 AI 控制端）。
+    ToolFeedbackRequest {
+        request_id: String,
+        feedback: serde_json::Value,
+    },
+    /// 工具中心主动问题反馈回执。
+    ToolFeedbackResponse {
+        request_id: String,
+        response: serde_json::Value,
+    },
     /// 中继权威工具目录及开关快照。
     ToolCatalog { catalog: serde_json::Value },
     /// Agent 确认实际应用的目录修订号。
@@ -696,6 +706,9 @@ pub enum WireMessage {
         /// 独立工具中心管理能力；缺省表示需要升级 Relay。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         tool_center_schema_version: Option<u16>,
+        /// 工具中心主动问题反馈能力；缺省表示旧 Relay 暂不支持。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_feedback_schema_version: Option<u16>,
         /// Relay 维护的产品级操作指引，旧客户端可忽略。
         #[serde(default, skip_serializing_if = "Option::is_none")]
         global_guide: Option<GlobalGuide>,
@@ -856,6 +869,7 @@ mod tests {
             protocol_version: PROTOCOL_VERSION,
             resource_tools_schema_version: Some(1),
             tool_center_schema_version: Some(1),
+            tool_feedback_schema_version: Some(1),
             release_catalog: None,
             global_guide: Some(guide.clone()),
         };
@@ -873,9 +887,26 @@ mod tests {
             decoded,
             WireMessage::ControllerWelcome {
                 global_guide: None,
+                tool_feedback_schema_version: None,
                 ..
             }
         ));
+
+        let feedback_req = WireMessage::ToolFeedbackRequest {
+            request_id: "fb-1".into(),
+            feedback: serde_json::json!({"tool_id": "db-query", "version": "1.0.0"}),
+        };
+        let decoded_req: WireMessage =
+            serde_json::from_slice(&serde_json::to_vec(&feedback_req).unwrap()).unwrap();
+        assert_eq!(decoded_req, feedback_req);
+
+        let feedback_resp = WireMessage::ToolFeedbackResponse {
+            request_id: "fb-1".into(),
+            response: serde_json::json!({"accepted": true}),
+        };
+        let decoded_resp: WireMessage =
+            serde_json::from_slice(&serde_json::to_vec(&feedback_resp).unwrap()).unwrap();
+        assert_eq!(decoded_resp, feedback_resp);
     }
 
     #[test]

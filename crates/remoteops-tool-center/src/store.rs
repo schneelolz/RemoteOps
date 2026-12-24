@@ -124,6 +124,30 @@ impl ToolCenter {
         self.connection.lock().map_err(|_| storage("mutex"))
     }
 
+    /// 返回工具中心数据根目录。
+    #[must_use]
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    /// 检查某个 `tool_id` 是否已在工具中心登记（不要求启用）。
+    ///
+    /// # Errors
+    /// 数据库读取失败时返回脱敏错误。
+    pub fn has_tool(&self, tool_id: &str) -> Result<bool> {
+        if !valid_id(tool_id) {
+            return Ok(false);
+        }
+        let connection = self.connection()?;
+        connection
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM tools WHERE id=?1)",
+                [tool_id],
+                |row| row.get(0),
+            )
+            .map_err(storage)
+    }
+
     /// 读取供普通列表展示的脱敏资料。
     ///
     /// # Errors
@@ -585,7 +609,7 @@ fn catalog(connection: &Connection) -> Result<ToolCatalog> {
     })
 }
 
-fn reject_link(path: &Path) -> Result<()> {
+pub(crate) fn reject_link(path: &Path) -> Result<()> {
     let metadata = std::fs::symlink_metadata(path).map_err(storage)?;
     #[cfg(windows)]
     {
@@ -1047,26 +1071,26 @@ fn apply_tests(package: &mut crate::ToolPackage) {
 }
 
 #[cfg(unix)]
-fn set_private_dir_mode(path: &Path) -> Result<()> {
+pub(crate) fn set_private_dir_mode(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(storage)
 }
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-fn set_private_dir_mode(_path: &Path) -> Result<()> {
+pub(crate) fn set_private_dir_mode(_path: &Path) -> Result<()> {
     Ok(())
 }
 
 #[cfg(unix)]
-fn set_private_file_mode(path: &Path) -> Result<()> {
+pub(crate) fn set_private_file_mode(path: &Path) -> Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).map_err(storage)
 }
 
 #[cfg(not(unix))]
 #[allow(clippy::unnecessary_wraps)]
-fn set_private_file_mode(_path: &Path) -> Result<()> {
+pub(crate) fn set_private_file_mode(_path: &Path) -> Result<()> {
     Ok(())
 }
 

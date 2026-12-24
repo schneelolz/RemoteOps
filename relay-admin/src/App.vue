@@ -24,6 +24,7 @@ import * as c from "./services/operations";
 import LoginView from "./views/LoginView.vue";
 import ActionDialogs from "./components/ActionDialogs.vue";
 import DetailDrawer from "./components/DetailDrawer.vue";
+import RemoteOpsMark from "./components/RemoteOpsMark.vue";
 
 const route = useRoute(),
   ready = ref(false);
@@ -126,13 +127,8 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <div v-if="!ready" class="app-boot" role="status">
-    <div class="brand-badge brand-badge-lg" aria-hidden="true">
-      <svg width="24" height="24" viewBox="0 0 32 32" fill="none">
-        <path
-          d="M10 24V8h7a5 5 0 0 1 0 10h-4l5 6h-3.5l-4.5-6H13v6h-3z"
-          fill="currentColor"
-        />
-      </svg>
+    <div class="brand-badge brand-badge-lg brand-badge-mark" aria-hidden="true">
+      <RemoteOpsMark :size="56" />
     </div>
     <p class="app-boot-text">正在连接 RemoteOps Relay 管理服务…</p>
   </div>
@@ -140,17 +136,14 @@ onBeforeUnmount(() => {
   <template v-else>
     <aside class="sidebar">
       <header class="sidebar-header">
-        <div class="brand-badge" aria-hidden="true">
-          <svg width="18" height="18" viewBox="0 0 32 32" fill="none">
-            <path
-              d="M10 24V8h7a5 5 0 0 1 0 10h-4l5 6h-3.5l-4.5-6H13v6h-3z"
-              fill="currentColor"
-            />
-          </svg>
+        <div class="brand-badge brand-badge-mark" aria-hidden="true">
+          <RemoteOpsMark :size="36" />
         </div>
         <div class="brand-lockup">
-          <div class="brand-title">RemoteOps Relay</div>
-          <div class="brand-sub">管理控制台</div>
+          <div class="brand-title">
+            Remote<span class="brand-title-accent">Ops</span>
+          </div>
+          <div class="brand-sub">Relay 管理控制台</div>
         </div>
       </header>
       <nav class="sidebar-nav" aria-label="管理导航">

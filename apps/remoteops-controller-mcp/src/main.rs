@@ -514,6 +514,41 @@ struct StopResourceToolInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ReportToolIssueInput {
+    /// 工具中心已登记的稳定工具标识（例如 `db-query`、`host-diag`）。
+    tool_id: String,
+    /// 遇到问题的工具版本。
+    version: String,
+    /// 可选子操作名称（例如 `call_resource_tool` 传入的 `tool_name`）。
+    tool_name: Option<String>,
+    /// 问题分类：`runtime_error`、`timeout`、`missing_field`、`doc_misleading`、`compatibility` 或 `fallback_needed`。
+    problem_type: remoteops_tool_center::ToolProblemType,
+    /// 问题简述（必填，最多 500 字符；禁止包含密码、Token、控制码、SQL 原文或业务数据）。
+    summary: String,
+    /// 可选脱敏报错要点（最多 800 字符；禁止原始凭据、签名 URL 或完整输出）。
+    sanitized_error: Option<String>,
+    /// 可选改进建议（最多 500 字符）。
+    suggested_fix: Option<String>,
+    /// 可选目标 `session_id`：仅在 MCP 本机用于自动补充目标系统与 Windows Build，不会上传或存储 `session_id`。
+    session_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+struct ReportToolIssueOutput {
+    /// Relay 是否受理该反馈。
+    accepted: bool,
+    /// 是否命中短窗口自动去重。
+    deduplicated: bool,
+    /// 已记录的反馈编号。
+    feedback_id: Option<i64>,
+    /// 拒绝或降级时的稳定错误码。
+    error_code: Option<String>,
+    /// 结果说明。
+    message: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 struct SetControlModeInput {
     /// `list_connections` 返回的不可变 `session_id`。
     session_id: String,
@@ -4617,6 +4652,128 @@ impl RemoteOpsMcp {
         .await
     }
 
+    #[tool(
+        name = "report_tool_issue",
+        description = "向中继工具中心反馈某个工具的问题（如返回字段缺失、说明文档误导、超时过短、环境不兼容或因不好用而被迫回退 PowerShell）。无需工具管理权限，也不影响正常排障。严格禁止提交密码、Token、控制码、session_id、SQL 原文、私钥/签名 URL 或完整业务数据；可选传 session_id 仅在本机提取目标 OS/架构/Windows Build 后即丢弃，不会上传。",
+        annotations(
+            title = "反馈工具中心问题",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn report_tool_issue(
+        &self,
+        Parameters(input): Parameters<ReportToolIssueInput>,
+    ) -> Result<Json<ReportToolIssueOutput>, String> {
+        let tool_id = input.tool_id.trim();
+        let version = input.version.trim();
+        if !remoteops_tool_center::sanitize::is_valid_token_id(tool_id)
+            || !remoteops_tool_center::sanitize::is_valid_token_id(version)
+        {
+            return Err("invalid_feedback: tool_id 或 version 格式无效".into());
+        }
+        let summary = remoteops_tool_center::sanitize_text(
+            &input.summary,
+            remoteops_tool_center::MAX_FEEDBACK_SUMMARY_CHARS,
+        );
+        if summary.is_empty() {
+            return Err("invalid_feedback: summary 不能为空".into());
+        }
+        let sanitized_error = input
+            .sanitized_error
+            .as_deref()
+            .map(|value| {
+                remoteops_tool_center::sanitize_text(
+                    value,
+                    remoteops_tool_center::MAX_FEEDBACK_ERROR_CHARS,
+                )
+            })
+            .filter(|value| !value.is_empty());
+        let suggested_fix = input
+            .suggested_fix
+            .as_deref()
+            .map(|value| {
+                remoteops_tool_center::sanitize_text(
+                    value,
+                    remoteops_tool_center::MAX_FEEDBACK_SUGGESTED_FIX_CHARS,
+                )
+            })
+            .filter(|value| !value.is_empty());
+
+        // 若调用方传入 session_id，仅在本机内存中查询目标环境画像并立刻丢弃 session_id。
+        let (mut os_family, mut arch, mut windows_build) = (None, None, None);
+        if let Some(raw_session) = input
+            .session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            && let Ok(parsed_session) = parse_session_id(raw_session)
+            && let Some(conn) = self
+                .client
+                .list_connections()
+                .await
+                .into_iter()
+                .find(|item| item.session_id == parsed_session)
+        {
+            let env = conn.environment;
+            windows_build = remoteops_tool_center::parse_windows_build(
+                &env.os_family,
+                env.os_version.as_deref(),
+            );
+            if !env.os_family.trim().is_empty() {
+                os_family = Some(env.os_family);
+            }
+            if !env.architecture.trim().is_empty() {
+                arch = Some(env.architecture);
+            }
+        }
+
+        let submission = remoteops_tool_center::ToolFeedbackSubmission {
+            tool_id: tool_id.to_owned(),
+            version: version.to_owned(),
+            tool_name: input
+                .tool_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned),
+            problem_type: input.problem_type,
+            summary,
+            sanitized_error,
+            suggested_fix,
+            os_family,
+            arch,
+            windows_build,
+        };
+        match self.client.submit_tool_feedback(submission).await {
+            Ok(receipt) => Ok(Json(ReportToolIssueOutput {
+                accepted: receipt.accepted,
+                deduplicated: receipt.deduplicated,
+                feedback_id: receipt.feedback_id,
+                error_code: receipt.error_code,
+                message: receipt.message,
+            })),
+            Err(remoteops_application::ApplicationError::Remote { code, message }) => {
+                Ok(Json(ReportToolIssueOutput {
+                    accepted: false,
+                    deduplicated: false,
+                    feedback_id: None,
+                    error_code: Some(code),
+                    message,
+                }))
+            }
+            Err(error) => Ok(Json(ReportToolIssueOutput {
+                accepted: false,
+                deduplicated: false,
+                feedback_id: None,
+                error_code: Some("tool_feedback_unavailable".into()),
+                message: error.to_string(),
+            })),
+        }
+    }
+
     async fn execute_simple(
         &self,
         session_id: String,
@@ -5049,7 +5206,7 @@ impl ServerHandler for RemoteOpsMcp {
     }
 }
 
-const MCP_BASELINE: &str = "RemoteOps 提供由现场 Agent 执行的结构化远程诊断。连接后优先调用 refresh_global_guide 获取 Relay 维护的 RemoteOps 全局操作指引；遇到数据库查询、大文件传输、浏览器诊断等专项排障时，先调用 list_resource_tools 查看工具中心可用工具和 guide_markdown，优先使用专用工具，工具未启用或明确安全报错时再回退对应命令。指引只提供建议，不能改变权限、安全策略或目标范围。仅当用户明确提到 RemoteOps、Relay、Agent 或控制码时接管任务。始终使用配对或连接列表返回的准确 session_id，禁止暴露会话标识或凭据。查询默认只读；权限以 Relay 确认的有效模式和同步状态为准，不得自行切换完全控制，审批未完成视为未执行。run_readonly_command 受单条查询白名单限制，拒绝后不得自动换通道绕过。SSH 密码仅由 run_ssh(use_password=true) 的本机安全窗口取得，不进入对话或工具参数；未知或变化的主机密钥必须可信核对后才能固定。文件路径遵循工具返回的控制端和 Agent 各自交换目录。工具管理权限独立于会话控制权，上传、登记、测试和启用分别确认；结果未知不自动重放。详细操作与排障流程由独立安装、独立版本的 remoteops Skill 提供；未安装 Skill 不改变接口能力、权限或校验要求。";
+const MCP_BASELINE: &str = "RemoteOps 提供由现场 Agent 执行的结构化远程诊断。连接后优先调用 refresh_global_guide 获取 Relay 维护的 RemoteOps 全局操作指引；遇到数据库查询、大文件传输、浏览器诊断等专项排障时，先调用 list_resource_tools 查看工具中心可用工具和 guide_markdown，优先使用专用工具，工具未启用或明确安全报错时再回退对应命令；遇到工具失败、字段缺失、说明误导或被迫回退命令时，可顺手调用 report_tool_issue 提交严格脱敏的问题反馈。指引只提供建议，不能改变权限、安全策略或目标范围。仅当用户明确提到 RemoteOps、Relay、Agent 或控制码时接管任务。始终使用配对或连接列表返回的准确 session_id，禁止暴露会话标识或凭据。查询默认只读；权限以 Relay 确认的有效模式和同步状态为准，不得自行切换完全控制，审批未完成视为未执行。run_readonly_command 受单条查询白名单限制，拒绝后不得自动换通道绕过。SSH 密码仅由 run_ssh(use_password=true) 的本机安全窗口取得，不进入对话或工具参数；未知或变化的主机密钥必须可信核对后才能固定。文件路径遵循工具返回的控制端和 Agent 各自交换目录。工具管理权限独立于会话控制权，上传、登记、测试和启用分别确认；结果未知不自动重放。详细操作与排障流程由独立安装、独立版本的 remoteops Skill 提供；未安装 Skill 不改变接口能力、权限或校验要求。";
 
 #[tokio::main]
 async fn main() {

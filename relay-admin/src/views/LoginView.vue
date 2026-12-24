@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import { Eye, EyeOff, Lock, ShieldCheck } from "@lucide/vue";
 import { login, state, setTheme } from "../services/operations";
+import RemoteOpsMark from "../components/RemoteOpsMark.vue";
 
 const username = ref(""),
   password = ref(""),
@@ -39,16 +40,13 @@ async function submit() {
     </div>
     <section class="login-card">
       <div class="login-brand">
-        <div class="brand-badge" aria-hidden="true">
-          <svg width="28" height="28" viewBox="0 0 32 32" fill="none">
-            <path
-              d="M10 24V8h7a5 5 0 0 1 0 10h-4l5 6h-3.5l-4.5-6H13v6h-3z"
-              fill="currentColor"
-            />
-          </svg>
+        <div class="brand-badge brand-badge-mark" aria-hidden="true">
+          <RemoteOpsMark :size="68" />
         </div>
         <div>
-          <div class="login-kicker">REMOTEOPS RELAY</div>
+          <div class="login-kicker">
+            REMOTE<span class="brand-title-accent">OPS</span> RELAY
+          </div>
           <h1>管理控制台</h1>
           <p>受控远程运维中继 · 会话、节点与凭据管理</p>
         </div>

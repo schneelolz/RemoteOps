@@ -262,7 +262,9 @@ onBeforeUnmount(() => {
 });
 </script>
 <template>
-  <div class="content-container mcp-onboarding human-access">
+  <div
+    class="content-container mcp-onboarding human-access table-page-viewport"
+  >
     <header class="page-header">
       <div>
         <h1 class="page-title" tabindex="-1">人工运维端接入</h1>
@@ -645,10 +647,6 @@ label.check {
   padding: 8px;
   min-width: 0;
   max-width: 100%;
-}
-input[type="checkbox"] {
-  width: 16px;
-  height: 16px;
 }
 .table-card {
   min-width: 0;

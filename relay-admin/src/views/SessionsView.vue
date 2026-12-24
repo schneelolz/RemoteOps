@@ -43,7 +43,7 @@ watch(
 );
 </script>
 <template>
-  <div class="content-container">
+  <div class="content-container table-page-viewport">
     <header class="page-header">
       <div>
         <h1 class="page-title" tabindex="-1">会话管理</h1>

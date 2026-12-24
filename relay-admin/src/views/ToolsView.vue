@@ -5,6 +5,7 @@ import { Plus, Upload } from "@lucide/vue";
 import * as c from "../services/operations";
 import type { Catalog, ManagedTool, SyncStatus } from "../models";
 import EmptyState from "../components/EmptyState.vue";
+import ToolInsightsPanel from "../components/ToolInsightsPanel.vue";
 
 const route = useRoute(),
   tc = c.state.toolCenter;
@@ -128,7 +129,10 @@ function platformBadgeClass(t: ManagedTool) {
 <template>
   <div
     class="content-container tool-center"
-    :class="{ 'tools-sync-page': section === 'sync' }"
+    :class="{
+      'tools-sync-page': section === 'sync',
+      'table-page-viewport': section === 'list',
+    }"
   >
     <nav class="tools-mobile-nav" aria-label="工具中心子菜单">
       <RouterLink
@@ -148,7 +152,9 @@ function platformBadgeClass(t: ManagedTool) {
               ? "全局设置"
               : section === "sync"
                 ? "节点同步状态"
-                : "工具列表"
+                : section === "insights"
+                  ? "统计与反馈"
+                  : "工具列表"
           }}
         </h1>
         <p class="page-desc">
@@ -157,7 +163,9 @@ function platformBadgeClass(t: ManagedTool) {
               ? "管理工具中心总开关与全局使用指引。"
               : section === "sync"
                 ? "查看 Agent 应用工具目录配置的情况。"
-                : "维护工具资料、版本包与平台测试。"
+                : section === "insights"
+                  ? "查看中继自动统计的使用指标、失败分布与 AI 提交的脱敏问题反馈。"
+                  : "维护工具资料、版本包与平台测试。"
           }}
         </p>
       </div>
@@ -274,6 +282,10 @@ function platformBadgeClass(t: ManagedTool) {
           </div>
         </form>
       </section>
+    </template>
+
+    <template v-else-if="section === 'insights'">
+      <ToolInsightsPanel />
     </template>
 
     <template v-else-if="section === 'sync'">
@@ -518,6 +530,7 @@ function platformBadgeClass(t: ManagedTool) {
                   <label class="tool-permission">
                     <input
                       type="checkbox"
+                      role="switch"
                       :aria-label="'启用' + t.name"
                       :checked="t.enabled"
                       :disabled="disabled"

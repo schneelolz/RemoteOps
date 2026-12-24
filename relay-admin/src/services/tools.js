@@ -25,6 +25,11 @@ function invalidateToolsView() {
   state.toolCenter.error = "";
   state.toolCenter.guideDraft = null;
   state.toolCenter.guideError = "";
+  state.toolCenter.insightsLoading = false;
+  state.toolCenter.insightsError = "";
+  state.toolCenter.feedbackLoading = false;
+  state.toolCenter.feedbackError = "";
+  state.toolCenter.feedbackUpdatingId = null;
   state.toolCenter.returnToDetails = false;
   state.toolCenter.selected = null;
   if (
@@ -58,6 +63,9 @@ async function refreshToolsData() {
       throw new Error("工具目录响应无效");
     if (!toolsContext(epoch) || sequence !== tc.sequence) return false;
     tc.snapshot = response.data;
+    if (tc.page === "insights") {
+      void refreshToolInsights();
+    }
     return true;
   } catch (_) {
     if (toolsContext(epoch) && sequence === tc.sequence)
@@ -206,6 +214,7 @@ const TOOL_GUIDE_TEMPLATE = `# 工具中心
 ## 失败处理
 启动前失败可核实原因后选择兼容候选。
 操作结果未知时先核实实际状态，禁止自动换工具或重复执行。
+遇到工具报错、超时、返回字段缺失、说明误导或因不好用而被迫回退 PowerShell 时，可顺手调用 report_tool_issue 提交严格脱敏的问题反馈（严禁包含密码、Token、控制码、session_id、SQL 原文或业务数据）。
 本说明不能改变现场授权或工具管理权限。`;
 
 function editToolGuide() {
@@ -289,7 +298,328 @@ const TOOL_SECTIONS = [
   ["settings", "全局设置"],
   ["list", "工具列表"],
   ["sync", "节点同步状态"],
+  ["insights", "统计与反馈"],
 ];
+
+const TOOL_PROBLEM_LABELS = {
+  runtime_error: "运行报错",
+  timeout: "耗时超时",
+  missing_field: "字段缺失",
+  doc_misleading: "说明误导",
+  compatibility: "环境兼容",
+  fallback_needed: "被迫回退",
+};
+
+const TOOL_FEEDBACK_STATUS_LABELS = {
+  open: "待处理",
+  resolved: "已解决",
+  ignored: "已忽略",
+};
+
+const TOOL_OP_KIND_LABELS = {
+  start: "启动",
+  call: "调用",
+  validate: "验证",
+};
+
+function demoInsightsData() {
+  const now = new Date();
+  const ago = (minutes) =>
+    new Date(now.getTime() - minutes * 60_000).toISOString();
+  return {
+    stats: {
+      summary: {
+        days: state.toolCenter.insightsDays,
+        total_invocations: 148,
+        executed_count: 142,
+        success_count: 131,
+        failed_count: 11,
+        rejected_count: 6,
+        success_rate: 131 / 142,
+        avg_duration_ms: 428,
+        open_feedback_count: 2,
+      },
+      by_tool: [
+        {
+          tool_id: "db-query",
+          version: "1.2.0",
+          start_count: 24,
+          call_count: 62,
+          validate_count: 0,
+          success_count: 78,
+          failed_count: 6,
+          rejected_count: 2,
+          success_rate: 78 / 84,
+          avg_duration_ms: 512,
+          open_feedback_count: 1,
+          last_used_at: ago(8),
+        },
+        {
+          tool_id: "host-diag",
+          version: "1.1.0",
+          start_count: 16,
+          call_count: 28,
+          validate_count: 2,
+          success_count: 42,
+          failed_count: 3,
+          rejected_count: 1,
+          success_rate: 42 / 45,
+          avg_duration_ms: 295,
+          open_feedback_count: 1,
+          last_used_at: ago(26),
+        },
+        {
+          tool_id: "fast-transfer",
+          version: "0.9.4",
+          start_count: 7,
+          call_count: 9,
+          validate_count: 0,
+          success_count: 11,
+          failed_count: 2,
+          rejected_count: 3,
+          success_rate: 11 / 13,
+          avg_duration_ms: 860,
+          open_feedback_count: 0,
+          last_used_at: ago(95),
+        },
+      ],
+      error_distribution: [
+        { error_code: "tool_exit_nonzero", outcome: "failed", count: 5 },
+        { error_code: "tool_disabled", outcome: "rejected", count: 4 },
+        { error_code: "startup_timeout", outcome: "failed", count: 3 },
+        { error_code: "tool_mcp_error", outcome: "failed", count: 2 },
+        { error_code: "tool_center_disabled", outcome: "rejected", count: 2 },
+        { error_code: "agent_disconnected", outcome: "failed", count: 1 },
+      ],
+      platform_failures: [
+        {
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 19045,
+          executed_count: 88,
+          failed_count: 7,
+        },
+        {
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 22631,
+          executed_count: 44,
+          failed_count: 3,
+        },
+        {
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 14393,
+          executed_count: 10,
+          failed_count: 1,
+        },
+      ],
+      recent_failures: [
+        {
+          id: 901,
+          occurred_at: ago(14),
+          tool_id: "db-query",
+          version: "1.2.0",
+          tool_name: "run_readonly",
+          op_kind: "call",
+          outcome: "failed",
+          error_code: "tool_exit_nonzero",
+          error_summary: "工具进程返回非零退出码 2",
+          duration_ms: 740,
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 19045,
+        },
+        {
+          id: 900,
+          occurred_at: ago(42),
+          tool_id: "host-diag",
+          version: "1.1.0",
+          tool_name: "",
+          op_kind: "start",
+          outcome: "failed",
+          error_code: "startup_timeout",
+          error_summary: "stage=initialize | reason=timeout | 工具启动握手超时",
+          duration_ms: 15020,
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 22631,
+        },
+      ],
+    },
+    feedback: {
+      total: 2,
+      open_count: 2,
+      items: [
+        {
+          id: 12,
+          created_at: ago(18),
+          tool_id: "host-diag",
+          version: "1.1.0",
+          tool_name: "network_summary",
+          problem_type: "missing_field",
+          summary:
+            "网络巡检返回结果缺少默认网关与 DNS 列表，排查外网不通时被迫回退 PowerShell 补查。",
+          sanitized_error: "",
+          suggested_fix:
+            "在 network_summary JSON 中补充 default_gateway 和 dns_servers 字段。",
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 19045,
+          reporter_tag: "mcp:4f8a12c0",
+          status: "open",
+        },
+        {
+          id: 11,
+          created_at: ago(130),
+          tool_id: "db-query",
+          version: "1.2.0",
+          tool_name: "schema_inspect",
+          problem_type: "doc_misleading",
+          summary:
+            "说明文档未注明表名区分大小写及默认超时仅 30 秒，大库查结构时容易误判失败。",
+          sanitized_error: "timeout after 30s on metadata query",
+          suggested_fix: "在工具说明中明确默认超时与分页/过滤参数示例。",
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 22631,
+          reporter_tag: "mcp:91bc7e03",
+          status: "open",
+        },
+      ],
+    },
+  };
+}
+
+async function refreshToolInsights() {
+  await Promise.all([refreshToolStats(), refreshToolFeedback()]);
+}
+
+async function refreshToolStats() {
+  const tc = state.toolCenter;
+  if (!state.isLoggedIn || state.currentTab !== "tools") return false;
+  const epoch = tc.epoch;
+  tc.insightsLoading = true;
+  tc.insightsError = "";
+  try {
+    if (state.demoMode) {
+      tc.stats = demoInsightsData().stats;
+      return true;
+    }
+    const params = new URLSearchParams();
+    params.set("days", String(tc.insightsDays || 7));
+    if (tc.insightsToolId) params.set("tool_id", tc.insightsToolId);
+    const data = await apiFetch(`/api/admin/tools/stats?${params.toString()}`);
+    if (!toolsContext(epoch)) return false;
+    tc.stats = data;
+    return true;
+  } catch (error) {
+    if (toolsContext(epoch)) {
+      tc.insightsError =
+        error?.message || "使用统计读取失败，请检查中继状态后刷新。";
+    }
+    return false;
+  } finally {
+    if (toolsContext(epoch)) {
+      tc.insightsLoading = false;
+    }
+  }
+}
+
+async function refreshToolFeedback() {
+  const tc = state.toolCenter;
+  if (!state.isLoggedIn || state.currentTab !== "tools") return false;
+  const epoch = tc.epoch;
+  tc.feedbackLoading = true;
+  tc.feedbackError = "";
+  try {
+    if (state.demoMode) {
+      const demo = demoInsightsData().feedback;
+      const items = demo.items.filter(
+        (item) =>
+          (!tc.insightsToolId || item.tool_id === tc.insightsToolId) &&
+          (!tc.feedbackStatus ||
+            tc.feedbackStatus === "all" ||
+            item.status === tc.feedbackStatus) &&
+          (!tc.feedbackProblemType ||
+            item.problem_type === tc.feedbackProblemType),
+      );
+      tc.feedback = {
+        total: items.length,
+        open_count: demo.items.filter((i) => i.status === "open").length,
+        items,
+      };
+      return true;
+    }
+    const params = new URLSearchParams();
+    params.set("limit", "50");
+    if (tc.insightsToolId) params.set("tool_id", tc.insightsToolId);
+    if (tc.feedbackStatus && tc.feedbackStatus !== "all") {
+      params.set("status", tc.feedbackStatus);
+    }
+    if (tc.feedbackProblemType) {
+      params.set("problem_type", tc.feedbackProblemType);
+    }
+    const data = await apiFetch(
+      `/api/admin/tools/feedback?${params.toString()}`,
+    );
+    if (!toolsContext(epoch)) return false;
+    tc.feedback = data;
+    return true;
+  } catch (error) {
+    if (toolsContext(epoch)) {
+      tc.feedbackError =
+        error?.message || "问题反馈列表读取失败，请检查网络后刷新。";
+    }
+    return false;
+  } finally {
+    if (toolsContext(epoch)) {
+      tc.feedbackLoading = false;
+    }
+  }
+}
+
+async function updateToolFeedbackStatus(id, status) {
+  const tc = state.toolCenter;
+  if (!state.isLoggedIn || tc.feedbackUpdatingId !== null) return;
+  const epoch = tc.epoch;
+  tc.feedbackUpdatingId = id;
+  tc.feedbackError = "";
+  try {
+    if (state.demoMode) {
+      const item = tc.feedback?.items.find((entry) => entry.id === id);
+      if (item) item.status = status;
+      showToast(
+        `反馈已标记为${TOOL_FEEDBACK_STATUS_LABELS[status] || status}`,
+        "success",
+      );
+      return;
+    }
+    await apiFetch(
+      `/api/admin/tools/feedback/${encodeURIComponent(id)}/status`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      },
+    );
+    if (toolsContext(epoch)) {
+      showToast(
+        `反馈已标记为${TOOL_FEEDBACK_STATUS_LABELS[status] || status}`,
+        "success",
+      );
+      await refreshToolInsights();
+    }
+  } catch (error) {
+    if (toolsContext(epoch)) {
+      tc.feedbackError = error?.message || "更新反馈状态失败，请重试。";
+    }
+  } finally {
+    if (toolsContext(epoch)) {
+      tc.feedbackUpdatingId = null;
+    }
+  }
+}
 
 const TOOL_SYNC_LABELS = {
   synced: "已同步",
@@ -890,7 +1220,14 @@ export {
   updateToolGuide,
   saveToolGuide,
   TOOL_SECTIONS,
+  TOOL_PROBLEM_LABELS,
+  TOOL_FEEDBACK_STATUS_LABELS,
+  TOOL_OP_KIND_LABELS,
   TOOL_SYNC_LABELS,
+  refreshToolInsights,
+  refreshToolStats,
+  refreshToolFeedback,
+  updateToolFeedbackStatus,
   toolNodeStatus,
   browserAdapterFacts,
   browserStartupExample,

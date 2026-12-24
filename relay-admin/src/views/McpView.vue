@@ -162,7 +162,10 @@ const pagedSetups = computed(() =>
 );
 </script>
 <template>
-  <div class="content-container mcp-onboarding">
+  <div
+    class="content-container mcp-onboarding"
+    :class="{ 'table-page-viewport': !isConfigOpen }"
+  >
     <header class="page-header">
       <div>
         <h1 class="page-title" tabindex="-1">MCP 客户端接入</h1>
@@ -220,6 +223,7 @@ const pagedSetups = computed(() =>
       <label class="tool-permission permission-pill">
         <input
           type="checkbox"
+          role="switch"
           :checked="c.state.mcp.accessPolicy?.allow_legacy_token === true"
           :disabled="!c.state.mcp.policyLoaded || c.state.mcp.policySaving"
           @change="
@@ -473,6 +477,7 @@ const pagedSetups = computed(() =>
                   <label class="tool-permission">
                     <input
                       type="checkbox"
+                      role="switch"
                       :aria-label="
                         (item.client_name || '未命名客户端') + '的工具管理权限'
                       "

@@ -1,14 +1,127 @@
-//! 工具库管理、目录同步和有界托管包传输。
+//! 工具库管理、目录同步、有界托管包传输、自动调用统计与问题反馈。
+use std::collections::VecDeque;
+
 use super::{
-    AgentInstanceId, Arc, BTreeMap, ControllerInstanceId, Mutex, PortalStore, Relay, RelayState,
-    RemoteOperation, RemoteRequest, RequestId, Sender, SessionId, StoreError, Uuid, WireMessage,
-    anyhow, append_audit, bail, time,
+    AgentInstanceId, AgentRecord, Arc, BTreeMap, ControllerInstanceId, ControllerKind, Mutex,
+    PortalStore, Relay, RelayState, RemoteOperation, RemoteRequest, RequestId, Sender, SessionId,
+    StoreError, Uuid, WireMessage, anyhow, append_audit, bail, time,
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use remoteops_tool_center::{
     ToolCatalog, ToolCenter, ToolCenterError, ToolCenterRequest, ToolCenterResponse,
+    ToolFeedbackPage, ToolFeedbackQuery, ToolFeedbackReceipt, ToolFeedbackStatus,
+    ToolFeedbackSubmission, ToolInvocationRecord, ToolOpKind, ToolOutcome, ToolStatsQuery,
+    ToolTelemetryOverview, ToolTelemetryStore, parse_windows_build, sanitize_text,
+    short_reporter_tag,
 };
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+use tracing::warn;
+
+const TELEMETRY_QUEUE_CAPACITY: usize = 1024;
+const MAX_FEEDBACK_PAYLOAD_BYTES: usize = 8 * 1024;
+const FEEDBACK_SHORT_WINDOW: std::time::Duration = std::time::Duration::from_mins(10);
+const FEEDBACK_LONG_WINDOW: std::time::Duration = std::time::Duration::from_hours(1);
+const MAX_FEEDBACK_PER_SHORT_WINDOW: usize = 10;
+const MAX_FEEDBACK_PER_LONG_WINDOW: usize = 30;
+const MAX_FEEDBACK_LIMIT_BUCKETS: usize = 2048;
+
+pub(super) struct ToolTelemetryRuntime {
+    store: ToolTelemetryStore,
+    tx: tokio::sync::mpsc::Sender<ToolInvocationRecord>,
+    feedback_limits: std::sync::Mutex<BTreeMap<String, VecDeque<std::time::Instant>>>,
+    dropped: std::sync::atomic::AtomicU64,
+}
+
+impl ToolTelemetryRuntime {
+    pub(super) fn open(root: &std::path::Path) -> Option<Self> {
+        let store = match ToolTelemetryStore::open(root) {
+            Ok(store) => store,
+            Err(error) => {
+                warn!(code = %error.code, "工具遥测数据库打开失败，已降级关闭统计与反馈");
+                return None;
+            }
+        };
+        let (tx, mut rx) =
+            tokio::sync::mpsc::channel::<ToolInvocationRecord>(TELEMETRY_QUEUE_CAPACITY);
+        let worker_store = store.clone();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                while let Some(record) = rx.recv().await {
+                    let store = worker_store.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        if let Err(error) = store.record_invocation(record) {
+                            warn!(code = %error.code, "写入工具调用统计失败，已跳过");
+                        }
+                    })
+                    .await;
+                }
+            });
+        }
+        Some(Self {
+            store,
+            tx,
+            feedback_limits: std::sync::Mutex::new(BTreeMap::new()),
+            dropped: std::sync::atomic::AtomicU64::new(0),
+        })
+    }
+
+    pub(super) fn enqueue(&self, record: ToolInvocationRecord) {
+        if self.tx.try_send(record).is_err() {
+            let count = self
+                .dropped
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                + 1;
+            if count == 1 || count.is_multiple_of(100) {
+                warn!(dropped = count, "工具遥测写入队列已满，已丢弃统计记录");
+            }
+        }
+    }
+
+    fn allow_feedback(&self, key: &str) -> bool {
+        let now = std::time::Instant::now();
+        let mut buckets = self
+            .feedback_limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        buckets.retain(|_, entries| {
+            while entries
+                .front()
+                .is_some_and(|at| now.saturating_duration_since(*at) >= FEEDBACK_LONG_WINDOW)
+            {
+                entries.pop_front();
+            }
+            !entries.is_empty()
+        });
+        if !buckets.contains_key(key) && buckets.len() >= MAX_FEEDBACK_LIMIT_BUCKETS {
+            return false;
+        }
+        let entries = buckets.entry(key.to_owned()).or_default();
+        let recent_short = entries
+            .iter()
+            .filter(|at| now.saturating_duration_since(**at) < FEEDBACK_SHORT_WINDOW)
+            .count();
+        if recent_short >= MAX_FEEDBACK_PER_SHORT_WINDOW
+            || entries.len() >= MAX_FEEDBACK_PER_LONG_WINDOW
+        {
+            return false;
+        }
+        entries.push_back(now);
+        true
+    }
+}
+
+pub(super) struct InflightToolCall {
+    session_id: SessionId,
+    tool_id: String,
+    version: String,
+    tool_name: String,
+    op_kind: ToolOpKind,
+    started_at: std::time::Instant,
+    os_family: String,
+    arch: String,
+    windows_build: Option<u32>,
+    controller_kind: String,
+}
 
 pub(super) type ManagementLeases =
     Arc<std::sync::Mutex<BTreeMap<Uuid, Vec<std::sync::Weak<std::sync::RwLock<bool>>>>>>;
@@ -17,6 +130,7 @@ pub(super) struct ToolRelayState {
     applied: BTreeMap<AgentInstanceId, (u64, u64, Option<String>)>,
     starts: BTreeMap<RequestId, (SessionId, String, String, String)>,
     instances: BTreeMap<(SessionId, String), (String, String, String)>,
+    inflight_telemetry: BTreeMap<RequestId, InflightToolCall>,
 }
 fn distribution_allowed(
     state: &RelayState,
@@ -78,11 +192,243 @@ fn send_response(sender: &Sender, response: ToolCenterResponse) {
         });
     }
 }
+fn send_feedback_response(sender: &Sender, request_id: String, receipt: ToolFeedbackReceipt) {
+    if let Ok(response) = serde_json::to_value(receipt) {
+        let _ = sender.send(WireMessage::ToolFeedbackResponse {
+            request_id,
+            response,
+        });
+    }
+}
+
+fn feedback_error(code: &str, message: &str) -> ToolFeedbackReceipt {
+    ToolFeedbackReceipt {
+        accepted: false,
+        deduplicated: false,
+        feedback_id: None,
+        error_code: Some(code.to_owned()),
+        message: message.to_owned(),
+    }
+}
+
+fn env_tuple(agent: Option<&AgentRecord>) -> (String, String, Option<u32>) {
+    let Some(agent) = agent else {
+        return (String::new(), String::new(), None);
+    };
+    let os_family = agent.hello.environment.os_family.clone();
+    let arch = agent.hello.environment.architecture.clone();
+    let windows_build =
+        parse_windows_build(&os_family, agent.hello.environment.os_version.as_deref());
+    (os_family, arch, windows_build)
+}
+
+fn controller_kind_str(kind: ControllerKind) -> String {
+    match kind {
+        ControllerKind::Ai => "ai".to_owned(),
+        ControllerKind::Human => "human".to_owned(),
+    }
+}
+
+fn extract_safe_failure_summary(response: &remoteops_protocol::RemoteResponse) -> String {
+    let mut parts = Vec::new();
+    if let Some(diag) = response
+        .details
+        .as_ref()
+        .and_then(|value| value.get("diagnostics"))
+    {
+        if let Some(stage) = diag.get("stage").and_then(serde_json::Value::as_str) {
+            parts.push(format!("stage={stage}"));
+        }
+        if let Some(reason) = diag.get("reason").and_then(serde_json::Value::as_str) {
+            parts.push(format!("reason={reason}"));
+        }
+        if let Some(exit_code) = diag.get("exit_code").and_then(serde_json::Value::as_i64) {
+            parts.push(format!("exit_code={exit_code}"));
+        }
+    }
+    if !response.summary.trim().is_empty() {
+        parts.push(response.summary.trim().to_owned());
+    }
+    sanitize_text(
+        &parts.join(" | "),
+        remoteops_tool_center::MAX_AUTO_ERROR_SUMMARY_CHARS,
+    )
+}
+
 impl Relay {
     pub(crate) fn tool_center(&self) -> anyhow::Result<&Arc<ToolCenter>> {
         self.tool_center
             .as_ref()
             .ok_or_else(|| anyhow!("tool_center_unavailable: 工具中心未配置"))
+    }
+
+    pub(super) fn tool_telemetry(&self) -> Option<&ToolTelemetryRuntime> {
+        let center = self.tool_center.as_ref()?;
+        self.tool_telemetry
+            .get_or_init(|| ToolTelemetryRuntime::open(center.root()))
+            .as_ref()
+    }
+
+    pub(crate) async fn admin_tool_stats(
+        &self,
+        query: ToolStatsQuery,
+    ) -> anyhow::Result<ToolTelemetryOverview> {
+        let store = self
+            .tool_telemetry()
+            .ok_or_else(|| anyhow!("tool_telemetry_unavailable: 工具统计服务未就绪"))?
+            .store
+            .clone();
+        tokio::task::spawn_blocking(move || store.query_stats(&query))
+            .await
+            .map_err(|_| anyhow!("工具统计查询任务异常"))?
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    pub(crate) async fn admin_tool_feedback(
+        &self,
+        query: ToolFeedbackQuery,
+    ) -> anyhow::Result<ToolFeedbackPage> {
+        let store = self
+            .tool_telemetry()
+            .ok_or_else(|| anyhow!("tool_telemetry_unavailable: 工具反馈存储未就绪"))?
+            .store
+            .clone();
+        tokio::task::spawn_blocking(move || store.query_feedback(&query))
+            .await
+            .map_err(|_| anyhow!("工具反馈查询任务异常"))?
+            .map_err(|e| anyhow!("{e}"))
+    }
+
+    pub(crate) async fn admin_update_tool_feedback_status(
+        &self,
+        actor: &str,
+        id: i64,
+        status: ToolFeedbackStatus,
+    ) -> anyhow::Result<bool> {
+        let store = self
+            .tool_telemetry()
+            .ok_or_else(|| anyhow!("tool_telemetry_unavailable: 工具反馈存储未就绪"))?
+            .store
+            .clone();
+        let updated = tokio::task::spawn_blocking(move || store.update_feedback_status(id, status))
+            .await
+            .map_err(|_| anyhow!("工具反馈状态更新任务异常"))?
+            .map_err(|e| anyhow!("{e}"))?;
+        if updated {
+            let mut state = self.state.lock().await;
+            append_audit(
+                &mut state,
+                "tool_feedback_status",
+                Some(id.to_string()),
+                true,
+                actor,
+                &format!("更新工具反馈状态为 {}", status.as_str()),
+            );
+            let _ = self.persist_state_locked(&state);
+        }
+        Ok(updated)
+    }
+
+    pub(super) async fn dispatch_tool_feedback(
+        &self,
+        id: ControllerInstanceId,
+        generation: u64,
+        request_id: String,
+        feedback: serde_json::Value,
+        sender: Sender,
+    ) {
+        let identity = {
+            let state = self.state.lock().await;
+            state
+                .controllers
+                .get(&id)
+                .filter(|c| c.connection_generation == generation && c.kind == ControllerKind::Ai)
+                .map(|c| {
+                    if let Some(install_id) = c.installation_id {
+                        format!("install:{install_id}")
+                    } else if let Some(ip) = c.peer_ip {
+                        format!("legacy:{id}:{ip}")
+                    } else {
+                        format!("legacy:{id}")
+                    }
+                })
+        };
+        let Some(identity_key) = identity else {
+            send_feedback_response(
+                &sender,
+                request_id,
+                feedback_error("feedback_denied", "仅已认证的 AI 控制端可提交工具反馈"),
+            );
+            return;
+        };
+        if serde_json::to_vec(&feedback)
+            .map_or(true, |bytes| bytes.len() > MAX_FEEDBACK_PAYLOAD_BYTES)
+        {
+            send_feedback_response(
+                &sender,
+                request_id,
+                feedback_error("feedback_too_large", "反馈负载超过 8 KiB 上限"),
+            );
+            return;
+        }
+        let Ok(submission) = serde_json::from_value::<ToolFeedbackSubmission>(feedback) else {
+            send_feedback_response(
+                &sender,
+                request_id,
+                feedback_error("invalid_feedback", "反馈字段或问题类型无效"),
+            );
+            return;
+        };
+        let Some(center) = self.tool_center.clone() else {
+            send_feedback_response(
+                &sender,
+                request_id,
+                feedback_error("tool_center_unavailable", "中继工具中心未配置"),
+            );
+            return;
+        };
+        let Some(telemetry) = self.tool_telemetry() else {
+            send_feedback_response(
+                &sender,
+                request_id,
+                feedback_error("tool_telemetry_unavailable", "工具反馈存储暂不可用"),
+            );
+            return;
+        };
+        let tool_id_check = submission.tool_id.trim().to_owned();
+        let known_tool = tokio::task::spawn_blocking(move || center.has_tool(&tool_id_check))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .unwrap_or(false);
+        if !known_tool {
+            send_feedback_response(
+                &sender,
+                request_id,
+                feedback_error("unknown_tool", "仅允许对工具中心已登记的 tool_id 提交反馈"),
+            );
+            return;
+        }
+        if !telemetry.allow_feedback(&identity_key) {
+            send_feedback_response(
+                &sender,
+                request_id,
+                feedback_error("feedback_rate_limited", "问题反馈过于频繁，请稍后再试"),
+            );
+            return;
+        }
+        let reporter_tag = short_reporter_tag("mcp", &identity_key);
+        let store = telemetry.store.clone();
+        let receipt = match tokio::task::spawn_blocking(move || {
+            store.submit_feedback(&submission, &reporter_tag)
+        })
+        .await
+        {
+            Ok(Ok(receipt)) => receipt,
+            Ok(Err(error)) => feedback_error(&error.code, &error.message),
+            Err(_) => feedback_error("tool_storage_unavailable", "问题反馈写入失败"),
+        };
+        send_feedback_response(&sender, request_id, receipt);
     }
     pub(crate) async fn set_mcp_tool_management(
         &self,
@@ -543,7 +889,79 @@ async fn broadcast_catalog(
         }
     }
 }
-pub(super) fn track_tool_start(state: &mut ToolRelayState, request: &RemoteRequest) {
+pub(super) fn record_tool_rejected(
+    runtime: Option<&ToolTelemetryRuntime>,
+    state: &RelayState,
+    request: &RemoteRequest,
+    controller_kind: ControllerKind,
+    code: &str,
+    message: &str,
+) {
+    let Some(runtime) = runtime else {
+        return;
+    };
+    let (op_kind, tool_id, version, tool_name) = match &request.operation {
+        RemoteOperation::StartResourceTool {
+            tool_id, version, ..
+        } => (
+            ToolOpKind::Start,
+            tool_id.clone(),
+            version.clone(),
+            String::new(),
+        ),
+        RemoteOperation::ValidateResourceTool {
+            tool_id, version, ..
+        } => (
+            ToolOpKind::Validate,
+            tool_id.clone(),
+            version.clone(),
+            String::new(),
+        ),
+        RemoteOperation::CallResourceTool {
+            instance_id,
+            tool_name,
+            ..
+        } => {
+            let (id, ver) = state
+                .tool_state
+                .instances
+                .get(&(request.session_id, instance_id.clone()))
+                .map_or_else(
+                    || ("unknown".to_owned(), "unknown".to_owned()),
+                    |(id, ver, _)| (id.clone(), ver.clone()),
+                );
+            (ToolOpKind::Call, id, ver, tool_name.clone())
+        }
+        _ => return,
+    };
+    let agent = state
+        .agents
+        .values()
+        .find(|agent| agent.session_id == request.session_id);
+    let (os_family, arch, windows_build) = env_tuple(agent);
+    runtime.enqueue(ToolInvocationRecord {
+        occurred_at: None,
+        tool_id,
+        version,
+        tool_name,
+        op_kind,
+        outcome: ToolOutcome::Rejected,
+        error_code: code.to_owned(),
+        error_summary: message.to_owned(),
+        duration_ms: 0,
+        os_family,
+        arch,
+        windows_build,
+        controller_kind: controller_kind_str(controller_kind),
+    });
+}
+
+pub(super) fn track_tool_start(
+    state: &mut ToolRelayState,
+    agent: Option<&AgentRecord>,
+    request: &RemoteRequest,
+    controller_kind: ControllerKind,
+) {
     if let RemoteOperation::StopResourceTool { instance_id } = &request.operation {
         state
             .instances
@@ -570,35 +988,220 @@ pub(super) fn track_tool_start(state: &mut ToolRelayState, request: &RemoteReque
             ),
         );
     }
-}
-pub(super) fn track_tool_response(state: &mut ToolRelayState, message: &WireMessage) {
-    if let WireMessage::Error {
-        request_id: Some(id),
-        ..
-    } = message
-    {
-        state.starts.remove(id);
-    }
-    if let WireMessage::RemoteResponse(response) = message
-        && let Some((session, id, version, sha)) = state.starts.remove(&response.request_id)
-        && response.error_code.is_none()
-        && let Some(instance) = response
-            .details
-            .as_ref()
-            .and_then(|v| v.get("instance_id"))
-            .and_then(serde_json::Value::as_str)
-    {
-        state
+    let call_meta = match &request.operation {
+        RemoteOperation::StartResourceTool {
+            tool_id, version, ..
+        } => Some((
+            ToolOpKind::Start,
+            tool_id.clone(),
+            version.clone(),
+            String::new(),
+        )),
+        RemoteOperation::ValidateResourceTool {
+            tool_id, version, ..
+        } => Some((
+            ToolOpKind::Validate,
+            tool_id.clone(),
+            version.clone(),
+            String::new(),
+        )),
+        RemoteOperation::CallResourceTool {
+            instance_id,
+            tool_name,
+            ..
+        } => state
             .instances
-            .insert((session, instance.into()), (id, version, sha));
+            .get(&(request.session_id, instance_id.clone()))
+            .map(|(id, ver, _)| (ToolOpKind::Call, id.clone(), ver.clone(), tool_name.clone())),
+        _ => None,
+    };
+    if let Some((op_kind, tool_id, version, tool_name)) = call_meta {
+        let (os_family, arch, windows_build) = env_tuple(agent);
+        state.inflight_telemetry.insert(
+            request.request_id,
+            InflightToolCall {
+                session_id: request.session_id,
+                tool_id,
+                version,
+                tool_name,
+                op_kind,
+                started_at: std::time::Instant::now(),
+                os_family,
+                arch,
+                windows_build,
+                controller_kind: controller_kind_str(controller_kind),
+            },
+        );
     }
 }
 
-pub(super) fn clear_session(state: &mut ToolRelayState, session_id: SessionId) {
+pub(super) fn track_tool_send_failed(
+    runtime: Option<&ToolTelemetryRuntime>,
+    state: &mut ToolRelayState,
+    request_id: RequestId,
+) {
+    state.starts.remove(&request_id);
+    if let Some(inflight) = state.inflight_telemetry.remove(&request_id)
+        && let Some(runtime) = runtime
+    {
+        runtime.enqueue(ToolInvocationRecord {
+            occurred_at: None,
+            tool_id: inflight.tool_id,
+            version: inflight.version,
+            tool_name: inflight.tool_name,
+            op_kind: inflight.op_kind,
+            outcome: ToolOutcome::Failed,
+            error_code: "agent_disconnected".to_owned(),
+            error_summary: "Agent 传输连接已断开".to_owned(),
+            duration_ms: u64::try_from(inflight.started_at.elapsed().as_millis())
+                .unwrap_or(u64::MAX),
+            os_family: inflight.os_family,
+            arch: inflight.arch,
+            windows_build: inflight.windows_build,
+            controller_kind: inflight.controller_kind,
+        });
+    }
+}
+
+pub(super) fn track_tool_response(
+    runtime: Option<&ToolTelemetryRuntime>,
+    state: &mut ToolRelayState,
+    message: &WireMessage,
+) {
+    if let WireMessage::Error {
+        request_id: Some(id),
+        code,
+        message: err_msg,
+    } = message
+    {
+        state.starts.remove(id);
+        if let Some(inflight) = state.inflight_telemetry.remove(id)
+            && let Some(runtime) = runtime
+        {
+            runtime.enqueue(ToolInvocationRecord {
+                occurred_at: None,
+                tool_id: inflight.tool_id,
+                version: inflight.version,
+                tool_name: inflight.tool_name,
+                op_kind: inflight.op_kind,
+                outcome: ToolOutcome::Failed,
+                error_code: code.clone(),
+                error_summary: err_msg.clone(),
+                duration_ms: u64::try_from(inflight.started_at.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+                os_family: inflight.os_family,
+                arch: inflight.arch,
+                windows_build: inflight.windows_build,
+                controller_kind: inflight.controller_kind,
+            });
+        }
+    }
+    if let WireMessage::RemoteResponse(response) = message {
+        if let Some((session, id, version, sha)) = state.starts.remove(&response.request_id)
+            && response.error_code.is_none()
+            && let Some(instance) = response
+                .details
+                .as_ref()
+                .and_then(|v| v.get("instance_id"))
+                .and_then(serde_json::Value::as_str)
+        {
+            state
+                .instances
+                .insert((session, instance.into()), (id, version, sha));
+        }
+        if let Some(inflight) = state.inflight_telemetry.remove(&response.request_id)
+            && let Some(runtime) = runtime
+        {
+            let (outcome, error_code, error_summary) = if let Some(code) = &response.error_code {
+                (
+                    ToolOutcome::Failed,
+                    code.clone(),
+                    extract_safe_failure_summary(response),
+                )
+            } else if response
+                .details
+                .as_ref()
+                .and_then(|d| d.get("isError"))
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                (
+                    ToolOutcome::Failed,
+                    "tool_mcp_error".to_owned(),
+                    "上游工具返回 isError=true".to_owned(),
+                )
+            } else if let Some(exit_code) = response
+                .details
+                .as_ref()
+                .and_then(|d| d.get("exit_code"))
+                .and_then(serde_json::Value::as_i64)
+                .filter(|code| *code != 0)
+            {
+                (
+                    ToolOutcome::Failed,
+                    "tool_exit_nonzero".to_owned(),
+                    format!("工具进程返回非零退出码 {exit_code}"),
+                )
+            } else {
+                (ToolOutcome::Success, String::new(), String::new())
+            };
+            runtime.enqueue(ToolInvocationRecord {
+                occurred_at: None,
+                tool_id: inflight.tool_id,
+                version: inflight.version,
+                tool_name: inflight.tool_name,
+                op_kind: inflight.op_kind,
+                outcome,
+                error_code,
+                error_summary,
+                duration_ms: u64::try_from(inflight.started_at.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+                os_family: inflight.os_family,
+                arch: inflight.arch,
+                windows_build: inflight.windows_build,
+                controller_kind: inflight.controller_kind,
+            });
+        }
+    }
+}
+
+pub(super) fn clear_session(
+    runtime: Option<&ToolTelemetryRuntime>,
+    state: &mut ToolRelayState,
+    session_id: SessionId,
+) {
     state
         .instances
         .retain(|(session, _), _| *session != session_id);
     state
         .starts
         .retain(|_, (session, _, _, _)| *session != session_id);
+    let dropped_ids: Vec<_> = state
+        .inflight_telemetry
+        .iter()
+        .filter(|(_, call)| call.session_id == session_id)
+        .map(|(id, _)| *id)
+        .collect();
+    for id in dropped_ids {
+        if let Some(inflight) = state.inflight_telemetry.remove(&id)
+            && let Some(runtime) = runtime
+        {
+            runtime.enqueue(ToolInvocationRecord {
+                occurred_at: None,
+                tool_id: inflight.tool_id,
+                version: inflight.version,
+                tool_name: inflight.tool_name,
+                op_kind: inflight.op_kind,
+                outcome: ToolOutcome::Failed,
+                error_code: "agent_disconnected".to_owned(),
+                error_summary: "目标会话已中断，未完成的工具调用已终止".to_owned(),
+                duration_ms: u64::try_from(inflight.started_at.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+                os_family: inflight.os_family,
+                arch: inflight.arch,
+                windows_build: inflight.windows_build,
+                controller_kind: inflight.controller_kind,
+            });
+        }
+    }
 }
