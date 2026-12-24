@@ -649,6 +649,7 @@ pub struct Relay {
     state: Arc<Mutex<RelayState>>,
     state_path: Option<PathBuf>,
     tool_center: Option<Arc<remoteops_tool_center::ToolCenter>>,
+    tool_telemetry: std::sync::OnceLock<Option<tools::ToolTelemetryRuntime>>,
     tool_catalog_started: std::sync::atomic::AtomicBool,
     tool_management_leases: tools::ManagementLeases,
     enrollment_store: Option<Arc<EnrollmentStore>>,
@@ -916,6 +917,7 @@ impl Relay {
             state: Arc::new(Mutex::new(RelayState::default())),
             state_path: None,
             tool_center: None,
+            tool_telemetry: std::sync::OnceLock::new(),
             tool_catalog_started: std::sync::atomic::AtomicBool::new(false),
             tool_management_leases: Arc::default(),
             enrollment_store: None,
@@ -2227,6 +2229,9 @@ impl Relay {
                 desktop_version: Some(1),
                 resource_tools_schema_version: Some(1),
                 tool_center_schema_version: (hello.protocol_version >= 19).then_some(1),
+                tool_feedback_schema_version: (self.tool_center.is_some()
+                    && hello.protocol_version >= 19)
+                    .then_some(1),
                 protocol_version: hello.protocol_version,
                 global_guide: Some(self.global_guide().await),
                 release_catalog: self.current_release_catalog(),
@@ -2304,6 +2309,19 @@ impl Relay {
                         request,
                         sender.clone(),
                         tool_management_busy.clone(),
+                    )
+                    .await;
+                }
+                Ok(WireMessage::ToolFeedbackRequest {
+                    request_id,
+                    feedback,
+                }) if hello.protocol_version >= 19 => {
+                    self.dispatch_tool_feedback(
+                        controller_id,
+                        connection_generation,
+                        request_id,
+                        feedback,
+                        sender.clone(),
                     )
                     .await;
                 }
@@ -4265,6 +4283,14 @@ impl Relay {
             return;
         }
         if let Err((code, message)) = self.check_tool_request(&state, &request) {
+            tools::record_tool_rejected(
+                self.tool_telemetry(),
+                &state,
+                &request,
+                controller.kind,
+                code,
+                message,
+            );
             send_request_error(controller_sender, &request, code, message);
             return;
         }
@@ -4700,7 +4726,15 @@ impl Relay {
         } else {
             None
         };
-        tools::track_tool_start(&mut state.tool_state, &request);
+        {
+            let state_ref = &mut *state;
+            tools::track_tool_start(
+                &mut state_ref.tool_state,
+                state_ref.agents.get(&agent_id),
+                &request,
+                controller_kind,
+            );
+        }
         state.in_flight.insert(
             request.request_id,
             InFlightRequest {
@@ -4786,6 +4820,11 @@ impl Relay {
             .into_iter()
             .any(|message| agent_sender.send(message).is_err());
         if binding_failed || agent_sender.send(request_message).is_err() {
+            tools::track_tool_send_failed(
+                self.tool_telemetry(),
+                &mut state.tool_state,
+                request.request_id,
+            );
             tcp::close(&mut state, request.request_id, "Agent 转发授权发送失败");
             state.in_flight.remove(&request.request_id);
             if let Some(previous_takeover) = previous_takeover {
@@ -4885,7 +4924,7 @@ impl Relay {
                 );
                 return;
             }
-            tools::track_tool_response(&mut state.tool_state, &message);
+            tools::track_tool_response(self.tool_telemetry(), &mut state.tool_state, &message);
             if matches!(&message, WireMessage::Error { .. })
                 || matches!(&message,WireMessage::RemoteResponse(response) if response.error_code.is_some() || response.exit_code!=Some(0))
             {
@@ -5033,7 +5072,11 @@ impl Relay {
             let update = update.map(|(_, update)| update);
             let mut failures = Vec::new();
             if let Some(descriptor) = &update {
-                tools::clear_session(&mut state.tool_state, descriptor.session_id);
+                tools::clear_session(
+                    self.tool_telemetry(),
+                    &mut state.tool_state,
+                    descriptor.session_id,
+                );
                 let abandoned: Vec<_> = state
                     .in_flight
                     .iter()

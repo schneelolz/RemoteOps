@@ -1833,6 +1833,7 @@ where
             protocol_version,
             resource_tools_schema_version,
             tool_center_schema_version,
+            tool_feedback_schema_version,
             global_guide,
             release_catalog,
         } if protocol_version == PROTOCOL_VERSION => {
@@ -1858,6 +1859,9 @@ where
                 Ordering::Release,
             );
             inner.tool_center.set_capability(tool_center_schema_version);
+            inner
+                .tool_center
+                .set_feedback_capability(tool_feedback_schema_version);
             inner.resource_tools_schema_version.store(
                 u64::from(resource_tools_schema_version.unwrap_or(0)),
                 Ordering::Release,

@@ -1,4 +1,9 @@
-import type { Catalog, ToolVersion } from "./models";
+import type {
+  Catalog,
+  ToolFeedbackPage,
+  ToolTelemetryOverview,
+  ToolVersion,
+} from "./models";
 
 /** API 结果经既有映射转换为界面模型，文本交由 Vue 转义。 */
 export interface AgentRow {
@@ -140,6 +145,17 @@ export interface ToolCenterState {
   sequence: number;
   guideDraft: string | null;
   guideError: string;
+  insightsDays: number;
+  insightsToolId: string;
+  insightsLoading: boolean;
+  insightsError: string;
+  stats: ToolTelemetryOverview | null;
+  feedbackStatus: string;
+  feedbackProblemType: string;
+  feedbackLoading: boolean;
+  feedbackError: string;
+  feedbackUpdatingId: number | null;
+  feedback: ToolFeedbackPage | null;
 }
 export interface McpSetup {
   grant_id: string;

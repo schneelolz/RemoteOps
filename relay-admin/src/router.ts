@@ -42,7 +42,7 @@ export const router = createRouter({
     },
     { path: "/tools", redirect: "/tools/settings" },
     {
-      path: "/tools/:section(list|settings|sync)",
+      path: "/tools/:section(list|settings|sync|insights)",
       name: "tools",
       component: () => import("./views/ToolsView.vue"),
     },
@@ -86,7 +86,7 @@ export const router = createRouter({
           const section = old.get("section") || "settings";
           return (
             "/tools/" +
-            (["settings", "list", "sync"].includes(section)
+            (["settings", "list", "sync", "insights"].includes(section)
               ? section
               : "settings")
           );

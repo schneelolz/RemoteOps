@@ -68,7 +68,7 @@ function isMonoKey(key: string) {
 }
 </script>
 <template>
-  <div class="content-container">
+  <div class="content-container table-page-viewport">
     <header class="page-header">
       <div>
         <h1 class="page-title" tabindex="-1">Agent 节点</h1>

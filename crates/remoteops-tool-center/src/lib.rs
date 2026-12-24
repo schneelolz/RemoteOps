@@ -3,10 +3,14 @@
 
 mod model;
 mod packages;
+pub mod sanitize;
 mod store;
+mod telemetry;
 
 pub use model::*;
+pub use sanitize::{parse_windows_build, sanitize_text, short_reporter_tag};
 pub use store::ToolCenter;
+pub use telemetry::*;
 
 /// 工具中心的脱敏结果。
 pub type Result<T> = std::result::Result<T, ToolCenterError>;
