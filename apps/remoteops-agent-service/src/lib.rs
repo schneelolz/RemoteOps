@@ -5,13 +5,15 @@ use std::{
 };
 
 #[cfg(windows)]
-use std::ffi::OsString;
+use std::{
+    ffi::OsString,
+    sync::{Arc, atomic::AtomicBool},
+};
 use std::{
     fs,
     io::Write,
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicU64, Ordering},
         mpsc,
     },
 };
@@ -174,18 +176,17 @@ fn load_config(path: &Path, profile: &ProductProfile) -> anyhow::Result<AgentCon
 static NEXT_STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
-    if meta.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
-            return true;
-        }
+        meta.file_type().is_symlink()
+            || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0
     }
-    false
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
 }
 
 fn reject_reparse_or_symlink(path: &Path, allow_directory: bool) -> anyhow::Result<()> {

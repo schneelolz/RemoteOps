@@ -595,15 +595,19 @@ mod tests {
         assert!(redacted_uri.contains("postgres://admin:[REDACTED]@192.0.2.11:5432/db"));
         assert!(redacted_uri.contains("http://192.0.2.12:8080/users/alice@example.test"));
 
-        let truncated_to_eof =
-            "prefix -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretline1\nsecretline2";
+        let truncated_to_eof = concat!(
+            "prefix -----BEGIN ",
+            "RSA PRIVATE KEY-----\nfake-key-line-1\nfake-key-line-2"
+        );
         let redacted_eof = redactor.redact(truncated_to_eof);
-        assert!(!redacted_eof.contains("MIIEowIBAAKCAQEAsecretline1"));
-        assert!(!redacted_eof.contains("secretline2"));
+        assert!(!redacted_eof.contains("fake-key-line-1"));
+        assert!(!redacted_eof.contains("fake-key-line-2"));
         assert!(redacted_eof.contains("[REDACTED PRIVATE KEY]"));
 
-        let truncated_before_paragraph =
-            "before\n-----BEGIN PRIVATE KEY-----\npart1secret\npart2secret\n\nafter-safe-paragraph";
+        let truncated_before_paragraph = concat!(
+            "before\n-----BEGIN ",
+            "PRIVATE KEY-----\npart1secret\npart2secret\n\nafter-safe-paragraph"
+        );
         let redacted_para = redactor.redact(truncated_before_paragraph);
         assert!(!redacted_para.contains("part1secret"));
         assert!(!redacted_para.contains("part2secret"));
