@@ -32,16 +32,7 @@ Whenever a remote Windows client or Linux server breaks — or when you're itera
 - **Zero Public Inbound Ports & Local Credentials**: Field Agents initiate outbound TLS to your self-hosted Relay (no NAT/firewall headaches), while your AI client, API keys, and operator credentials stay strictly on your local machine.
 - **Zero-Shell-Escape Tool Center**: The Relay distributes signed, single-binary native tools (`db-query` and `host-diag` in [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools), plus headless browsers) so AI can query databases and inspect hosts cleanly without PowerShell escaping bugs — falling back to standard CLI whenever needed.
 
-```mermaid
-flowchart LR
-    AI[AI Client: Codex / Claude / Antigravity] --> MCP[Local STDIO MCP / Controller]
-    Human[Engineer] -->|Approve, Take Over, Stop| MCP
-    Human -->|Desktop Controller| Relay
-    MCP -->|Encrypted Request| Relay[Self-Hosted Relay + Vue Admin + Tool Center]
-    Relay --> Agent[Field RemoteOps Agent]
-    Agent -->|Outbound TLS| Relay
-    Agent --> Target[Windows / Linux / SSH / Serial / Tool Center]
-```
+<p align="center"><img src="assets/remoteops-session-overview.jpg" alt="RemoteOps: AI + Engineer Shared Remote Session" width="100%" /></p>
 
 ---
 
