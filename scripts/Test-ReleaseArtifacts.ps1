@@ -156,15 +156,17 @@ foreach ($manifestFile in Get-ChildItem -LiteralPath $resolvedArtifactRoot -Recu
     $manifestDirectory = $manifestFile.DirectoryName
     $manifestDocument = Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json
     $filesProperty = if ($manifestDocument -is [array]) { $null } else { $manifestDocument.PSObject.Properties['files'] }
-    $manifestEntries = if ($manifestDocument -is [array]) {
-        @($manifestDocument)
-    }
-    elseif ($null -ne $filesProperty) {
-        @($filesProperty.Value)
-    }
-    else {
-        @()
-    }
+    $manifestEntries = @(
+        if ($manifestDocument -is [array]) {
+            $manifestDocument
+        }
+        elseif ($null -ne $filesProperty) {
+            $filesProperty.Value
+        }
+        elseif ($null -ne (Get-ManifestPropertyValue -Object $manifestDocument -Names @('file', 'File'))) {
+            $manifestDocument
+        }
+    )
     if ($manifestEntries.Count -eq 0) {
         throw "manifest.json 缺少文件条目：$($manifestFile.FullName)"
     }
@@ -285,4 +287,4 @@ if (-not [string]::IsNullOrWhiteSpace($ReferenceMcpExecutable)) {
     }
 }
 
-Write-Host "Release path sanitization passed for $((Get-ChildItem -LiteralPath $resolvedArtifactRoot -Recurse -File).Count) files."
+Write-Host "Release path sanitization passed for $(@(Get-ChildItem -LiteralPath $resolvedArtifactRoot -Recurse -File).Count) files."

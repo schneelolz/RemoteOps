@@ -5961,7 +5961,6 @@ fn command_summary_line_utf16_le(
         return None;
     }
     let units = bytes
-        .as_slice()
         .as_chunks::<2>()
         .0
         .iter()
