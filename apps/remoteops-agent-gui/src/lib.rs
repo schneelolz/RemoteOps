@@ -4031,6 +4031,52 @@ fn diagnostic_identity() -> String {
     )
 }
 
+fn read_appearance<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Appearance>, D::Error> {
+    Appearance::deserialize(d).map(Some)
+}
+#[allow(clippy::ref_option, clippy::trivially_copy_pass_by_ref)] // Serde's field serializer requires a borrowed Option.
+fn write_appearance<S: serde::Serializer>(
+    value: &Option<Appearance>,
+    s: S,
+) -> Result<S::Ok, S::Error> {
+    value.unwrap_or_default().serialize(s)
+}
+fn apply_product_texts(
+    translator: &mut Translator,
+    profile: &ProductProfile,
+    options: &GuiOptions,
+) {
+    let _ = translator.overlay_entries(std::collections::BTreeMap::from([(
+        "app.agent_title".into(),
+        profile.name.clone(),
+    )]));
+    if let Some(entries) = options.texts.get(&translator.language()) {
+        let _ = translator.overlay_entries(entries.clone());
+    }
+}
+#[derive(Clone, Debug, Serialize)]
+pub struct BuildInfo {
+    pub product_id: String,
+    pub product_version: String,
+    pub gui_version: &'static str,
+    pub agent_version: &'static str,
+    pub protocol_version: u16,
+    pub source_commit: &'static str,
+    pub source_dirty: &'static str,
+}
+#[must_use]
+pub fn build_info(profile: &ProductProfile) -> BuildInfo {
+    BuildInfo {
+        product_id: profile.id.clone(),
+        product_version: profile.version.clone(),
+        gui_version: env!("CARGO_PKG_VERSION"),
+        agent_version: remoteops_agent::VERSION,
+        protocol_version: remoteops_protocol::PROTOCOL_VERSION,
+        source_commit: env!("REMOTEOPS_SOURCE_COMMIT"),
+        source_dirty: env!("REMOTEOPS_SOURCE_DIRTY"),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5867,51 +5913,5 @@ mod tests {
                 );
             }
         }
-    }
-}
-
-fn read_appearance<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Appearance>, D::Error> {
-    Appearance::deserialize(d).map(Some)
-}
-#[allow(clippy::ref_option, clippy::trivially_copy_pass_by_ref)] // Serde's field serializer requires a borrowed Option.
-fn write_appearance<S: serde::Serializer>(
-    value: &Option<Appearance>,
-    s: S,
-) -> Result<S::Ok, S::Error> {
-    value.unwrap_or_default().serialize(s)
-}
-fn apply_product_texts(
-    translator: &mut Translator,
-    profile: &ProductProfile,
-    options: &GuiOptions,
-) {
-    let _ = translator.overlay_entries(std::collections::BTreeMap::from([(
-        "app.agent_title".into(),
-        profile.name.clone(),
-    )]));
-    if let Some(entries) = options.texts.get(&translator.language()) {
-        let _ = translator.overlay_entries(entries.clone());
-    }
-}
-#[derive(Clone, Debug, Serialize)]
-pub struct BuildInfo {
-    pub product_id: String,
-    pub product_version: String,
-    pub gui_version: &'static str,
-    pub agent_version: &'static str,
-    pub protocol_version: u16,
-    pub source_commit: &'static str,
-    pub source_dirty: &'static str,
-}
-#[must_use]
-pub fn build_info(profile: &ProductProfile) -> BuildInfo {
-    BuildInfo {
-        product_id: profile.id.clone(),
-        product_version: profile.version.clone(),
-        gui_version: env!("CARGO_PKG_VERSION"),
-        agent_version: remoteops_agent::VERSION,
-        protocol_version: remoteops_protocol::PROTOCOL_VERSION,
-        source_commit: env!("REMOTEOPS_SOURCE_COMMIT"),
-        source_dirty: env!("REMOTEOPS_SOURCE_DIRTY"),
     }
 }
