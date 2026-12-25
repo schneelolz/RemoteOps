@@ -1,5 +1,12 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onBeforeUnmount, watch, ref } from "vue";
+import {
+  computed,
+  nextTick,
+  onMounted,
+  onBeforeUnmount,
+  watch,
+  ref,
+} from "vue";
 import { useRoute, RouterLink, RouterView } from "vue-router";
 import { router } from "./router";
 import { version as frontendVersion } from "../package.json";
@@ -21,6 +28,13 @@ import {
   Server,
 } from "@lucide/vue";
 import * as c from "./services/operations";
+import {
+  LOCALE_OPTIONS,
+  applyDocumentLocale,
+  locale,
+  setLocale,
+  t,
+} from "./i18n";
 import LoginView from "./views/LoginView.vue";
 import ActionDialogs from "./components/ActionDialogs.vue";
 import DetailDrawer from "./components/DetailDrawer.vue";
@@ -29,26 +43,30 @@ import RemoteOpsMark from "./components/RemoteOpsMark.vue";
 const route = useRoute(),
   ready = ref(false);
 
-const menus = [
-  ["overview", "系统概览"],
-  ["sessions", "会话管理"],
-  ["agents", "Agent 节点"],
-  ["mcp", "MCP 客户端接入"],
-  ["human", "人工运维端接入"],
-  ["tools", "工具中心"],
-  ["global-guide", "全局指引"],
-  ["release-catalog", "版本公告"],
-  ["tcp-forward", "TCP 转发策略"],
-  ["identity", "Relay 身份凭据"],
-  ["settings", "安全设置"],
-  ["audit", "审计日志"],
+const menuKeys = [
+  "overview",
+  "sessions",
+  "agents",
+  "mcp",
+  "human",
+  "tools",
+  "global-guide",
+  "release-catalog",
+  "tcp-forward",
+  "identity",
+  "settings",
+  "audit",
 ] as const;
 
-const sectionHeaders: Record<number, string> = {
-  0: "运维监控",
-  3: "能力与策略",
-  9: "系统与安全",
-};
+const menus = computed(() =>
+  menuKeys.map((key) => [key, t(`app.menus.${key}`)] as const),
+);
+
+const sectionHeaders = computed<Record<number, string>>(() => ({
+  0: t("app.sections.monitoring"),
+  3: t("app.sections.capabilities"),
+  9: t("app.sections.security"),
+}));
 
 const icons = [
   LayoutDashboard,
@@ -89,20 +107,21 @@ watch(
 router.beforeEach((to, from) => {
   if (to.fullPath === from.fullPath) return true;
   if (c.state.toolCenter.busy || c.state.shutdownBusy) {
-    c.showToast("操作进行中，请等待结果后切换页面", "info");
+    c.showToast(t("app.busySwitchToast"), "info");
     return false;
   }
   if (
     (c.state.toolCenter.guideDraft !== null ||
       (c.state.toolCenter.draft && c.state.activeModal === "toolCenterEdit") ||
       c.state.unsavedViews.size > 0) &&
-    !confirm("有未保存的修改，确定离开？")
+    !confirm(t("app.unsavedLeaveConfirm"))
   )
     return false;
   c.state.unsavedViews.clear();
   return true;
 });
 onMounted(async () => {
+  applyDocumentLocale();
   c.applyTheme();
   c.restoreVisibleColumns();
   await c.restoreSession();
@@ -130,7 +149,7 @@ onBeforeUnmount(() => {
     <div class="brand-badge brand-badge-lg brand-badge-mark" aria-hidden="true">
       <RemoteOpsMark :size="56" />
     </div>
-    <p class="app-boot-text">正在连接 RemoteOps Relay 管理服务…</p>
+    <p class="app-boot-text">{{ t("app.bootConnecting") }}</p>
   </div>
   <LoginView v-else-if="!c.state.isLoggedIn" />
   <template v-else>
@@ -143,10 +162,10 @@ onBeforeUnmount(() => {
           <div class="brand-title">
             Remote<span class="brand-title-accent">Ops</span>
           </div>
-          <div class="brand-sub">Relay 管理控制台</div>
+          <div class="brand-sub">{{ t("app.brandSub") }}</div>
         </div>
       </header>
-      <nav class="sidebar-nav" aria-label="管理导航">
+      <nav class="sidebar-nav" :aria-label="t('app.navAriaLabel')">
         <template v-for="(menu, i) in menus" :key="menu[0]">
           <div v-if="sectionHeaders[i]" class="nav-section-title">
             {{ sectionHeaders[i] }}
@@ -191,11 +210,20 @@ onBeforeUnmount(() => {
             :class="c.state.api.connected ? 'badge-online' : 'badge-danger'"
           >
             <span class="badge-dot" aria-hidden="true"></span>
-            {{ c.state.api.connected ? "Relay 运行正常" : "连接异常" }}
+            {{
+              c.state.api.connected
+                ? t("app.statusOnline")
+                : t("app.statusError")
+            }}
           </span>
         </div>
         <p class="sidebar-version">
-          后端 {{ c.relayInfo.version }} · 前端 {{ frontendVersion }}
+          {{
+            t("app.versionLine", {
+              backend: c.relayInfo.version,
+              frontend: frontendVersion,
+            })
+          }}
         </p>
       </footer>
     </aside>
@@ -231,19 +259,42 @@ onBeforeUnmount(() => {
               :class="{ 'icon-spin': c.state.api.loading }"
               aria-hidden="true"
             />
-            <span>{{ c.state.api.loading ? "刷新中…" : "刷新" }}</span>
+            <span>{{
+              c.state.api.loading ? t("app.refreshing") : t("app.refresh")
+            }}</span>
           </button>
+          <div
+            class="locale-switch"
+            role="group"
+            :aria-label="t('locale.switchAriaLabel')"
+          >
+            <button
+              v-for="opt in LOCALE_OPTIONS"
+              :key="opt.code"
+              type="button"
+              class="locale-switch-btn"
+              :class="{ active: locale === opt.code }"
+              :aria-pressed="locale === opt.code"
+              :lang="opt.code"
+              @click="setLocale(opt.code)"
+            >
+              {{ opt.label }}
+            </button>
+          </div>
           <select
             class="select theme-select"
-            aria-label="界面主题"
+            :aria-label="t('app.themeAriaLabel')"
             :value="c.state.theme"
             @change="c.setTheme(($event.target as HTMLSelectElement).value)"
           >
-            <option value="system">跟随系统</option>
-            <option value="light">亮色主题</option>
-            <option value="dark">暗色主题</option>
+            <option value="system">{{ t("app.themeSystem") }}</option>
+            <option value="light">{{ t("app.themeLight") }}</option>
+            <option value="dark">{{ t("app.themeDark") }}</option>
           </select>
-          <div class="admin-pill" :title="'当前管理员：' + c.state.adminUser">
+          <div
+            class="admin-pill"
+            :title="t('app.currentAdminTitle', { user: c.state.adminUser })"
+          >
             <span class="avatar" aria-hidden="true">{{
               (c.state.adminUser || "A").slice(0, 1).toUpperCase()
             }}</span>
@@ -251,11 +302,11 @@ onBeforeUnmount(() => {
           </div>
           <button
             class="btn btn-ghost btn-sm"
-            title="退出登录"
+            :title="t('app.logoutTitle')"
             @click="c.logout()"
           >
             <LogOut :size="15" aria-hidden="true" />
-            <span>退出</span>
+            <span>{{ t("app.logout") }}</span>
           </button>
         </div>
       </header>
@@ -265,7 +316,7 @@ onBeforeUnmount(() => {
           class="mcp-error content-banner"
           role="alert"
         >
-          <span>管理服务读取失败，请检查网络连接后刷新重试。</span>
+          <span>{{ t("app.apiReadErrorBanner") }}</span>
         </div>
         <RouterView />
       </main>

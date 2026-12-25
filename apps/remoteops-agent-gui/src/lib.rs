@@ -104,6 +104,7 @@ fn save_config_for_product(
     profile: &ProductProfile,
     path: &Path,
     explicit_config: bool,
+    translator: &Translator,
 ) -> anyhow::Result<PathBuf> {
     let portable = if profile.legacy_remoteops_paths {
         remoteops_agent::default_agent_config_path()
@@ -117,8 +118,14 @@ fn save_config_for_product(
         .map_err(|error| {
             if existing_portable {
                 anyhow::anyhow!(
-                    "便携配置文件 {} 已存在且无法写入（可能为只读或缺少写权限）；已拒绝回退写入用户目录以免下次启动被便携配置遮蔽：{error:#}",
-                    path.display()
+                    "{}",
+                    translator.text_with(
+                        "agent.error.portable_readonly",
+                        &[
+                            ("path", &path.display().to_string()),
+                            ("error", &format!("{error:#}")),
+                        ],
+                    )
                 )
             } else {
                 error
@@ -209,7 +216,7 @@ fn stabilize_copy_button_style(style: &mut egui::Style) {
 
 /// 被控端 GUI 的可选调试参数；正式使用时无需传参。
 #[derive(Debug, Parser)]
-#[command(version, about = "RemoteOps Windows 现场被控端 GUI")]
+#[command(version, about = "RemoteOps Windows Field Agent GUI")]
 struct Args {
     /// Agent JSON 配置文件；默认读取用户本地 `RemoteOps` 目录。
     #[arg(long, env = "REMOTEOPS_AGENT_CONFIG")]
@@ -286,10 +293,11 @@ impl Args {
         I: IntoIterator<Item = T>,
         T: Into<std::ffi::OsString> + Clone,
     {
+        let help_translator = Translator::new(Language::detect_system());
         let mut command = Self::command()
             .name(profile.id.clone())
             .about(profile.name.clone())
-            .after_help("--gen-key 生成 GUID；--key GUID / --key-file PATH 启动测试模式");
+            .after_help(help_translator.text("agent.cli.help_test_key"));
         if !profile.version.is_empty() {
             command = command.version(profile.version.clone());
         }
@@ -815,11 +823,12 @@ impl RemoteOpsAgentApp {
                 app.control_ui.config = Some(config.clone());
                 app.permission_control = AgentPermissionControl::from_config(&config);
                 if startup_demo {
-                    app.worker = Some(spawn_demo(
-                        app.event_sender.clone(),
+                    app.worker = spawn_demo(
+                        &app.event_sender,
                         config,
                         app.shutdown.subscribe(),
-                    ));
+                        app.ui_language.clone(),
+                    );
                 } else {
                     app.begin_connect(config);
                 }
@@ -844,22 +853,23 @@ impl RemoteOpsAgentApp {
             self.start_live(config);
             return;
         }
-        self.trust_worker = Some(spawn_trust_bootstrap(self.trust_sender.clone(), config));
+        self.trust_worker =
+            spawn_trust_bootstrap(&self.trust_sender, config, self.translator.language());
     }
 
     /// 启动真实 Agent 运行时。
     fn start_live(&mut self, config: AgentConfig) {
         self.control_ui.config = Some(config.clone());
         self.permission_control = AgentPermissionControl::from_config(&config);
-        self.worker = Some(spawn_live(
-            self.event_sender.clone(),
+        self.worker = spawn_live(
+            &self.event_sender,
             config,
             self.shutdown.subscribe(),
             self.permission_control.clone(),
             self.profile.clone(),
             self.ui_language.clone(),
             self.test_key_fingerprint.clone(),
-        ));
+        );
     }
 
     /// 处理 TLS 预检线程返回的状态。
@@ -909,11 +919,9 @@ impl RemoteOpsAgentApp {
         if dropped > self.reported_dropped {
             let count = dropped - self.reported_dropped;
             self.reported_dropped = dropped;
-            let message = if self.translator.language() == Language::ZhCn {
-                format!("[中间显示记录已省略 {count} 条；任务状态继续保留]")
-            } else {
-                format!("[{count} intermediate display records omitted; task state retained]")
-            };
+            let message = self
+                .translator
+                .text_with("agent.log.omitted", &[("count", &count.to_string())]);
             self.apply_event(AgentEvent::OperationLog(AgentOperationLog {
                 repetition: None,
                 request_id: None,
@@ -1145,14 +1153,9 @@ impl RemoteOpsAgentApp {
     }
 
     /// 资源清理期间保持明确的双语退出状态。
-    fn shutdown_label(&self) -> Option<&'static str> {
-        (*self.shutdown.borrow() && !self.allow_close).then(|| {
-            localized_label(
-                self.translator.language(),
-                "正在停止并清理临时资源…",
-                "Stopping and cleaning temporary resources…",
-            )
-        })
+    fn shutdown_label(&self) -> Option<String> {
+        (*self.shutdown.borrow() && !self.allow_close)
+            .then(|| self.translator.text("agent.shutdown.cleaning"))
     }
 
     /// 切换界面语言，并重新应用可选外部语言包。
@@ -1193,6 +1196,7 @@ impl RemoteOpsAgentApp {
             &self.profile,
             &setup.config_path,
             setup.explicit_config,
+            &self.translator,
         );
         match save_result {
             Ok(path) => {
@@ -1278,7 +1282,7 @@ impl RemoteOpsAgentApp {
                 if let Some(error) = &setup.error {
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new(setup_error_message(error))
+                        RichText::new(setup_error_message(error, &self.translator))
                             .color(colors.danger)
                             .size(13.0),
                     );
@@ -1286,15 +1290,15 @@ impl RemoteOpsAgentApp {
                 ui.add_space(22.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     save_clicked = ui
-                        .add_sized(
-                            [150.0, 38.0],
+                        .add(
                             egui::Button::new(
                                 RichText::new(self.translator.text("agent.setup.save_connect"))
                                     .strong()
                                     .color(Color32::WHITE),
                             )
                             .fill(colors.accent)
-                            .corner_radius(8.0),
+                            .corner_radius(8.0)
+                            .min_size(Vec2::new(164.0, 38.0)),
                         )
                         .clicked();
                 });
@@ -1315,32 +1319,56 @@ impl RemoteOpsAgentApp {
             .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
             .collapsible(false)
             .resizable(false)
-            .default_width(560.0)
+            .default_width(452.0)
+            .max_width(460.0)
+            .max_height(335.0)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new(self.translator.text("agent.certificate.warning"))
-                        .color(colors.danger)
-                        .strong(),
-                );
+                egui::ScrollArea::vertical()
+                    .id_salt("agent-certificate-confirmation-scroll")
+                    .max_height(210.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(self.translator.text("agent.certificate.warning"))
+                                    .color(colors.danger)
+                                    .strong(),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::Label::new(self.translator.text_with(
+                                "agent.certificate.relay",
+                                &[("relay", &confirmation.config.relay)],
+                            ))
+                            .wrap(),
+                        );
+                        ui.label(self.translator.text("agent.certificate.fingerprint"));
+                        ui.add(
+                            egui::Label::new(RichText::new(&confirmation.fingerprint).monospace())
+                                .wrap(),
+                        );
+                        ui.add_space(6.0);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&confirmation.reason)
+                                    .color(colors.secondary)
+                                    .size(12.0),
+                            )
+                            .wrap(),
+                        );
+                        if let Some(error) = &confirmation.save_error {
+                            ui.add_space(6.0);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(error).color(colors.danger).size(12.0),
+                                )
+                                .wrap(),
+                            );
+                        }
+                    });
                 ui.add_space(10.0);
-                ui.label(self.translator.text_with(
-                    "agent.certificate.relay",
-                    &[("relay", &confirmation.config.relay)],
-                ));
-                ui.label(self.translator.text("agent.certificate.fingerprint"));
-                ui.monospace(&confirmation.fingerprint);
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new(&confirmation.reason)
-                        .color(colors.secondary)
-                        .size(12.0),
-                );
-                if let Some(error) = &confirmation.save_error {
-                    ui.add_space(8.0);
-                    ui.label(RichText::new(error).color(colors.danger).size(12.0));
-                }
-                ui.add_space(16.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     if ui
                         .button(self.translator.text("agent.certificate.cancel"))
                         .clicked()
@@ -1386,6 +1414,7 @@ impl RemoteOpsAgentApp {
                     &self.profile,
                     &self.config_path,
                     self.explicit_config,
+                    &self.translator,
                 ) {
                     Ok(path) => {
                         self.config_path = path;
@@ -1569,7 +1598,7 @@ impl RemoteOpsAgentApp {
 
     fn connection_heading(&self) -> String {
         if let Some(label) = self.shutdown_label() {
-            return label.to_owned();
+            return label;
         }
         let key = match self.status {
             UiStatus::Starting => "status.starting",
@@ -1585,7 +1614,7 @@ impl RemoteOpsAgentApp {
     /// 返回当前操作状态摘要；连接不可用时优先显示生命周期状态。
     fn operation_status_label(&self) -> String {
         if let Some(label) = self.shutdown_label() {
-            return label.to_owned();
+            return label;
         }
         let key = match self.status {
             UiStatus::Starting => "status.starting",
@@ -1939,50 +1968,49 @@ impl RemoteOpsAgentApp {
         if !self.resource_settings.open {
             return;
         }
-        let zh = self.translator.language() == Language::ZhCn;
-        let label = |cn, en| if zh { cn } else { en };
         let mut save = false;
         let mut open = self.resource_settings.open;
-        egui::Window::new(label("资源工具来源", "Resource tool sources"))
+        egui::Window::new(self.translator.text("agent.resources.title"))
             .id(egui::Id::new("resource-tool-settings"))
             .open(&mut open)
             .collapsible(false)
             .resizable(false)
             .default_width(440.0)
+            .max_width(452.0)
+            .max_height(335.0)
             .show(ctx, |ui| {
-                ui.label(label(
-                    "清单地址（留空关闭）",
-                    "Index URL (empty disables tools)",
-                ));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.resource_settings.index_url)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.weak("https://example.com/remoteops/v1/index.json");
-                ui.add_space(8.0);
-                ui.label(label(
-                    "允许下载的 HTTPS 来源（每行一个）",
-                    "Allowed HTTPS origins (one per line)",
-                ));
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.resource_settings.allowed_origins)
-                        .desired_rows(4)
-                        .desired_width(f32::INFINITY),
-                );
-                ui.weak(label(
-                    "例如 https://example.com，不含路径；每次跳转都会检查。",
-                    "Example: https://example.com, without a path; every redirect is checked.",
-                ));
-                ui.label(label(
-                    "仅信任你认可的资源发布者。保存后重启 Agent 生效。",
-                    "Trust only publishers you recognize. Restart Agent after saving.",
-                ));
-                if let Some(error) = &self.resource_settings.error {
-                    ui.colored_label(Palette::current(ctx).danger, error);
-                }
+                egui::ScrollArea::vertical()
+                    .id_salt("resource-tool-settings-scroll")
+                    .max_height(245.0)
+                    .show(ui, |ui| {
+                        ui.label(self.translator.text("agent.resources.index_url"));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.resource_settings.index_url)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.weak("https://example.com/remoteops/v1/index.json");
+                        ui.add_space(8.0);
+                        ui.label(self.translator.text("agent.resources.allowed_origins"));
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.resource_settings.allowed_origins)
+                                .desired_rows(4)
+                                .desired_width(f32::INFINITY),
+                        );
+                        ui.weak(self.translator.text("agent.resources.allowed_origins_hint"));
+                        ui.label(self.translator.text("agent.resources.trust_notice"));
+                        if let Some(error) = &self.resource_settings.error {
+                            ui.colored_label(Palette::current(ctx).danger, error);
+                        }
+                    });
+                ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    save = ui.button(label("保存", "Save")).clicked();
-                    if ui.button(label("取消", "Cancel")).clicked() {
+                    save = ui
+                        .button(self.translator.text("agent.resources.save"))
+                        .clicked();
+                    if ui
+                        .button(self.translator.text("agent.resources.cancel"))
+                        .clicked()
+                    {
                         self.resource_settings.open = false;
                     }
                 });
@@ -2054,7 +2082,7 @@ impl RemoteOpsAgentApp {
                 ui,
                 icons::SHIELD_CHECK,
                 &self.translator.text("agent.advanced.elevation"),
-                elevation_label(self.elevated, self.translator.language()),
+                elevation_label(self.elevated, &self.translator),
             );
             let transfer_root = self.transfer_root.as_ref().map_or_else(
                 || self.translator.text("agent.advanced.not_initialized"),
@@ -2175,7 +2203,8 @@ impl RemoteOpsAgentApp {
         let scale = ui.available_width() / 544.0;
         let colors = Palette::current(ui.ctx());
         ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 12.0;
+            ui.spacing_mut().item_spacing.x = 8.0 * scale;
+            ui.spacing_mut().button_padding = Vec2::new(10.0 * scale, 7.0 * scale);
             let button = |icon: &str, label: String| {
                 egui::Button::new(
                     RichText::new(format!("{icon}  {label}"))
@@ -2231,7 +2260,7 @@ impl RemoteOpsAgentApp {
                         .fill(colors.danger_surface)
                         .stroke(Stroke::new(1.0, colors.danger))
                         .corner_radius(6.0)
-                        .min_size(Vec2::new(136.0 * scale, 44.0 * scale)),
+                        .min_size(Vec2::new(124.0 * scale, 44.0 * scale)),
                     )
                     .clicked()
                 {
@@ -2260,7 +2289,7 @@ impl RemoteOpsAgentApp {
                 .circle_filled(dot.center(), 6.0 * scale, status_color);
             ui.add_space(6.0 * scale);
             ui.vertical(|ui| {
-                ui.set_max_width(390.0 * scale);
+                ui.set_max_width(400.0 * scale);
                 ui.label(
                     RichText::new(self.connection_heading())
                         .font(FontId::new(
@@ -2378,11 +2407,7 @@ impl RemoteOpsAgentApp {
             }
             ui.separator();
             if ui
-                .button(if self.translator.language() == Language::ZhCn {
-                    "资源工具来源"
-                } else {
-                    "Resource tool sources"
-                })
+                .button(self.translator.text("agent.preferences.resource_sources"))
                 .clicked()
             {
                 let resource = self
@@ -2402,9 +2427,13 @@ impl RemoteOpsAgentApp {
             if let Some(latest) = &self.latest_update {
                 ui.colored_label(
                     egui::Color32::from_rgb(217, 119, 6),
-                    format!(
-                        "{} v{} · 可更新至 v{latest}",
-                        self.profile.name, self.profile.version
+                    self.translator.text_with(
+                        "agent.preferences.update_available",
+                        &[
+                            ("name", &self.profile.name),
+                            ("version", &self.profile.version),
+                            ("latest", latest),
+                        ],
                     ),
                 );
             } else {
@@ -2455,6 +2484,7 @@ impl RemoteOpsAgentApp {
             &self.profile,
             &self.config_path,
             self.explicit_config,
+            &self.translator,
         ) {
             Ok(path) => {
                 self.config_path = path;
@@ -2487,7 +2517,7 @@ impl RemoteOpsAgentApp {
             ui.set_width(380.0);
             ui.heading(self.translator.text("control.title"));
             egui::ScrollArea::vertical()
-                .max_height(260.0)
+                .max_height(230.0)
                 .show(ui, |ui| {
                     ui.label(
                         self.controller_control_mode_label()
@@ -2501,7 +2531,7 @@ impl RemoteOpsAgentApp {
                         )
                     }) && self.control_ui.pending.is_none();
                     ui.add_enabled_ui(enabled, |ui| {
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if ui
                                 .button(self.translator.text("status.step_by_step"))
                                 .clicked()
@@ -2529,7 +2559,7 @@ impl RemoteOpsAgentApp {
                     ui.separator();
                     ui.label(self.translator.text("control.default"));
                     let full = self.permission_control.default_full_control();
-                    ui.horizontal(|ui| {
+                    ui.horizontal_wrapped(|ui| {
                         if ui
                             .selectable_label(!full, self.translator.text("status.step_by_step"))
                             .clicked()
@@ -2593,13 +2623,26 @@ impl RemoteOpsAgentApp {
                     }),
             );
         let response = modal.show(ctx, |ui| {
-            let key_prefix = if self.active_connections > 0 {
-                "agent.stop"
-            } else {
-                "agent.exit"
-            };
-            ui.set_min_width(380.0);
-            ui.set_max_width(400.0);
+            let (title_key, subtitle_key, message_key, confirm_key, cancel_key) =
+                if self.active_connections > 0 {
+                    (
+                        "agent.stop.title",
+                        "agent.stop.subtitle",
+                        "agent.stop.message",
+                        "agent.stop.confirm",
+                        "agent.stop.cancel",
+                    )
+                } else {
+                    (
+                        "agent.exit.title",
+                        "agent.exit.subtitle",
+                        "agent.exit.message",
+                        "agent.exit.confirm",
+                        "agent.exit.cancel",
+                    )
+                };
+            ui.set_min_width(390.0);
+            ui.set_max_width(420.0);
             ui.horizontal(|ui| {
                 ui.add_sized(
                     [46.0, 46.0],
@@ -2612,14 +2655,14 @@ impl RemoteOpsAgentApp {
                 ui.add_space(12.0);
                 ui.vertical(|ui| {
                     ui.label(
-                        RichText::new(self.translator.text(&format!("{key_prefix}.title")))
+                        RichText::new(self.translator.text(title_key))
                             .size(20.0)
                             .strong()
                             .color(colors.text),
                     );
                     ui.add_space(3.0);
                     ui.label(
-                        RichText::new(self.translator.text(&format!("{key_prefix}.subtitle")))
+                        RichText::new(self.translator.text(subtitle_key))
                             .size(13.0)
                             .color(colors.secondary),
                     );
@@ -2632,24 +2675,27 @@ impl RemoteOpsAgentApp {
                 .corner_radius(10.0)
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(ui, |ui| {
-                    ui.label(
-                        RichText::new(self.translator.text(&format!("{key_prefix}.message")))
-                            .size(14.0)
-                            .color(colors.text),
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(self.translator.text(message_key))
+                                .size(14.0)
+                                .color(colors.text),
+                        )
+                        .wrap(),
                     );
                 });
             ui.add_space(18.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
-                    .add_sized(
-                        [128.0, 40.0],
+                    .add(
                         egui::Button::new(
-                            RichText::new(self.translator.text(&format!("{key_prefix}.confirm")))
+                            RichText::new(self.translator.text(confirm_key))
                                 .color(Color32::WHITE)
                                 .strong(),
                         )
                         .fill(Color32::from_rgb(195, 32, 55))
-                        .corner_radius(8.0),
+                        .corner_radius(8.0)
+                        .min_size(Vec2::new(148.0, 40.0)),
                     )
                     .clicked()
                 {
@@ -2657,16 +2703,16 @@ impl RemoteOpsAgentApp {
                 }
                 ui.add_space(8.0);
                 if ui
-                    .add_sized(
-                        [136.0, 40.0],
+                    .add(
                         egui::Button::new(
-                            RichText::new(self.translator.text("agent.stop.cancel"))
+                            RichText::new(self.translator.text(cancel_key))
                                 .color(colors.text)
                                 .strong(),
                         )
                         .fill(colors.surface)
                         .stroke(Stroke::new(1.0, colors.border))
-                        .corner_radius(8.0),
+                        .corner_radius(8.0)
+                        .min_size(Vec2::new(172.0, 40.0)),
                     )
                     .clicked()
                 {
@@ -2681,9 +2727,11 @@ impl RemoteOpsAgentApp {
 }
 
 /// 把首次配置错误整理为适合紧凑界面展示的单行提示。
-fn setup_error_message(error: &str) -> String {
-    if error.contains("Agent 配置文件不存在：") {
-        return "Agent 配置文件不存在，请确认上方路径后重试。".to_owned();
+fn setup_error_message(error: &str, translator: &Translator) -> String {
+    if error.contains("Agent 配置文件不存在：")
+        || error.contains("Agent configuration file does not exist")
+    {
+        return translator.text("agent.setup.missing_config");
     }
     error.split_whitespace().collect::<Vec<_>>().join(" ")
 }
@@ -2720,21 +2768,20 @@ fn target_ui_language(language: Language) -> remoteops_domain::TargetUiLanguage 
     }
 }
 
-fn localized_label(language: Language, zh_cn: &'static str, en_us: &'static str) -> &'static str {
+fn language_from_target_ui(language: Option<remoteops_domain::TargetUiLanguage>) -> Language {
     match language {
-        Language::ZhCn => zh_cn,
-        Language::EnUs => en_us,
+        Some(remoteops_domain::TargetUiLanguage::EnUs) => Language::EnUs,
+        Some(remoteops_domain::TargetUiLanguage::ZhCn) | None => Language::ZhCn,
     }
 }
 
 /// 返回进程提升状态的界面文本。
-fn elevation_label(elevated: Option<bool>, language: Language) -> String {
-    match elevated {
-        Some(true) => localized_label(language, "已提升", "Elevated"),
-        Some(false) => localized_label(language, "未提升", "Not elevated"),
-        None => localized_label(language, "未知", "Unknown"),
-    }
-    .to_owned()
+fn elevation_label(elevated: Option<bool>, translator: &Translator) -> String {
+    translator.text(match elevated {
+        Some(true) => "agent.elevation.elevated",
+        Some(false) => "agent.elevation.not_elevated",
+        None => "agent.elevation.unknown",
+    })
 }
 
 /// 检测当前 GUI 进程是否已提升权限，并避免创建可见控制台窗口。
@@ -2930,10 +2977,12 @@ impl Drop for RemoteOpsAgentApp {
 
 /// 在发送任何 `RemoteOps` 凭据前检查系统信任链或固定证书指纹。
 fn spawn_trust_bootstrap(
-    sender: Sender<TrustBootstrapEvent>,
+    sender: &Sender<TrustBootstrapEvent>,
     config: AgentConfig,
-) -> JoinHandle<()> {
-    std::thread::Builder::new()
+    language: Language,
+) -> Option<JoinHandle<()>> {
+    let thread_sender = sender.clone();
+    match std::thread::Builder::new()
         .name("remoteops-agent-tls-bootstrap".to_owned())
         .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2990,26 +3039,37 @@ fn spawn_trust_bootstrap(
                         }
                     }
                 }),
-                Err(error) => {
-                    TrustBootstrapEvent::Failed(format!("无法创建 TLS 预检运行时：{error}"))
-                }
+                Err(error) => TrustBootstrapEvent::Failed(
+                    Translator::new(language)
+                        .text_with("agent.error.tls_runtime", &[("error", &error.to_string())]),
+                ),
             };
-            let _ = sender.send(event);
-        })
-        .expect("应能启动 TLS 预检线程")
+            let _ = thread_sender.send(event);
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            let _ = sender.send(TrustBootstrapEvent::Failed(
+                Translator::new(language)
+                    .text_with("agent.error.tls_thread", &[("error", &error.to_string())]),
+            ));
+            None
+        }
+    }
 }
 
 /// 启动真实 Agent 后台线程。
 fn spawn_live(
-    event_sender: AgentEventSender,
+    event_sender: &AgentEventSender,
     config: AgentConfig,
     shutdown_receiver: watch::Receiver<bool>,
     permission_control: AgentPermissionControl,
     profile: ProductProfile,
     ui_language: remoteops_agent::AgentUiLanguage,
     test_key_fingerprint: Option<String>,
-) -> JoinHandle<()> {
-    std::thread::Builder::new()
+) -> Option<JoinHandle<()>> {
+    let thread_sender = event_sender.clone();
+    let fallback_language = language_from_target_ui(ui_language.get());
+    match std::thread::Builder::new()
         .name("remoteops-agent-runtime".to_owned())
         .spawn(move || {
             initialize_tracing();
@@ -3018,26 +3078,41 @@ fn spawn_live(
                 .worker_threads(2)
                 .thread_name("remoteops-agent-worker")
                 .build();
+            let runtime_language = language_from_target_ui(ui_language.get());
             let mut options =
                 AgentRuntimeOptions::interactive(profile).with_ui_language(ui_language);
             options.test_key_fingerprint = test_key_fingerprint;
             let result = match runtime {
                 Ok(runtime) => runtime.block_on(run_agent_with_bounded_scoped_options(
                     config,
-                    event_sender.clone(),
+                    thread_sender.clone(),
                     shutdown_receiver,
                     permission_control,
                     options,
                 )),
-                Err(error) => Err(anyhow::Error::new(error).context("无法创建 Agent 异步运行时")),
+                Err(error) => Err(anyhow::anyhow!(
+                    "{}",
+                    Translator::new(runtime_language)
+                        .text_with("agent.error.runtime", &[("error", &error.to_string())])
+                )),
             };
             if let Err(error) = result {
-                event_sender.send(AgentEvent::Failed {
+                thread_sender.send(AgentEvent::Failed {
                     message: error.to_string(),
                 });
             }
-        })
-        .expect("应能启动 Agent 后台线程")
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            event_sender.send(AgentEvent::Failed {
+                message: Translator::new(fallback_language).text_with(
+                    "agent.error.worker_thread",
+                    &[("error", &error.to_string())],
+                ),
+            });
+            None
+        }
+    }
 }
 
 /// 演示使用与真实连接相同的绑定状态驱动权限展示。
@@ -3066,14 +3141,17 @@ fn demo_controller_binding() -> AgentControllerBinding {
 
 /// 启动不连接网络的视觉验收后台。
 fn spawn_demo(
-    event_sender: AgentEventSender,
+    event_sender: &AgentEventSender,
     config: AgentConfig,
     shutdown_receiver: watch::Receiver<bool>,
-) -> JoinHandle<()> {
-    std::thread::Builder::new()
+    ui_language: remoteops_agent::AgentUiLanguage,
+) -> Option<JoinHandle<()>> {
+    let thread_sender = event_sender.clone();
+    let fallback_language = language_from_target_ui(ui_language.get());
+    match std::thread::Builder::new()
         .name("remoteops-agent-demo".to_owned())
         .spawn(move || {
-            event_sender.send(AgentEvent::Started {
+            thread_sender.send(AgentEvent::Started {
                 agent_instance_id: AgentInstanceId::new(),
                 relay: config.relay,
                 transfer_root: config.transfer_root,
@@ -3091,15 +3169,15 @@ fn spawn_demo(
                 .unwrap_or(2)
                 .min(120);
             std::thread::sleep(Duration::from_secs(loading_seconds));
-            event_sender.send(AgentEvent::Connected {
+            thread_sender.send(AgentEvent::Connected {
                 latest_update: None,
                 pairing_code: "482-915-307".to_owned(),
                 lease_expires_at: Utc::now() + chrono::Duration::minutes(10),
             });
-            event_sender.send(AgentEvent::ControllerCountChanged {
+            thread_sender.send(AgentEvent::ControllerCountChanged {
                 active_connections: 1,
             });
-            event_sender.send(AgentEvent::ControllerBindingsChanged {
+            thread_sender.send(AgentEvent::ControllerBindingsChanged {
                 bindings: vec![demo_controller_binding()],
             });
             // 保留空闲时间，并循环演示执行、成功与失败，便于观察固定布局。
@@ -3109,23 +3187,25 @@ fn spawn_demo(
                     break;
                 }
                 let request_id = RequestId::new();
-                event_sender.send(AgentEvent::OperationStateChanged {
+                let translator = Translator::new(language_from_target_ui(ui_language.get()));
+                thread_sender.send(AgentEvent::OperationStateChanged {
                     request_id,
                     state: AgentOperationState::Running,
                 });
-                event_sender.send(AgentEvent::OperationLog(AgentOperationLog {
+                thread_sender.send(AgentEvent::OperationLog(AgentOperationLog {
                     repetition: None,
                     request_id: Some(request_id),
                     occurred_at: Utc::now(),
                     level: AgentLogLevel::Running,
-                    message: "模拟操作开始：检查设备环境".to_owned(),
+                    message: translator.text("agent.demo.op_started"),
                 }));
                 std::thread::sleep(Duration::from_secs(4));
                 if *shutdown_receiver.borrow() {
                     break;
                 }
                 let failed = index % 3 == 2;
-                event_sender.send(AgentEvent::OperationLog(AgentOperationLog {
+                let translator = Translator::new(language_from_target_ui(ui_language.get()));
+                thread_sender.send(AgentEvent::OperationLog(AgentOperationLog {
                     repetition: None,
                     request_id: Some(request_id),
                     occurred_at: Utc::now(),
@@ -3134,13 +3214,13 @@ fn spawn_demo(
                     } else {
                         AgentLogLevel::Success
                     },
-                    message: if failed {
-                        "模拟操作失败：设备未响应（仅演示）".to_owned()
+                    message: translator.text(if failed {
+                        "agent.demo.op_failed"
                     } else {
-                        "模拟操作完成：设备环境检查通过".to_owned()
-                    },
+                        "agent.demo.op_succeeded"
+                    }),
                 }));
-                event_sender.send(AgentEvent::OperationStateChanged {
+                thread_sender.send(AgentEvent::OperationStateChanged {
                     request_id,
                     state: if failed {
                         AgentOperationState::Failed
@@ -3150,8 +3230,16 @@ fn spawn_demo(
                 });
                 std::thread::sleep(Duration::from_secs(6));
             }
-        })
-        .expect("应能启动 Agent 演示线程")
+        }) {
+        Ok(handle) => Some(handle),
+        Err(error) => {
+            event_sender.send(AgentEvent::Failed {
+                message: Translator::new(fallback_language)
+                    .text_with("agent.error.demo_thread", &[("error", &error.to_string())]),
+            });
+            None
+        }
+    }
 }
 
 /// 配置中文和 Phosphor 图标字体。
@@ -3392,14 +3480,26 @@ fn show_native_startup_error(
     renderer: eframe::Renderer,
     error: &eframe::Error,
     diagnostics: &StartupDiagnostics,
+    language: Language,
 ) {
+    let translator = Translator::new(language);
     let log_path = diagnostics.path.as_ref().map_or_else(
-        || "未能创建诊断日志".to_owned(),
+        || translator.text("agent.startup.no_log"),
         |path| path.display().to_string(),
     );
-    let title = format!("{} 启动失败", diagnostic_identity());
-    let description =
-        format!("{title}。\n\n渲染器：{renderer}\n错误：{error}\n\n诊断日志：{log_path}");
+    let title = translator.text_with(
+        "agent.startup.failed_title",
+        &[("identity", &diagnostic_identity())],
+    );
+    let description = translator.text_with(
+        "agent.startup.failed_body",
+        &[
+            ("title", &title),
+            ("renderer", &renderer.to_string()),
+            ("error", &error.to_string()),
+            ("log_path", &log_path),
+        ],
+    );
     let _ = rfd::MessageDialog::new()
         .set_title(title)
         .set_description(description)
@@ -3414,6 +3514,7 @@ fn show_native_startup_error(
     _renderer: eframe::Renderer,
     _error: &eframe::Error,
     _diagnostics: &StartupDiagnostics,
+    _language: Language,
 ) {
 }
 
@@ -3596,6 +3697,7 @@ fn run_gui(
             app_started.load(std::sync::atomic::Ordering::SeqCst),
             &error,
             diagnostics,
+            translator.language(),
         ),
     }
 }
@@ -3607,18 +3709,23 @@ fn native_window_failure(
     app_started: bool,
     error: &eframe::Error,
     diagnostics: &StartupDiagnostics,
+    language: Language,
 ) -> GuiOutcome {
     diagnostics.record_native_window_error(error);
     if renderer_startup::should_fallback(automatic, renderer, app_started, error) {
         diagnostics.record("renderer_fallback_requested");
         return GuiOutcome::RetryWithGlow;
     }
-    show_native_startup_error(renderer, error, diagnostics);
+    show_native_startup_error(renderer, error, diagnostics, language);
     GuiOutcome::Finished(std::process::ExitCode::FAILURE)
 }
 
 /// UI 线程已退出后才启动兼容进程，不在旧事件循环中再次创建窗口。
-fn finish_gui(outcome: GuiOutcome, diagnostics: &StartupDiagnostics) -> std::process::ExitCode {
+fn finish_gui(
+    outcome: GuiOutcome,
+    diagnostics: &StartupDiagnostics,
+    language: Language,
+) -> std::process::ExitCode {
     let result = renderer_startup::finish_with(outcome, || {
         diagnostics.record("renderer_fallback_starting");
         let executable = std::env::current_exe()?;
@@ -3633,10 +3740,12 @@ fn finish_gui(outcome: GuiOutcome, diagnostics: &StartupDiagnostics) -> std::pro
         Ok(code) => code,
         Err(error) => {
             diagnostics.record_detail("renderer_fallback_process_error", &error);
-            let error = eframe::Error::AppCreation(Box::new(std::io::Error::other(format!(
-                "兼容渲染器进程启动或等待失败：{error}"
-            ))));
-            show_native_startup_error(eframe::Renderer::Glow, &error, diagnostics);
+            let message = Translator::new(language).text_with(
+                "agent.startup.fallback_failed",
+                &[("error", &error.to_string())],
+            );
+            let error = eframe::Error::AppCreation(Box::new(std::io::Error::other(message)));
+            show_native_startup_error(eframe::Renderer::Glow, &error, diagnostics, language);
             std::process::ExitCode::FAILURE
         }
     }
@@ -3650,6 +3759,7 @@ fn launch_gui(
     profile: ProductProfile,
     options: GuiOptions,
 ) -> std::process::ExitCode {
+    let language = args.lang.unwrap_or_else(Language::detect_system);
     let thread_diagnostics = diagnostics.clone();
     let gui_thread = std::thread::Builder::new()
         .name("remoteops-agent-gui-ui".to_owned())
@@ -3660,7 +3770,7 @@ fn launch_gui(
     };
     if let Ok(outcome) = gui_thread.join() {
         diagnostics.record("ui_thread_joined");
-        finish_gui(outcome, diagnostics)
+        finish_gui(outcome, diagnostics, language)
     } else {
         diagnostics.record("ui_thread_panicked");
         std::process::ExitCode::FAILURE
@@ -3675,8 +3785,9 @@ fn launch_gui(
     profile: ProductProfile,
     options: GuiOptions,
 ) -> std::process::ExitCode {
+    let language = args.lang.unwrap_or_else(Language::detect_system);
     let outcome = run_gui(args, diagnostics, profile, options);
-    finish_gui(outcome, diagnostics)
+    finish_gui(outcome, diagnostics, language)
 }
 
 /// Launch the default product through the same public host.
@@ -3691,10 +3802,17 @@ pub fn run_default() -> std::process::ExitCode {
 /// 按启动参数运行同一产品的 GUI 或无图形控制台。
 #[must_use = "将启动结果作为进程退出码返回"]
 pub fn run(profile: ProductProfile, options: GuiOptions) -> std::process::ExitCode {
+    let startup_translator = Translator::new(Language::detect_system());
     let command_line: Vec<_> = std::env::args_os().collect();
     let cli_requested = console_startup::console_requested(command_line.iter().cloned());
     if cli_requested && let Err(error) = remoteops_native_host::ensure_console() {
-        eprintln!("无法初始化控制台：{error}");
+        eprintln!(
+            "{}",
+            startup_translator.text_with(
+                "agent.startup.console_init_failed",
+                &[("error", &error.to_string())],
+            )
+        );
         return std::process::ExitCode::FAILURE;
     }
     if let Err(error) = profile.validate() {
@@ -3715,11 +3833,15 @@ pub fn run(profile: ProductProfile, options: GuiOptions) -> std::process::ExitCo
             return test_key_startup_error(cli_requested, &error.to_string());
         }
     };
+    let startup_translator = Translator::new(args.lang.unwrap_or_else(Language::detect_system));
     match action {
         remoteops_agent::TestKeyAction::Normal => {}
         remoteops_agent::TestKeyAction::Use(fingerprint) => {
             if args.demo {
-                return test_key_startup_error(cli_requested, "演示模式不接受测试密钥");
+                return test_key_startup_error(
+                    cli_requested,
+                    &startup_translator.text("agent.startup.demo_no_test_key"),
+                );
             }
             args.test_key_fingerprint = Some(fingerprint);
         }
@@ -3735,7 +3857,10 @@ pub fn run(profile: ProductProfile, options: GuiOptions) -> std::process::ExitCo
                 Err(error) => test_key_startup_error(false, &error.to_string()),
             };
             #[cfg(not(windows))]
-            return test_key_startup_error(false, "此平台请使用 --cli 生成 GUID");
+            return test_key_startup_error(
+                false,
+                &startup_translator.text("agent.startup.generate_guid_cli_only"),
+            );
         }
     }
     let _ = DIAGNOSTIC_PRODUCT.set(profile.clone());
@@ -3922,10 +4047,13 @@ mod tests {
         app.stop_and_close(&ctx);
         assert!(*app.shutdown.borrow());
         assert!(!app.allow_close);
-        assert_eq!(app.shutdown_label(), Some("正在停止并清理临时资源…"));
+        assert_eq!(
+            app.shutdown_label().as_deref(),
+            Some("正在停止并清理临时资源…")
+        );
         app.set_language(Language::EnUs, &ctx);
         assert_eq!(
-            app.shutdown_label(),
+            app.shutdown_label().as_deref(),
             Some("Stopping and cleaning temporary resources…")
         );
         app.apply_event(AgentEvent::Stopped);
@@ -4218,11 +4346,23 @@ mod tests {
 
     #[test]
     fn setup_error_message_shortens_missing_config_and_flattens_lines() {
+        let zh = Translator::new(Language::ZhCn);
+        let en = Translator::new(Language::EnUs);
         assert_eq!(
-            setup_error_message("Agent 配置文件不存在：D:\\remoteops\\agent-config.json"),
+            setup_error_message(
+                "Agent 配置文件不存在：D:\\remoteops\\agent-config.json",
+                &zh
+            ),
             "Agent 配置文件不存在，请确认上方路径后重试。"
         );
-        assert_eq!(setup_error_message("第一行\n第二行"), "第一行 第二行");
+        assert_eq!(
+            setup_error_message(
+                "Agent 配置文件不存在：D:\\remoteops\\agent-config.json",
+                &en
+            ),
+            "Agent configuration file not found. Verify the path above and try again."
+        );
+        assert_eq!(setup_error_message("第一行\n第二行", &zh), "第一行 第二行");
     }
 
     #[test]
@@ -5192,7 +5332,7 @@ mod tests {
             (
                 Some(ControllerControlMode::Expired),
                 "完全控制已过期，当前逐项确认",
-                "Full access expired; step-by-step confirmation",
+                "Full control expired · Step-by-step",
             ),
             (
                 Some(ControllerControlMode::ReadOnly),
@@ -5468,6 +5608,128 @@ mod tests {
         let restored: AgentGuiSettings = eframe::get_value(&storage, "settings").unwrap();
         assert_eq!(restored.language, settings.language);
         assert_eq!(restored.appearance, Some(Appearance::Dark));
+    }
+
+    #[test]
+    fn certificate_confirmation_fits_fixed_window_in_both_languages() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            install_style(&ctx);
+            let mut app = test_app();
+            app.translator = Translator::new(language);
+            app.certificate_confirmation = Some(CertificateConfirmation {
+                config: AgentConfig {
+                    relay: "relay.very-long-domain.example.com:7443".to_owned(),
+                    ..AgentConfig::default()
+                },
+                fingerprint: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                    .to_owned(),
+                reason: "TLS certificate chain verification failed because the root CA is not installed in the system trust store.".to_owned(),
+                save_error: None,
+            });
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, RUNNING_WINDOW_SIZE);
+            let mut last_output = None;
+            for _ in 0..2 {
+                last_output = Some(ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.render_main(ui);
+                        app.render_certificate_confirmation(&ctx);
+                    },
+                ));
+            }
+            let output = last_output.expect("should render");
+            let trust_text = app.translator.text("agent.certificate.trust_save");
+            let mut found_trust = false;
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape
+                    && text.galley.job.text == trust_text
+                {
+                    found_trust = true;
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(
+                        viewport.contains_rect(rect),
+                        "certificate button clipped ({language:?}): {rect:?}"
+                    );
+                }
+            }
+            assert!(found_trust, "expected trust button ({language:?})");
+        }
+    }
+
+    #[test]
+    fn stop_and_exit_confirmations_fit_fixed_window_with_distinct_cancel_labels() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            for active_connections in [0, 1] {
+                let ctx = egui::Context::default();
+                configure_fonts(&ctx);
+                install_style(&ctx);
+                let mut app = test_app();
+                app.translator = Translator::new(language);
+                app.active_connections = active_connections;
+                app.show_stop_confirmation = true;
+                let expected_cancel = app.translator.text(if active_connections > 0 {
+                    "agent.stop.cancel"
+                } else {
+                    "agent.exit.cancel"
+                });
+                let expected_confirm = app.translator.text(if active_connections > 0 {
+                    "agent.stop.confirm"
+                } else {
+                    "agent.exit.confirm"
+                });
+                let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, RUNNING_WINDOW_SIZE);
+                let mut last_output = None;
+                for _ in 0..2 {
+                    last_output = Some(ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(viewport),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            app.render_main(ui);
+                            app.render_stop_confirmation(&ctx);
+                        },
+                    ));
+                }
+                let output = last_output.expect("should render");
+                let mut cancel_rect = None;
+                let mut confirm_rect = None;
+                for shape in &output.shapes {
+                    if let egui::Shape::Text(text) = &shape.shape {
+                        if text.galley.job.text == expected_cancel {
+                            assert_eq!(
+                                text.galley.rows.len(),
+                                1,
+                                "cancel button wrapped ({language:?}, active={active_connections})"
+                            );
+                            cancel_rect =
+                                Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                        } else if text.galley.job.text == expected_confirm {
+                            assert_eq!(
+                                text.galley.rows.len(),
+                                1,
+                                "confirm button wrapped ({language:?}, active={active_connections})"
+                            );
+                            confirm_rect =
+                                Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+                        }
+                    }
+                }
+                let cancel_rect = cancel_rect.expect("cancel button text should render");
+                let confirm_rect = confirm_rect.expect("confirm button text should render");
+                assert!(viewport.contains_rect(cancel_rect), "{cancel_rect:?}");
+                assert!(viewport.contains_rect(confirm_rect), "{confirm_rect:?}");
+                assert!(
+                    cancel_rect.right() < confirm_rect.left(),
+                    "buttons overlapped: {cancel_rect:?} vs {confirm_rect:?}"
+                );
+            }
+        }
     }
 }
 

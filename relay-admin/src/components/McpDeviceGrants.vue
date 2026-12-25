@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from "vue";
 import { agents, apiFetch } from "../services/operations";
+import { t } from "../i18n";
 
 const props = defineProps<{ installation: string; name: string }>();
 const emit = defineEmits<{ close: [] }>();
@@ -24,11 +25,12 @@ async function reload() {
   try {
     const result = await apiFetch(endpoint);
     if (!Array.isArray(result?.agent_instance_ids))
-      throw new Error("无法读取设备授权列表");
+      throw new Error(t("mcp.deviceGrants.loadInvalid"));
     grants.value = result.agent_instance_ids;
     ready.value = true;
   } catch (e) {
-    error.value = e instanceof Error ? e.message : "读取失败";
+    error.value =
+      e instanceof Error ? e.message : t("mcp.deviceGrants.loadFailed");
   }
 }
 
@@ -44,7 +46,8 @@ async function change(device: string, enabled: boolean) {
     await reload();
   } catch (e) {
     ready.value = false;
-    error.value = e instanceof Error ? e.message : "更新失败，请重新读取授权";
+    error.value =
+      e instanceof Error ? e.message : t("mcp.deviceGrants.updateFailed");
   } finally {
     busy.value = false;
   }
@@ -65,25 +68,30 @@ onMounted(() => {
   >
     <header class="card-header-row">
       <div>
-        <h2 id="device-grants-title" class="section-title">设备授权</h2>
+        <h2 id="device-grants-title" class="section-title">
+          {{ t("mcp.deviceGrants.title") }}
+        </h2>
         <strong>{{ name }}</strong>
         <div class="font-mono table-secondary-text">{{ installation }}</div>
       </div>
-      <button class="btn btn-secondary" @click="dialog?.close()">关闭</button>
+      <button class="btn btn-secondary" @click="dialog?.close()">
+        {{ t("common.close") }}
+      </button>
     </header>
-    <p>
-      现场已允许默认完全控制时，此安装用控制码配对下列设备即可进入完全控制。撤销会立即结束由该授权生效的完全控制。
-    </p>
+    <p>{{ t("mcp.deviceGrants.desc") }}</p>
     <p v-if="error" role="alert" class="mcp-error">
       {{ error }}
-      <button class="btn btn-secondary btn-sm" @click="reload">重新读取</button>
+      <button class="btn btn-secondary btn-sm" @click="reload">
+        {{ t("common.reload") }}
+      </button>
     </p>
     <template v-if="ready">
       <ul v-if="grants.length">
         <li v-for="id in grants" :key="id">
           <div>
             <strong>{{
-              agents.find((a) => a.id === id)?.hostname || "已授权设备"
+              agents.find((a) => a.id === id)?.hostname ||
+              t("mcp.deviceGrants.fallbackDeviceName")
             }}</strong>
             <div class="font-mono table-secondary-text">{{ id }}</div>
           </div>
@@ -92,15 +100,17 @@ onMounted(() => {
             :disabled="busy"
             @click="change(id, false)"
           >
-            撤销授权
+            {{ t("mcp.deviceGrants.revokeBtn") }}
           </button>
         </li>
       </ul>
-      <p v-else>此安装尚未获得设备授权。</p>
+      <p v-else>{{ t("mcp.deviceGrants.empty") }}</p>
       <label class="input-group"
-        >添加设备
+        >{{ t("mcp.deviceGrants.addLabel") }}
         <select v-model="selected" class="select" :disabled="busy">
-          <option value="">选择设备</option>
+          <option value="">
+            {{ t("mcp.deviceGrants.selectPlaceholder") }}
+          </option>
           <option v-for="agent in available" :key="agent.id" :value="agent.id">
             {{ agent.hostname }} · {{ agent.id }}
           </option>
@@ -111,10 +121,12 @@ onMounted(() => {
         :disabled="busy || !selected"
         @click="change(selected, true)"
       >
-        授权所选设备
+        {{ t("mcp.deviceGrants.grantBtn") }}
       </button>
     </template>
-    <p v-else-if="!error" role="status">正在读取授权…</p>
+    <p v-else-if="!error" role="status">
+      {{ t("mcp.deviceGrants.loading") }}
+    </p>
   </dialog>
 </template>
 

@@ -22,7 +22,8 @@ use crate::AgentEventSender;
 
 use crate::{
     AgentEvent, AgentEventSink, AgentLogLevel, AgentOperationKind, AgentOperationLog,
-    AgentOperationState, AgentOutputRepetition, AgentPresentationRole, emit_agent_event,
+    AgentOperationState, AgentOutputRepetition, AgentPresentationRole, AgentUiLanguage,
+    emit_agent_event,
 };
 
 /// 单行输出超过此长度时整行隐藏，避免截断后泄漏部分凭据。
@@ -52,6 +53,7 @@ fn shell_response_presentation(
     operation: &RemoteOperation,
     response: &RemoteResponse,
     payload: &EventPayload,
+    english: bool,
 ) -> Option<ResponsePresentation> {
     if !matches!(
         operation,
@@ -75,9 +77,17 @@ fn shell_response_presentation(
                         ShellKind::PowerShell => "PowerShell",
                         ShellKind::System => "Shell",
                     };
-                    Some(format!("{name} 持久终端已打开"))
+                    Some(if english {
+                        format!("{name} persistent shell opened")
+                    } else {
+                        format!("{name} 持久终端已打开")
+                    })
                 }
-                RemoteOperation::CloseShell { .. } if succeeded => Some("持久终端已关闭".into()),
+                RemoteOperation::CloseShell { .. } if succeeded => Some(if english {
+                    "Persistent shell closed".into()
+                } else {
+                    "持久终端已关闭".into()
+                }),
                 _ => None,
             };
             // 正常命令已有真实退出状态；只在终端确实结束时补充后续操作提示。
@@ -85,10 +95,25 @@ fn shell_response_presentation(
                 .then(|| response.details.as_ref()?.get("shell_closed")?.as_bool())
                 .flatten()
                 .filter(|closed| *closed)
-                .map(|_| "持久终端已结束；后续命令请重新打开终端");
+                .map(|_| {
+                    if english {
+                        "Persistent shell ended; open a new shell for subsequent commands"
+                    } else {
+                        "持久终端已结束；后续命令请重新打开终端"
+                    }
+                });
             Some(ResponsePresentation::Result { summary, status })
         }
         _ => None,
+    }
+}
+
+fn redact_serial_line(line: &str, english: bool) -> String {
+    let redacted = remoteops_serial::redact_serial_text(line);
+    if english {
+        redacted.replace("[敏感行已遮盖]", "[Sensitive line masked]")
+    } else {
+        redacted
     }
 }
 
@@ -137,15 +162,20 @@ struct OutputBuffer {
 
 impl OutputBuffer {
     /// 缓冲完整行，凭据被拆到多个协议分片时仍可整体脱敏。
+    #[cfg(test)]
     fn push(&mut self, text: &str, redactor: &Redactor) -> Vec<String> {
-        self.push_lines(text, redactor)
+        self.push_with_lang(text, redactor, false)
+    }
+
+    fn push_with_lang(&mut self, text: &str, redactor: &Redactor, english: bool) -> Vec<String> {
+        self.push_lines(text, redactor, english)
             .into_iter()
             .filter(|line| line.display)
             .map(|line| line.text)
             .collect()
     }
 
-    fn push_lines(&mut self, text: &str, redactor: &Redactor) -> Vec<OutputLine> {
+    fn push_lines(&mut self, text: &str, redactor: &Redactor, english: bool) -> Vec<OutputLine> {
         let mut lines = Vec::new();
         for piece in text.split_inclusive('\n') {
             let was_oversized = self.oversized;
@@ -176,7 +206,7 @@ impl OutputBuffer {
                 self.pending.push_str(piece);
             }
             if piece.ends_with('\n') {
-                if let Some(line) = self.finish_line(redactor) {
+                if let Some(line) = self.finish_line(redactor, english) {
                     lines.push(OutputLine {
                         text: line,
                         repeatable: self.last_line_kind == CompletedLineKind::Repeatable,
@@ -196,7 +226,7 @@ impl OutputBuffer {
     }
 
     /// 返回一条已脱敏的完整行；被隐藏的内容不会进入 GUI 事件通道。
-    fn finish_line(&mut self, redactor: &Redactor) -> Option<String> {
+    fn finish_line(&mut self, redactor: &Redactor, english: bool) -> Option<String> {
         self.last_line_kind = CompletedLineKind::Opaque;
         let line = std::mem::take(&mut self.pending);
         let oversized = std::mem::take(&mut self.oversized);
@@ -207,7 +237,14 @@ impl OutputBuffer {
             if std::mem::replace(&mut self.limit_reported, true) {
                 return None;
             }
-            return Some("[后续输出已省略，仍会显示执行结果]".to_owned());
+            return Some(
+                if english {
+                    "[Subsequent output omitted; execution result will still be shown]"
+                } else {
+                    "[后续输出已省略，仍会显示执行结果]"
+                }
+                .to_owned(),
+            );
         }
         if line.contains("-----BEGIN ") && line.contains("PRIVATE KEY-----") {
             self.private_key = !line.contains("-----END ");
@@ -222,7 +259,14 @@ impl OutputBuffer {
         }
         if oversized {
             self.emitted += 1;
-            return Some("[单行输出过长，内容已隐藏]".to_owned());
+            return Some(
+                if english {
+                    "[Line too long; content hidden]"
+                } else {
+                    "[单行输出过长，内容已隐藏]"
+                }
+                .to_owned(),
+            );
         }
         let original = line.strip_suffix('\n').unwrap_or(&line);
         let original = original.strip_suffix('\r').unwrap_or(original);
@@ -234,7 +278,7 @@ impl OutputBuffer {
         }
         self.emitted += 1;
         let text = redactor.redact(&if self.policy.serial {
-            remoteops_serial::redact_serial_text(line)
+            redact_serial_line(line, english)
         } else {
             line.to_owned()
         });
@@ -291,15 +335,27 @@ fn repeatable_serial_line(text: &str) -> bool {
     !text.is_empty()
         && text.chars().count() <= 2048
         && !text.chars().any(char::is_control)
-        && !["[REDACTED", "已隐藏", "已遮盖", "已截断", "已省略"]
-            .iter()
-            .any(|marker| text.contains(marker))
+        && ![
+            "[REDACTED",
+            "已隐藏",
+            "已遮盖",
+            "已截断",
+            "已省略",
+            "hidden]",
+            "masked]",
+            "truncated]",
+            "output omitted",
+        ]
+        .iter()
+        .any(|marker| text.contains(marker))
 }
 
 pub(super) struct LogObserver {
     // 只保存最后一条可靠串口完整行，任何其他显示来源都会结束连续段。
     repetition: RefCell<Option<SerialRepetition>>,
     epoch: Option<u64>,
+    /// 宿主当前界面语言，缺省保持中文。
+    ui_language: AgentUiLanguage,
     /// 可选的本地表现层订阅端。
     sender: Option<AgentEventSink>,
     /// 重用现有审计层的脱敏规则。
@@ -330,10 +386,14 @@ enum SerialPromptHint {
     Command,
 }
 impl SerialPromptHint {
-    fn message(self) -> &'static str {
-        match self {
-            Self::Authentication => "设备等待身份认证输入，输入隐藏",
-            Self::Command => "设备已返回命令提示符",
+    fn message(self, english: bool) -> &'static str {
+        match (self, english) {
+            (Self::Authentication, true) => {
+                "Device waiting for authentication input (input hidden)"
+            }
+            (Self::Authentication, false) => "设备等待身份认证输入，输入隐藏",
+            (Self::Command, true) => "Device returned to command prompt",
+            (Self::Command, false) => "设备已返回命令提示符",
         }
     }
 }
@@ -372,14 +432,23 @@ impl SerialLogStream {
         self.hidden_echo
             .push(zeroize::Zeroizing::new(text.to_owned()));
     }
+    #[cfg(test)]
     fn sanitize_echo(&self, line: String) -> String {
+        self.sanitize_echo_with_lang(line, false)
+    }
+
+    fn sanitize_echo_with_lang(&self, line: String, english: bool) -> String {
         if self.suppress_output
             || self
                 .hidden_echo
                 .iter()
                 .any(|hidden| line.contains(hidden.as_str()))
         {
-            "[身份认证输入回显已隐藏]".to_owned()
+            if english {
+                "[Authentication input echo hidden]".to_owned()
+            } else {
+                "[身份认证输入回显已隐藏]".to_owned()
+            }
         } else {
             line
         }
@@ -389,6 +458,7 @@ impl SerialLogStream {
         line: OutputLine,
         unlimited: bool,
         repeated: bool,
+        english: bool,
     ) -> Option<OutputLine> {
         if unlimited || self.shown < MAX_OUTPUT_LINES || repeated {
             if !repeated {
@@ -397,7 +467,12 @@ impl SerialLogStream {
             Some(line)
         } else if !std::mem::replace(&mut self.omission_reported, true) {
             Some(OutputLine {
-                text: "[后续输出已省略，仍会显示执行结果]".to_owned(),
+                text: if english {
+                    "[Subsequent output omitted; execution result will still be shown]"
+                } else {
+                    "[后续输出已省略，仍会显示执行结果]"
+                }
+                .to_owned(),
                 repeatable: false,
                 display: true,
             })
@@ -453,14 +528,14 @@ impl SerialLogStream {
     }
     #[cfg(test)]
     fn push(&mut self, bytes: &[u8], redactor: &Redactor) -> Vec<String> {
-        self.push_lines(bytes, redactor)
+        self.push_lines(bytes, redactor, false)
             .into_iter()
             .filter(|line| line.display)
             .map(|line| line.text)
             .collect()
     }
 
-    fn push_lines(&mut self, bytes: &[u8], redactor: &Redactor) -> Vec<OutputLine> {
+    fn push_lines(&mut self, bytes: &[u8], redactor: &Redactor, english: bool) -> Vec<OutputLine> {
         let mut input = std::mem::take(&mut self.utf8_pending);
         input.extend_from_slice(bytes);
         let mut lines = Vec::new();
@@ -468,7 +543,7 @@ impl SerialLogStream {
         while !remaining.is_empty() {
             match std::str::from_utf8(remaining) {
                 Ok(text) => {
-                    lines.extend(self.output.push_lines(text, redactor));
+                    lines.extend(self.output.push_lines(text, redactor, english));
                     break;
                 }
                 Err(error) => {
@@ -477,11 +552,17 @@ impl SerialLogStream {
                         lines.extend(self.output.push_lines(
                             std::str::from_utf8(&remaining[..valid]).expect("UTF-8 已验证前缀"),
                             redactor,
+                            english,
                         ));
                     }
                     if let Some(length) = error.error_len() {
                         lines.push(OutputLine {
-                            text: "[二进制串口内容已隐藏]".to_owned(),
+                            text: if english {
+                                "[Binary serial output hidden]"
+                            } else {
+                                "[二进制串口内容已隐藏]"
+                            }
+                            .to_owned(),
                             repeatable: false,
                             display: true,
                         });
@@ -496,7 +577,7 @@ impl SerialLogStream {
             }
         }
         for line in &mut lines {
-            let sanitized = self.sanitize_echo(line.text.clone());
+            let sanitized = self.sanitize_echo_with_lang(line.text.clone(), english);
             line.repeatable &= sanitized == line.text;
             line.text = sanitized;
         }
@@ -516,6 +597,7 @@ impl LogObserver {
         Self {
             repetition: RefCell::new(None),
             epoch: None,
+            ui_language: AgentUiLanguage::default(),
             sender,
             redactor: Redactor::default(),
             streams: BTreeMap::new(),
@@ -530,36 +612,64 @@ impl LogObserver {
         }
     }
 
+    pub(super) fn with_ui_language(mut self, ui_language: AgentUiLanguage) -> Self {
+        self.ui_language = ui_language;
+        self
+    }
+
+    fn english(&self) -> bool {
+        self.ui_language.is_english()
+    }
+
     pub(super) fn resource_progress(
         &self,
         request_id: RequestId,
         p: &remoteops_resources::PreparationProgress,
     ) {
-        let phase = match p.stage.as_str() {
-            "waiting" => "等待准备",
-            "download" => "下载中",
-            "verify" => "校验SHA-256",
-            "extract" => "解压检查",
-            "cached" => "使用已校验缓存",
-            "starting" => "启动及健康检查",
-            "ready" => "已就绪",
-            "cancelled" => "已取消",
-            _ => "准备失败",
+        let english = self.english();
+        let phase = match (p.stage.as_str(), english) {
+            ("waiting", true) => "Waiting to prepare",
+            ("waiting", false) => "等待准备",
+            ("download", true) => "Downloading",
+            ("download", false) => "下载中",
+            ("verify", true) => "Verifying SHA-256",
+            ("verify", false) => "校验SHA-256",
+            ("extract", true) => "Extracting & verifying",
+            ("extract", false) => "解压检查",
+            ("cached", true) => "Using verified cache",
+            ("cached", false) => "使用已校验缓存",
+            ("starting", true) => "Starting & health checking",
+            ("starting", false) => "启动及健康检查",
+            ("ready", true) => "Ready",
+            ("ready", false) => "已就绪",
+            ("cancelled", true) => "Cancelled",
+            ("cancelled", false) => "已取消",
+            (_, true) => "Preparation failed",
+            (_, false) => "准备失败",
         };
         let text = if p.stage == "download" {
-            format!(
-                "{}：{} {}/{} MiB（{}%），{} KiB/s",
-                p.tool_id,
-                phase,
-                p.completed / 1_048_576,
-                p.total.unwrap_or(0) / 1_048_576,
-                p.total
-                    .filter(|t| *t > 0)
-                    .map_or(0, |t| p.completed.saturating_mul(100) / t),
-                p.bytes_per_second / 1024
-            )
+            let done_mib = p.completed / 1_048_576;
+            let total_mib = p.total.unwrap_or(0) / 1_048_576;
+            let pct = p
+                .total
+                .filter(|t| *t > 0)
+                .map_or(0, |t| p.completed.saturating_mul(100) / t);
+            let kib_s = p.bytes_per_second / 1024;
+            if english {
+                format!(
+                    "{}: {phase} {done_mib}/{total_mib} MiB ({pct}%), {kib_s} KiB/s",
+                    p.tool_id
+                )
+            } else {
+                format!(
+                    "{}：{phase} {done_mib}/{total_mib} MiB（{pct}%），{kib_s} KiB/s",
+                    p.tool_id
+                )
+            }
+        } else if english {
+            format!("{}: {phase}", p.tool_id)
         } else {
-            format!("{}：{}", p.tool_id, phase)
+            format!("{}：{phase}", p.tool_id)
         };
         emit_scoped(
             self.epoch,
@@ -574,14 +684,20 @@ impl LogObserver {
     }
 
     pub(super) fn ssh_connecting(&self, request_id: RequestId) {
+        let message = if self.english() {
+            "Establishing SSH connection (authentication details hidden)"
+        } else {
+            "正在建立SSH连接，身份认证信息已隐藏"
+        };
         self.emit(
             Some(request_id),
             Utc::now(),
             AgentLogLevel::Running,
-            "正在建立SSH连接，身份认证信息已隐藏",
+            message,
         );
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn record_request(&mut self, request: &RemoteRequest, shell: Option<ShellKind>) {
         self.repetition.replace(None);
         if presented_operation(&request.operation) {
@@ -642,7 +758,14 @@ impl LogObserver {
             }
             _ => {}
         }
-        record_request(self.sender.as_ref(), request, self.epoch, hidden, shell);
+        record_request(
+            self.sender.as_ref(),
+            request,
+            self.epoch,
+            hidden,
+            shell,
+            self.english(),
+        );
     }
 
     /// 只在真实 Shell 创建成功后补资源关联，不为失败的打开操作虚构会话。
@@ -709,19 +832,20 @@ impl LogObserver {
         resource: SerialSessionId,
         bytes: &[u8],
     ) -> Vec<String> {
+        let english = self.english();
         let unlimited = self.sender.as_ref().is_some_and(AgentEventSink::bounded);
         let Some(stream) = self.serial_streams.get_mut(&(session, resource)) else {
             return Vec::new();
         };
         let request = stream.request_id;
-        let lines = stream.push_lines(bytes, &self.redactor);
+        let lines = stream.push_lines(bytes, &self.redactor, english);
         let hint = stream.pending_hint.take();
         if let Some(hint) = hint {
             self.emit(
                 Some(request),
                 Utc::now(),
                 AgentLogLevel::Info,
-                hint.message(),
+                hint.message(english),
             );
         }
         let raw = lines
@@ -744,7 +868,7 @@ impl LogObserver {
             let line = self
                 .serial_streams
                 .get_mut(&(session, resource))
-                .and_then(|stream| stream.local_line(line, unlimited, repeated));
+                .and_then(|stream| stream.local_line(line, unlimited, repeated, english));
             if let Some(line) = line {
                 self.emit_serial_line(session, resource, request, &line.text, line.repeatable);
             } else {
@@ -759,6 +883,7 @@ impl LogObserver {
         session: SessionId,
         resource: SerialSessionId,
     ) -> Vec<String> {
+        let english = self.english();
         let mut lines = Vec::new();
         if let Some(mut stream) = self.serial_streams.remove(&(session, resource)) {
             if self.closed_serial_requests.len() >= MAX_CLOSED_SERIAL_REQUESTS {
@@ -766,8 +891,8 @@ impl LogObserver {
             }
             self.closed_serial_requests
                 .push_back((session, stream.request_id));
-            if let Some(line) = stream.output.finish_line(&self.redactor) {
-                lines.push(stream.sanitize_echo(line));
+            if let Some(line) = stream.output.finish_line(&self.redactor, english) {
+                lines.push(stream.sanitize_echo_with_lang(line, english));
             }
             for line in &lines {
                 let line = OutputLine {
@@ -779,6 +904,7 @@ impl LogObserver {
                     line,
                     self.sender.as_ref().is_some_and(AgentEventSink::bounded),
                     false,
+                    english,
                 ) {
                     // 关闭时冲刷的是未完成行，不参与完整行重复合并。
                     self.emit(
@@ -801,7 +927,8 @@ impl LogObserver {
         resource: SerialSessionId,
         text: &str,
     ) -> String {
-        let line_redacted = remoteops_serial::redact_serial_text(text);
+        let english = self.english();
+        let line_redacted = redact_serial_line(text, english);
         let mut buffer = OutputBuffer {
             policy: OutputPolicy {
                 unlimited: true,
@@ -809,8 +936,8 @@ impl LogObserver {
             },
             ..OutputBuffer::default()
         };
-        let mut lines = buffer.push(&line_redacted, &self.redactor);
-        if let Some(line) = buffer.finish_line(&self.redactor) {
+        let mut lines = buffer.push_with_lang(&line_redacted, &self.redactor, english);
+        if let Some(line) = buffer.finish_line(&self.redactor, english) {
             lines.push(line);
         }
         // 仅在仍处于认证输入阶段时叠加会话级认证回显隐藏；回到正常命令提示符后只做按行凭据脱敏。
@@ -821,7 +948,7 @@ impl LogObserver {
         {
             lines = lines
                 .into_iter()
-                .map(|line| stream.sanitize_echo(line))
+                .map(|line| stream.sanitize_echo_with_lang(line, english))
                 .collect();
         }
         lines.join("\n")
@@ -846,12 +973,23 @@ impl LogObserver {
 
     pub(super) fn serial_write(&self, request: &RemoteRequest, bytes: &[u8]) {
         // 只有真实写入成功才发布摘要；原始输入始终不回显。
+        let english = self.english();
         let text = std::str::from_utf8(bytes).ok().filter(|text| {
             text.chars()
                 .all(|ch| !ch.is_control() || matches!(ch, '\r' | '\n' | '\t'))
         });
         let message = if text.is_some() {
-            "[串口原始输入已隐藏；使用结构化串口查询展示命令]".to_owned()
+            if english {
+                "[Raw serial input hidden; use structured serial query to display commands]"
+                    .to_owned()
+            } else {
+                "[串口原始输入已隐藏；使用结构化串口查询展示命令]".to_owned()
+            }
+        } else if english {
+            format!(
+                "Serial port sent {} bytes (binary content hidden)",
+                bytes.len()
+            )
         } else {
             format!("串口已发送 {} 字节，二进制内容不展示", bytes.len())
         };
@@ -886,9 +1024,12 @@ impl LogObserver {
         {
             return;
         }
-        if let Some(presentation) =
-            shell_response_presentation(&request.operation, response, &event.payload)
-        {
+        if let Some(presentation) = shell_response_presentation(
+            &request.operation,
+            response,
+            &event.payload,
+            self.english(),
+        ) {
             self.response_presentations.insert(
                 (request.session_id, request.request_id, event.sequence),
                 presentation,
@@ -925,6 +1066,7 @@ impl LogObserver {
     }
 
     /// 将执行阶段和输出映射到本地日志。
+    #[allow(clippy::too_many_lines)]
     fn observe_event(&mut self, event: &RemoteEvent) {
         let Some(request_id) = event.request_id else {
             return;
@@ -947,7 +1089,11 @@ impl LogObserver {
                     Some(request_id),
                     event.occurred_at,
                     AgentLogLevel::Running,
-                    "开始执行",
+                    if self.english() {
+                        "Execution started"
+                    } else {
+                        "开始执行"
+                    },
                 );
                 self.emit_state(request_id, AgentOperationState::Running);
             }
@@ -964,6 +1110,7 @@ impl LogObserver {
                 {
                     return;
                 }
+                let english = self.english();
                 let unlimited = self.sender.as_ref().is_some_and(AgentEventSink::bounded);
                 let serial = self
                     .device_requests
@@ -988,7 +1135,7 @@ impl LogObserver {
                         policy: OutputPolicy { unlimited, serial },
                         ..OutputBuffer::default()
                     })
-                    .push(text, &self.redactor);
+                    .push_with_lang(text, &self.redactor, english);
                 for line in lines {
                     self.emit(
                         Some(request_id),
@@ -1021,7 +1168,11 @@ impl LogObserver {
                     Some(request_id),
                     event.occurred_at,
                     AgentLogLevel::Error,
-                    "操作已中断",
+                    if self.english() {
+                        "Operation interrupted"
+                    } else {
+                        "操作已中断"
+                    },
                 );
                 self.emit_state(request_id, AgentOperationState::Cancelled);
             }
@@ -1045,11 +1196,16 @@ impl LogObserver {
                 status,
             );
         }
+        let text = if self.english() {
+            format!("Execution failed: {message}")
+        } else {
+            format!("执行失败：{message}")
+        };
         self.emit_terminal(
             Some(request_id),
             event.occurred_at,
             AgentLogLevel::Error,
-            &format!("执行失败：{message}"),
+            &text,
         );
         self.emit_state(request_id, AgentOperationState::Failed);
     }
@@ -1081,9 +1237,22 @@ impl LogObserver {
             );
         }
         let failed = exit_code.is_some_and(|code| code != 0);
+        let english = self.english();
         let message = exit_code.map_or_else(
-            || "执行完成".to_owned(),
-            |code| format!("执行完成 · 退出码 {code}"),
+            || {
+                if english {
+                    "Completed".to_owned()
+                } else {
+                    "执行完成".to_owned()
+                }
+            },
+            |code| {
+                if english {
+                    format!("Completed · exit code {code}")
+                } else {
+                    format!("执行完成 · 退出码 {code}")
+                }
+            },
         );
         self.emit_terminal(
             Some(request_id),
@@ -1148,13 +1317,14 @@ impl LogObserver {
 
     /// 请求结束时提交最后一行并释放两个输出流的缓冲。
     fn flush(&mut self, session_id: SessionId, request_id: RequestId, time: DateTime<Utc>) -> bool {
+        let english = self.english();
         self.discard_response_events(session_id, request_id);
         self.device_requests.remove(&(session_id, request_id));
         let mut streamed = self.serial_queries.remove(&(session_id, request_id));
         for stderr in [false, true] {
             if let Some(mut buffer) = self.streams.remove(&(session_id, request_id, stderr)) {
                 streamed = true;
-                if let Some(line) = buffer.finish_line(&self.redactor) {
+                if let Some(line) = buffer.finish_line(&self.redactor, english) {
                     self.emit(
                         Some(request_id),
                         time,
@@ -1276,7 +1446,7 @@ impl LogObserver {
                 request_id,
                 occurred_at,
                 level,
-                message: safe_text(&self.redactor, message),
+                message: safe_text_for_language(&self.redactor, message, self.english()),
             }),
         );
     }
@@ -1290,7 +1460,7 @@ impl LogObserver {
         terminal: bool,
     ) {
         self.repetition.replace(None);
-        let text = safe_text(&self.redactor, message);
+        let text = safe_text_for_language(&self.redactor, message, self.english());
         let presentation = request_id
             .filter(|request| self.presentation_requests.contains(request))
             .map(|request_id| AgentEvent::OperationPresentation {
@@ -1331,12 +1501,14 @@ pub(super) const fn normalize_observed_shell(shell: ShellKind) -> ShellKind {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) fn record_request(
     sender: Option<&AgentEventSink>,
     request: &RemoteRequest,
     epoch: Option<u64>,
     hide_command: bool,
     shell: Option<ShellKind>,
+    english: bool,
 ) {
     static REDACTOR: OnceLock<Redactor> = OnceLock::new();
     if sender.is_none() {
@@ -1388,43 +1560,54 @@ pub(super) fn record_request(
             },
         },
     );
+    let label = operation_label(operation, english);
     let message = match operation {
         RemoteOperation::RunCommand { command, .. }
         | RemoteOperation::RunShellCommand { command, .. }
         | RemoteOperation::RunSerialQuery { command, .. }
         | RemoteOperation::RunSsh { command, .. } => {
             if hide_command {
-                format!(
-                    "收到{}：[身份认证阶段输入已隐藏]",
-                    operation_label(operation)
-                )
+                if english {
+                    format!("Received {label}: [Input hidden during authentication]")
+                } else {
+                    format!("收到{label}：[身份认证阶段输入已隐藏]")
+                }
             } else {
                 let command = if matches!(
                     operation,
                     RemoteOperation::RunSerialQuery { .. } | RemoteOperation::RunSsh { .. }
                 ) {
-                    remoteops_serial::redact_serial_text(command)
+                    redact_serial_line(command, english)
                 } else {
                     command.to_owned()
                 };
-                format!("收到{}：{command}", operation_label(operation))
+                if english {
+                    format!("Received {label}: {command}")
+                } else {
+                    format!("收到{label}：{command}")
+                }
             }
         }
         RemoteOperation::RunSerialBatch { commands, .. } => {
             if hide_command {
-                format!(
-                    "收到{}：[身份认证阶段输入已隐藏]",
-                    operation_label(operation)
-                )
+                if english {
+                    format!("Received {label}: [Input hidden during authentication]")
+                } else {
+                    format!("收到{label}：[身份认证阶段输入已隐藏]")
+                }
+            } else if english {
+                format!("Received {label}: {} command(s)", commands.len())
             } else {
-                format!(
-                    "收到{}：共 {} 条命令",
-                    operation_label(operation),
-                    commands.len()
-                )
+                format!("收到{label}：共 {} 条命令", commands.len())
             }
         }
-        _ => format!("收到操作：{}", operation_label(operation)),
+        _ => {
+            if english {
+                format!("Received operation: {label}")
+            } else {
+                format!("收到操作：{label}")
+            }
+        }
     };
     emit_scoped(
         epoch,
@@ -1434,10 +1617,10 @@ pub(super) fn record_request(
             request_id: Some(request.request_id),
             occurred_at: Utc::now(),
             level: AgentLogLevel::Info,
-            message: safe_text(redactor, &message),
+            message: safe_text_for_language(redactor, &message, english),
         }),
     );
-    record_presentation_request(sender, request, epoch, hide_command, redactor);
+    record_presentation_request(sender, request, epoch, hide_command, redactor, english);
 }
 
 // 与详细诊断分开构造终端命令，调用同一脱敏边界，不读取认证载荷。
@@ -1447,6 +1630,7 @@ fn record_presentation_request(
     epoch: Option<u64>,
     hide_command: bool,
     redactor: &Redactor,
+    english: bool,
 ) {
     let operation = &request.operation;
     if presented_operation(operation) {
@@ -1456,24 +1640,34 @@ fn record_presentation_request(
             | RemoteOperation::RunSerialQuery { command, .. }
             | RemoteOperation::RunSsh { command, .. } => {
                 if hide_command {
-                    "[身份认证阶段输入已隐藏]".to_owned()
+                    if english {
+                        "[Input hidden during authentication]".to_owned()
+                    } else {
+                        "[身份认证阶段输入已隐藏]".to_owned()
+                    }
                 } else if matches!(
                     operation,
                     RemoteOperation::RunSerialQuery { .. } | RemoteOperation::RunSsh { .. }
                 ) {
-                    remoteops_serial::redact_serial_text(command)
+                    redact_serial_line(command, english)
                 } else {
                     command.to_owned()
                 }
             }
             RemoteOperation::RunSerialBatch { commands, .. } => {
                 if hide_command {
-                    "[身份认证阶段输入已隐藏]".to_owned()
+                    if english {
+                        "[Input hidden during authentication]".to_owned()
+                    } else {
+                        "[身份认证阶段输入已隐藏]".to_owned()
+                    }
+                } else if english {
+                    format!("Serial command batch ({} command(s))", commands.len())
                 } else {
                     format!("批量串口命令（{} 条）", commands.len())
                 }
             }
-            _ => operation_label(operation).to_owned(),
+            _ => operation_label(operation, english).to_owned(),
         };
         emit_scoped(
             epoch,
@@ -1481,7 +1675,7 @@ fn record_presentation_request(
             AgentEvent::OperationPresentation {
                 request_id: request.request_id,
                 role: AgentPresentationRole::Command,
-                text: safe_text(redactor, &text),
+                text: safe_text_for_language(redactor, &text, english),
                 terminal: false,
             },
         );
@@ -1525,7 +1719,12 @@ fn emit_scoped(epoch: Option<u64>, sender: Option<&AgentEventSink>, event: Agent
 }
 
 /// 对可能很长的诊断文本先脱敏，再保留可展示的开头部分。
+#[cfg(test)]
 fn safe_text(redactor: &Redactor, message: &str) -> String {
+    safe_text_for_language(redactor, message, false)
+}
+
+fn safe_text_for_language(redactor: &Redactor, message: &str, english: bool) -> String {
     let text = if message.contains("-----BEGIN ")
         && message.contains("PRIVATE KEY-----")
         && !message.contains("-----END ")
@@ -1535,14 +1734,78 @@ fn safe_text(redactor: &Redactor, message: &str) -> String {
         redactor.redact(message)
     };
     if let Some((index, _)) = text.char_indices().nth(2048) {
-        format!("{}\n[内容已截断]", &text[..index])
+        if english {
+            format!("{}\n[Content truncated]", &text[..index])
+        } else {
+            format!("{}\n[内容已截断]", &text[..index])
+        }
     } else {
         text
     }
 }
 
 /// 将核心操作映射为现场人员可理解的类型名称。
-fn operation_label(operation: &RemoteOperation) -> &'static str {
+#[allow(clippy::too_many_lines)]
+fn operation_label(operation: &RemoteOperation, english: bool) -> &'static str {
+    if english {
+        return match operation {
+            RemoteOperation::DescribeHostCapabilities => "Discover host capabilities",
+            RemoteOperation::QueryHostCapability { .. } => "Query host capability",
+            RemoteOperation::GetTargetContext => "Get target context",
+            RemoteOperation::ValidateResourceTool { .. } => "Validate resource tool",
+            RemoteOperation::PrepareBrowserPassword { .. } => "Verify browser password target",
+            RemoteOperation::FillBrowserPassword { .. } => "Fill browser password",
+            RemoteOperation::ListResourceTools => "List resource tools",
+            RemoteOperation::StartResourceTool { .. } => "Start resource tool",
+            RemoteOperation::CallResourceTool { .. } => "Call resource tool",
+            RemoteOperation::StopResourceTool { .. } => "Stop resource tool",
+            RemoteOperation::OpenShell { .. } => "Open shell",
+            RemoteOperation::RunShellCommand { .. } | RemoteOperation::RunCommand { .. } => {
+                "Command"
+            }
+            RemoteOperation::CloseShell { .. } => "Close shell",
+            RemoteOperation::TestPort { .. } => "Port probe",
+            RemoteOperation::UploadFile { .. }
+            | RemoteOperation::BeginUploadFile { .. }
+            | RemoteOperation::UploadFileChunk { .. }
+            | RemoteOperation::CompleteUploadFile { .. }
+            | RemoteOperation::AbortUploadFile { .. } => "File upload",
+            RemoteOperation::DownloadFile { .. }
+            | RemoteOperation::AuthorizeDownloadFile { .. }
+            | RemoteOperation::DownloadFileChunk { .. } => "File download",
+            RemoteOperation::GetFileMetadata { .. } => "File metadata",
+            RemoteOperation::MoveFile { .. } | RemoteOperation::DeleteFile { .. } => {
+                "File management"
+            }
+            RemoteOperation::CreateTcpForward { .. } => "Create TCP forward",
+            RemoteOperation::TcpExchange { .. } => "TCP exchange",
+            RemoteOperation::ListProcesses | RemoteOperation::TerminateProcess { .. } => {
+                "Process management"
+            }
+            RemoteOperation::ListServices | RemoteOperation::ControlService { .. } => {
+                "Service management"
+            }
+            RemoteOperation::PowerControl { .. } => "Power control",
+            RemoteOperation::OpenSerial { .. }
+            | RemoteOperation::ListSerial
+            | RemoteOperation::WriteSerial { .. }
+            | RemoteOperation::RunSerialQuery { .. }
+            | RemoteOperation::RunSerialBatch { .. }
+            | RemoteOperation::CloseSerial { .. } => "Serial operation",
+            RemoteOperation::RunSsh { .. } => "SSH command",
+            RemoteOperation::CloseConnection => "Close connection",
+            RemoteOperation::HumanTakeover => "Human takeover",
+            RemoteOperation::ReleaseHumanTakeover => "Release human takeover",
+            RemoteOperation::EmergencyStop => "Emergency stop",
+            RemoteOperation::CancelRequest { .. } => "Cancel request",
+            RemoteOperation::VisualObserve { .. } => "Visual observe",
+            RemoteOperation::VisualWaitFor { .. } => "Wait for visual state",
+            RemoteOperation::VisualInvoke { .. } => "Visual control action",
+            RemoteOperation::VisualTypeText { .. } => "Visual text input",
+            RemoteOperation::VisualSendInput { .. } => "Visual mouse/keyboard input",
+            RemoteOperation::VisualStop => "Stop visual session",
+        };
+    }
     match operation {
         RemoteOperation::DescribeHostCapabilities => "发现宿主业务能力",
         RemoteOperation::QueryHostCapability { .. } => "查询宿主业务数据",
@@ -3340,5 +3603,304 @@ mod tests {
             MAX_CLOSED_SERIAL_REQUESTS
         );
         assert!(observer.serial_streams.is_empty());
+    }
+
+    fn contains_cjk(text: &str) -> bool {
+        text.chars().any(|ch| {
+            matches!(
+                ch,
+                '\u{3000}'..='\u{303F}'
+                    | '\u{4E00}'..='\u{9FFF}'
+                    | '\u{FF00}'..='\u{FFEF}'
+            )
+        })
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn english_mode_emits_natural_english_logs_without_chinese_characters() {
+        let language = AgentUiLanguage::default();
+        language.set(remoteops_domain::TargetUiLanguage::EnUs);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let mut observer = LogObserver::new(Some(sender)).with_ui_language(language);
+
+        // 1) Shell open / command / closed / failure / cancel / close
+        let open_req = metadata_request(RemoteOperation::OpenShell {
+            shell: ShellKind::PowerShell,
+        });
+        observer.record_request(&open_req, Some(ShellKind::PowerShell));
+        let open_resp = shell_response(&open_req, Some(0), "", None);
+        let open_ev = response_event(
+            &open_req,
+            1,
+            EventPayload::OperationCompleted {
+                exit_code: Some(0),
+                summary: String::new(),
+            },
+        );
+        observer.annotate_response_event(&open_req, &open_resp, &open_ev);
+        observer.observe(&WireMessage::RemoteEvent(open_ev));
+
+        let cmd_req = metadata_request(RemoteOperation::RunShellCommand {
+            shell_id: ShellId::new(),
+            shell: ShellKind::PowerShell,
+            command: "Get-Date".into(),
+            readonly: false,
+        });
+        observer.record_request(&cmd_req, Some(ShellKind::PowerShell));
+        observe(
+            &mut observer,
+            cmd_req.session_id,
+            cmd_req.request_id,
+            EventPayload::OperationStarted,
+        );
+        observe(
+            &mut observer,
+            cmd_req.session_id,
+            cmd_req.request_id,
+            output(&"line\n".repeat(MAX_OUTPUT_LINES + 5)),
+        );
+        observe(
+            &mut observer,
+            cmd_req.session_id,
+            cmd_req.request_id,
+            output(&format!("{}\n", "a".repeat(MAX_LINE_BYTES + 16))),
+        );
+        let cmd_resp = shell_response(
+            &cmd_req,
+            Some(2),
+            "",
+            Some(serde_json::json!({"shell_closed": true})),
+        );
+        let cmd_done = response_event(
+            &cmd_req,
+            2,
+            EventPayload::OperationCompleted {
+                exit_code: Some(2),
+                summary: String::new(),
+            },
+        );
+        observer.annotate_response_event(&cmd_req, &cmd_resp, &cmd_done);
+        observer.observe(&WireMessage::RemoteEvent(cmd_done));
+
+        let fail_req = metadata_request(RemoteOperation::RunCommand {
+            shell: ShellKind::Cmd,
+            command: "dir".into(),
+            readonly: true,
+        });
+        observer.record_request(&fail_req, None);
+        observe(
+            &mut observer,
+            fail_req.session_id,
+            fail_req.request_id,
+            EventPayload::OperationFailed {
+                code: "failed".into(),
+                message: "boom".into(),
+            },
+        );
+
+        let cancel_req = metadata_request(RemoteOperation::EmergencyStop);
+        observer.record_request(&cancel_req, None);
+        observe(
+            &mut observer,
+            cancel_req.session_id,
+            cancel_req.request_id,
+            EventPayload::OperationCancelled,
+        );
+
+        let close_req = metadata_request(RemoteOperation::CloseShell {
+            shell_id: ShellId::new(),
+        });
+        observer.record_request(&close_req, Some(ShellKind::PowerShell));
+        let close_resp = shell_response(&close_req, Some(0), "", None);
+        let close_ev = response_event(
+            &close_req,
+            3,
+            EventPayload::OperationCompleted {
+                exit_code: Some(0),
+                summary: String::new(),
+            },
+        );
+        observer.annotate_response_event(&close_req, &close_resp, &close_ev);
+        observer.observe(&WireMessage::RemoteEvent(close_ev));
+
+        // 2) SSH connecting & resource progress
+        observer.ssh_connecting(RequestId::new());
+        for stage in [
+            "waiting",
+            "download",
+            "verify",
+            "extract",
+            "cached",
+            "starting",
+            "ready",
+            "cancelled",
+            "failed",
+        ] {
+            observer.resource_progress(
+                RequestId::new(),
+                &remoteops_resources::PreparationProgress {
+                    tool_id: "tool-demo".into(),
+                    stage: stage.into(),
+                    completed: 2 * 1_048_576,
+                    total: Some(4 * 1_048_576),
+                    bytes_per_second: 512 * 1024,
+                },
+            );
+        }
+
+        // 3) Serial hints, echo hiding, binary output, sensitive line masking, writes
+        let serial_session = SessionId::new();
+        let serial_resource = SerialSessionId::new();
+        let serial_req = RequestId::new();
+        observer.open_serial(serial_session, serial_resource, serial_req, EventSource::Ai);
+        observer.serial_output(serial_session, serial_resource, b"Password:");
+        let serial_query = metadata_request(RemoteOperation::RunSerialQuery {
+            serial_session_id: serial_resource.to_string(),
+            command: "TopSecretPass".into(),
+            line_ending: remoteops_domain::SerialLineEnding::Cr,
+            profile: remoteops_domain::SerialTerminalProfile::HuaweiVrp,
+            overall_timeout_millis: 1000,
+            idle_timeout_millis: 100,
+            max_bytes: 4096,
+            max_pages: 1,
+            readonly: true,
+        });
+        observer.record_request(&serial_query, None);
+        observer.serial_output(serial_session, serial_resource, b"TopSecretPass\r\nrouter#");
+        observer.serial_output(
+            serial_session,
+            serial_resource,
+            b"\xfflocal-user admin password cipher secret123\n",
+        );
+        let serial_write_req = RemoteRequest {
+            request_id: RequestId::new(),
+            session_id: serial_session,
+            source: EventSource::Ai,
+            operation: RemoteOperation::WriteSerial {
+                serial_session_id: serial_resource.to_string(),
+                byte_count: 5,
+                sha256: String::new(),
+            },
+            approval_id: None,
+            payload_base64: None,
+            control_proof: None,
+        };
+        observer.serial_write(&serial_write_req, b"hello");
+        observer.serial_write(&serial_write_req, &[0x01, 0x02, 0xff]);
+        let batch_req = metadata_request(RemoteOperation::RunSerialBatch {
+            serial_session_id: serial_resource.to_string(),
+            commands: vec!["display version".into(), "display clock".into()],
+            expect_rules: Vec::new(),
+            stop_on_error: true,
+            max_expect_rounds: 1,
+            per_command_timeout_millis: 1000,
+            line_ending: remoteops_domain::SerialLineEnding::Cr,
+            profile: remoteops_domain::SerialTerminalProfile::HuaweiVrp,
+            overall_timeout_millis: 1000,
+            idle_timeout_millis: 100,
+            max_bytes_per_command: 4096,
+            max_pages_per_command: 1,
+            readonly: true,
+        });
+        observer.record_request(&batch_req, None);
+        let redacted_summary = observer.serial_result(
+            serial_session,
+            serial_resource,
+            "local-user admin password cipher secret123\n",
+        );
+        assert!(redacted_summary.contains("[Sensitive line masked]"));
+        assert!(!contains_cjk(&redacted_summary));
+        observer.close_serial(serial_session, serial_resource);
+
+        // 4) Truncation in safe_text_for_language
+        let truncated = safe_text_for_language(&Redactor::default(), &"x".repeat(2500), true);
+        assert!(truncated.ends_with("[Content truncated]"));
+        assert!(!contains_cjk(&truncated));
+
+        // 5) Check every operation_label in English has no CJK
+        let all_ops = [
+            RemoteOperation::DescribeHostCapabilities,
+            RemoteOperation::QueryHostCapability {
+                instance_id: "inst".into(),
+                capability_id: "cap".into(),
+                version: "1.0.0".into(),
+                arguments: serde_json::json!({}),
+            },
+            RemoteOperation::GetTargetContext,
+            RemoteOperation::ListResourceTools,
+            RemoteOperation::OpenShell {
+                shell: ShellKind::Cmd,
+            },
+            RemoteOperation::CloseShell {
+                shell_id: ShellId::new(),
+            },
+            RemoteOperation::TestPort {
+                host: "127.0.0.1".into(),
+                port: 80,
+            },
+            RemoteOperation::ListProcesses,
+            RemoteOperation::ListServices,
+            RemoteOperation::ListSerial,
+            RemoteOperation::CloseConnection,
+            RemoteOperation::HumanTakeover,
+            RemoteOperation::ReleaseHumanTakeover,
+            RemoteOperation::EmergencyStop,
+            RemoteOperation::CancelRequest {
+                request_id: RequestId::new(),
+            },
+            RemoteOperation::VisualObserve {
+                include_screenshot: false,
+                include_ui_tree: false,
+            },
+            RemoteOperation::VisualWaitFor {
+                condition: "{}".into(),
+                timeout_millis: 100,
+            },
+            RemoteOperation::VisualStop,
+        ];
+        for op in &all_ops {
+            let label = operation_label(op, true);
+            assert!(!label.is_empty() && !contains_cjk(label), "label={label}");
+        }
+
+        // 6) Collect all emitted events and verify English & zero CJK
+        let mut texts = Vec::new();
+        for event in receiver.try_iter() {
+            match event {
+                AgentEvent::OperationLog(log) => texts.push(log.message),
+                AgentEvent::OperationPresentation { text, .. } => texts.push(text),
+                _ => {}
+            }
+        }
+        assert!(texts.len() >= 4);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("PowerShell persistent shell opened"))
+        );
+        assert!(texts.iter().any(|t| t.contains("Completed · exit code 2")));
+        assert!(texts.iter().any(|t| t.contains("Execution failed: boom")));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Establishing SSH connection"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Device waiting for authentication input"))
+        );
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Device returned to command prompt"))
+        );
+        for text in &texts {
+            assert!(
+                !contains_cjk(text),
+                "English operation log must not contain Chinese characters: {text}"
+            );
+        }
     }
 }

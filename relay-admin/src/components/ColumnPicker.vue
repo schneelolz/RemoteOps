@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { state, toggleVisibleColumn } from "../services/operations";
+import { t } from "../i18n";
 defineProps<{
   scope: "agents" | "sessions";
   definitions: { key: string; label: string }[];
@@ -7,7 +8,7 @@ defineProps<{
 </script>
 <template>
   <details class="column-picker">
-    <summary class="btn btn-secondary">显示列</summary>
+    <summary class="btn btn-secondary">{{ t("common.columns") }}</summary>
     <div class="column-picker-menu">
       <label
         v-for="column in definitions"

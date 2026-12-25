@@ -3,6 +3,7 @@ import { computed, nextTick, watch } from "vue";
 import { useRoute } from "vue-router";
 import { Plus, Upload } from "@lucide/vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
 import type { Catalog, ManagedTool, SyncStatus } from "../models";
 import EmptyState from "../components/EmptyState.vue";
 import ToolInsightsPanel from "../components/ToolInsightsPanel.vue";
@@ -14,13 +15,13 @@ const catalog = computed(() => tc.snapshot as Catalog | null);
 const disabled = computed(() => tc.busy || tc.loading || !catalog.value);
 const tools = computed(() =>
   (catalog.value?.tools || []).filter(
-    (t) =>
+    (item) =>
       (!tc.keyword ||
-        `${t.name} ${t.id} ${t.purpose}`
+        `${item.name} ${item.id} ${item.purpose}`
           .toLowerCase()
           .includes(tc.keyword.toLowerCase())) &&
       (tc.filter === "all" ||
-        (tc.filter === "enabled" ? t.enabled : !t.enabled)),
+        (tc.filter === "enabled" ? item.enabled : !item.enabled)),
   ),
 );
 const toolPages = computed(() =>
@@ -51,22 +52,22 @@ watch(
 function changeToolPage(delta: number) {
   tc.listPage = Math.max(1, Math.min(toolPages.value, toolPage.value + delta));
 }
-const labels: Record<SyncStatus, string> = {
-  synced: "已同步",
-  pending: "等待确认",
-  update_pending: "目录待更新",
-  apply_failed: "应用失败",
-  offline: "节点离线",
-  upgrade_required: "需要升级 Agent",
-};
-const notes: Record<SyncStatus, string> = {
-  synced: "已应用当前目录",
-  pending: "尚未收到本次连接的应用确认",
-  update_pending: "等待应用最新目录",
-  apply_failed: "目录应用失败，请检查 Agent",
-  offline: "连接未就绪，重新连接后确认",
-  upgrade_required: "当前 Agent 不支持工具目录同步",
-};
+const labels = computed<Record<SyncStatus, string>>(() => ({
+  synced: t("tools.sync.status.synced"),
+  pending: t("tools.sync.status.pending"),
+  update_pending: t("tools.sync.status.update_pending"),
+  apply_failed: t("tools.sync.status.apply_failed"),
+  offline: t("tools.sync.status.offline"),
+  upgrade_required: t("tools.sync.status.upgrade_required"),
+}));
+const notes = computed<Record<SyncStatus, string>>(() => ({
+  synced: t("tools.sync.notes.synced"),
+  pending: t("tools.sync.notes.pending"),
+  update_pending: t("tools.sync.notes.update_pending"),
+  apply_failed: t("tools.sync.notes.apply_failed"),
+  offline: t("tools.sync.notes.offline"),
+  upgrade_required: t("tools.sync.notes.upgrade_required"),
+}));
 const nodes = computed(() =>
   (catalog.value?.nodes || []).map((n) => ({
     ...n,
@@ -75,7 +76,7 @@ const nodes = computed(() =>
 );
 const counts = computed(() =>
   Object.fromEntries(
-    Object.keys(labels).map((key) => [
+    Object.keys(labels.value).map((key) => [
       key,
       nodes.value.filter((n) => n.sync_status === key).length,
     ]),
@@ -102,26 +103,39 @@ function changePage(delta: number) {
   tc.nodePage = Math.max(1, Math.min(pages.value, page.value + delta));
   document.querySelector(".tools-sync-scroll")?.scrollTo({ top: 0 });
 }
-function packages(t: ManagedTool) {
-  return t.versions.flatMap((v) => v.packages);
+function packages(item: ManagedTool) {
+  return item.versions.flatMap((v) => v.packages);
 }
-function platformStatus(t: ManagedTool) {
-  const p = packages(t);
-  return p.some((p) =>
-    p.tests.some(
-      (x) => x.status === "passed" && (!p.tool.requires_desktop || x.desktop),
-    ),
-  )
-    ? "有通过记录"
-    : p.some((p) => p.tests.some((x) => x.status === "failed"))
-      ? "有失败记录"
-      : "尚未验证";
+function platformStatusKey(
+  item: ManagedTool,
+): "passed" | "failed" | "untested" {
+  const p = packages(item);
+  if (
+    p.some((pkg) =>
+      pkg.tests.some(
+        (x) =>
+          x.status === "passed" && (!pkg.tool.requires_desktop || x.desktop),
+      ),
+    )
+  ) {
+    return "passed";
+  }
+  if (p.some((pkg) => pkg.tests.some((x) => x.status === "failed"))) {
+    return "failed";
+  }
+  return "untested";
 }
-function platformBadgeClass(t: ManagedTool) {
-  const status = platformStatus(t);
-  return status === "有通过记录"
+function platformStatus(item: ManagedTool) {
+  const key = platformStatusKey(item);
+  if (key === "passed") return t("tools.list.testPassed");
+  if (key === "failed") return t("tools.list.testFailed");
+  return t("tools.list.testUntested");
+}
+function platformBadgeClass(item: ManagedTool) {
+  const key = platformStatusKey(item);
+  return key === "passed"
     ? "badge-online"
-    : status === "有失败记录"
+    : key === "failed"
       ? "badge-danger"
       : "badge-offline";
 }
@@ -134,7 +148,7 @@ function platformBadgeClass(t: ManagedTool) {
       'table-page-viewport': section === 'list',
     }"
   >
-    <nav class="tools-mobile-nav" aria-label="工具中心子菜单">
+    <nav class="tools-mobile-nav" :aria-label="t('tools.mobileNavAriaLabel')">
       <RouterLink
         v-for="s in c.TOOL_SECTIONS"
         :key="s[0]"
@@ -149,23 +163,23 @@ function platformBadgeClass(t: ManagedTool) {
         <h1 class="page-title" tabindex="-1">
           {{
             section === "settings"
-              ? "全局设置"
+              ? t("tools.sections.settings")
               : section === "sync"
-                ? "节点同步状态"
+                ? t("tools.sections.sync")
                 : section === "insights"
-                  ? "统计与反馈"
-                  : "工具列表"
+                  ? t("tools.sections.insights")
+                  : t("tools.sections.list")
           }}
         </h1>
         <p class="page-desc">
           {{
             section === "settings"
-              ? "管理工具中心总开关与全局使用指引。"
+              ? t("tools.descriptions.settings")
               : section === "sync"
-                ? "查看 Agent 应用工具目录配置的情况。"
+                ? t("tools.descriptions.sync")
                 : section === "insights"
-                  ? "查看中继自动统计的使用指标、失败分布与 AI 提交的脱敏问题反馈。"
-                  : "维护工具资料、版本包与平台测试。"
+                  ? t("tools.descriptions.insights")
+                  : t("tools.descriptions.list")
           }}
         </p>
       </div>
@@ -177,7 +191,7 @@ function platformBadgeClass(t: ManagedTool) {
           @click="c.openToolCenterEditor()"
         >
           <Plus :size="15" aria-hidden="true" />
-          <span>新增工具</span>
+          <span>{{ t("tools.settings.addToolBtn") }}</span>
         </button>
       </div>
     </header>
@@ -186,20 +200,30 @@ function platformBadgeClass(t: ManagedTool) {
     <template v-if="section === 'settings'">
       <section class="card compact-policy-bar">
         <div class="compact-policy-main">
-          <h2 class="compact-policy-title">工具分发与运行</h2>
+          <h2 class="compact-policy-title">
+            {{ t("tools.settings.policyTitle") }}
+          </h2>
           <span
             class="badge"
             :class="catalog?.enabled ? 'badge-online' : 'badge-offline'"
           >
             <span class="badge-dot" aria-hidden="true"></span>
-            {{ catalog?.enabled ? "已开启" : "已关闭" }}
+            {{
+              catalog?.enabled
+                ? t("tools.settings.policyOn")
+                : t("tools.settings.policyOff")
+            }}
           </span>
-          <span class="tag">修订 #{{ catalog?.revision ?? "—" }}</span>
+          <span class="tag">{{
+            t("tools.settings.revisionTag", {
+              revision: catalog?.revision ?? "—",
+            })
+          }}</span>
           <span class="compact-policy-hint">
             {{
               catalog?.enabled
-                ? "Agent 可按现有授权运行已启用的工具。"
-                : "当前关闭；可维护资料与测试记录，开启后才允许分发、启动与调用。"
+                ? t("tools.settings.policyOnHint")
+                : t("tools.settings.policyOffHint")
             }}
           </span>
         </div>
@@ -207,7 +231,7 @@ function platformBadgeClass(t: ManagedTool) {
           <input
             type="checkbox"
             role="switch"
-            aria-label="工具中心全局开关"
+            :aria-label="t('tools.settings.switchAriaLabel')"
             :checked="catalog?.enabled"
             :disabled="disabled"
             @change="
@@ -216,17 +240,21 @@ function platformBadgeClass(t: ManagedTool) {
                   action: 'set_policy',
                   enabled: ($event.target as HTMLInputElement).checked,
                 },
-                '全局开关已更新',
+                t('tools.settings.policyUpdatedToast'),
               )
             "
           />
-          <span>{{ catalog?.enabled ? "已开启" : "已关闭" }}</span>
+          <span>{{
+            catalog?.enabled
+              ? t("tools.settings.policyOn")
+              : t("tools.settings.policyOff")
+          }}</span>
         </label>
       </section>
 
       <section class="card tools-guide">
         <div class="tools-guide-heading">
-          <h2 class="section-title">全局介绍与选择指南</h2>
+          <h2 class="section-title">{{ t("tools.settings.guideTitle") }}</h2>
           <button
             v-if="tc.guideDraft === null"
             id="tool-guide-edit"
@@ -234,14 +262,16 @@ function platformBadgeClass(t: ManagedTool) {
             :disabled="disabled"
             @click="c.editToolGuide()"
           >
-            编辑说明
+            {{ t("tools.settings.editGuideBtn") }}
           </button>
         </div>
         <pre v-if="tc.guideDraft === null" class="tools-guide-text">{{
-          catalog?.guide_markdown || "尚未填写全局说明。"
+          catalog?.guide_markdown || t("tools.settings.guideEmpty")
         }}</pre>
         <form v-else @submit="c.saveToolGuide">
-          <label class="input-label" for="tool-guide-input">全局说明</label>
+          <label class="input-label" for="tool-guide-input">{{
+            t("tools.settings.guideLabel")
+          }}</label>
           <textarea
             id="tool-guide-input"
             v-model="tc.guideDraft"
@@ -266,7 +296,7 @@ function platformBadgeClass(t: ManagedTool) {
               :disabled="tc.busy || !!tc.guideDraft"
               @click="c.useToolGuideTemplate()"
             >
-              填入模板
+              {{ t("tools.settings.fillTemplateBtn") }}
             </button>
             <button
               type="button"
@@ -274,10 +304,12 @@ function platformBadgeClass(t: ManagedTool) {
               :disabled="tc.busy"
               @click="c.cancelToolGuide()"
             >
-              取消
+              {{ t("common.cancel") }}
             </button>
             <button type="submit" class="btn btn-primary" :disabled="tc.busy">
-              {{ tc.busy ? "正在保存…" : "保存说明" }}
+              {{
+                tc.busy ? t("common.saving") : t("tools.settings.saveGuideBtn")
+              }}
             </button>
           </div>
         </form>
@@ -293,7 +325,7 @@ function platformBadgeClass(t: ManagedTool) {
         <div
           class="tools-sync-summary"
           role="group"
-          aria-label="按同步状态快速筛选"
+          :aria-label="t('tools.sync.filterAriaLabel')"
         >
           <button
             v-for="(label, key) in labels"
@@ -315,13 +347,15 @@ function platformBadgeClass(t: ManagedTool) {
 
         <div class="filter-toolbar tools-toolbar compact-toolbar">
           <div class="input-group toolbar-search">
-            <label for="tools-node-search" class="sr-only">搜索节点</label>
+            <label for="tools-node-search" class="sr-only">{{
+              t("tools.sync.searchLabel")
+            }}</label>
             <input
               id="tools-node-search"
               class="input"
               type="search"
               :value="tc.nodeKeyword"
-              placeholder="搜索节点名称或 Agent 标识…"
+              :placeholder="t('tools.sync.searchPlaceholder')"
               @input="
                 c.filterToolNodes(
                   ($event.target as HTMLInputElement).value,
@@ -331,7 +365,9 @@ function platformBadgeClass(t: ManagedTool) {
             />
           </div>
           <div class="input-group toolbar-select">
-            <label for="tools-node-filter" class="sr-only">同步状态</label>
+            <label for="tools-node-filter" class="sr-only">{{
+              t("tools.sync.statusSelectLabel")
+            }}</label>
             <select
               id="tools-node-filter"
               class="select"
@@ -343,7 +379,7 @@ function platformBadgeClass(t: ManagedTool) {
                 )
               "
             >
-              <option value="all">全部状态</option>
+              <option value="all">{{ t("common.allStatuses") }}</option>
               <option v-for="(label, key) in labels" :key="key" :value="key">
                 {{ label }}
               </option>
@@ -354,23 +390,26 @@ function platformBadgeClass(t: ManagedTool) {
         <div class="table-container tools-sync-container">
           <div class="table-header-bar">
             <span class="table-helper-text">
-              目录版本 <strong>#{{ catalog?.revision ?? "尚未读取" }}</strong> ·
-              工具包运行时按需下载
+              {{
+                t("tools.sync.catalogRevisionLine", {
+                  revision: catalog?.revision ?? t("common.notLoaded"),
+                })
+              }}
             </span>
           </div>
           <div
             class="table-wrapper tools-sync-scroll"
             role="region"
-            aria-label="节点目录同步列表"
+            :aria-label="t('tools.sync.listRegionAriaLabel')"
             tabindex="0"
           >
             <table class="ops-table tools-sync-table">
               <thead>
                 <tr>
-                  <th>节点</th>
-                  <th>状态</th>
-                  <th>已应用目录版本</th>
-                  <th>说明</th>
+                  <th>{{ t("tools.sync.colNode") }}</th>
+                  <th>{{ t("tools.sync.colStatus") }}</th>
+                  <th>{{ t("tools.sync.colAppliedRevision") }}</th>
+                  <th>{{ t("tools.sync.colNote") }}</th>
                 </tr>
               </thead>
               <tbody>
@@ -397,38 +436,48 @@ function platformBadgeClass(t: ManagedTool) {
                       {{ labels[n.sync_status] }}
                     </span>
                   </td>
-                  <td class="font-mono">
-                    {{ n.applied_revision ?? "尚未确认" }}
+                  <td
+                    class="font-mono"
+                    :data-label="t('tools.sync.appliedRevisionLabel')"
+                  >
+                    {{ n.applied_revision ?? t("tools.sync.unconfirmed") }}
                   </td>
                   <td>{{ notes[n.sync_status] }}</td>
                 </tr>
                 <tr v-if="!rows.length">
                   <td colspan="4">
-                    {{ tc.loading ? "正在读取…" : "暂无匹配节点" }}
+                    {{
+                      tc.loading
+                        ? t("tools.sync.loadingText")
+                        : t("tools.sync.emptyText")
+                    }}
                   </td>
                 </tr>
               </tbody>
             </table>
           </div>
           <footer class="tools-pagination">
-            <span role="status"
-              >共 {{ filtered.length }} 个节点 · 第 {{ page }} /
-              {{ pages }} 页</span
-            >
+            <span role="status">{{
+              t("tools.sync.paginationStatus", {
+                total: filtered.length,
+                page,
+                pages,
+              })
+            }}</span>
             <div>
               <button
                 class="btn btn-secondary btn-sm"
                 :disabled="page <= 1"
                 @click="changePage(-1)"
               >
-                上一页
+                {{ t("common.prevPage") }}
               </button>
               <button
                 class="btn btn-secondary btn-sm"
                 :disabled="page >= pages"
                 @click="changePage(1)"
               >
-                下一页
+                {{ t("common.nextPage") }}
               </button>
             </div>
           </footer>
@@ -439,21 +488,25 @@ function platformBadgeClass(t: ManagedTool) {
     <template v-else>
       <div class="filter-toolbar tools-toolbar compact-toolbar">
         <div class="input-group toolbar-search">
-          <label for="tools-search" class="sr-only">搜索工具</label>
+          <label for="tools-search" class="sr-only">{{
+            t("tools.list.searchLabel")
+          }}</label>
           <input
             id="tools-search"
             v-model="tc.keyword"
             class="input"
             type="search"
-            placeholder="搜索名称、标识或用途…"
+            :placeholder="t('tools.list.searchPlaceholder')"
           />
         </div>
         <div class="input-group toolbar-select">
-          <label for="tools-filter" class="sr-only">启用状态</label>
+          <label for="tools-filter" class="sr-only">{{
+            t("tools.list.filterLabel")
+          }}</label>
           <select id="tools-filter" v-model="tc.filter" class="select">
-            <option value="all">全部工具</option>
-            <option value="enabled">已启用</option>
-            <option value="disabled">未启用</option>
+            <option value="all">{{ t("tools.list.filterAll") }}</option>
+            <option value="enabled">{{ t("common.status.enabled") }}</option>
+            <option value="disabled">{{ t("common.status.disabled") }}</option>
           </select>
         </div>
         <button
@@ -462,7 +515,7 @@ function platformBadgeClass(t: ManagedTool) {
           @click="c.openToolPackageImport()"
         >
           <Upload :size="14" aria-hidden="true" />
-          <span>上传 / 导入包</span>
+          <span>{{ t("tools.list.uploadImportBtn") }}</span>
         </button>
       </div>
 
@@ -471,59 +524,65 @@ function platformBadgeClass(t: ManagedTool) {
           <table class="ops-table tools-table">
             <thead>
               <tr>
-                <th>工具／用途</th>
-                <th>版本与平台</th>
-                <th>文件校验</th>
-                <th>平台测试</th>
-                <th>启用状态</th>
-                <th>操作</th>
+                <th>{{ t("tools.list.colToolPurpose") }}</th>
+                <th>{{ t("tools.list.colVersionsPlatforms") }}</th>
+                <th>{{ t("tools.list.colVerification") }}</th>
+                <th>{{ t("tools.list.colPlatformTests") }}</th>
+                <th>{{ t("tools.list.colEnabledStatus") }}</th>
+                <th>{{ t("common.actions") }}</th>
               </tr>
             </thead>
             <tbody>
-              <tr v-for="t in visibleTools" :key="t.id">
+              <tr v-for="item in visibleTools" :key="item.id">
                 <td>
-                  <strong class="table-primary-text">{{ t.name }}</strong>
-                  <div class="table-secondary-text font-mono">{{ t.id }}</div>
-                  <p class="tools-purpose">{{ t.purpose }}</p>
+                  <strong class="table-primary-text">{{ item.name }}</strong>
+                  <div class="table-secondary-text font-mono">
+                    {{ item.id }}
+                  </div>
+                  <p class="tools-purpose">{{ item.purpose }}</p>
                 </td>
                 <td>
                   <div class="table-primary-text">
-                    {{ t.versions.length }} 个版本 /
-                    {{ packages(t).length }} 个包
+                    {{
+                      t("tools.list.versionsPackagesCount", {
+                        versions: item.versions.length,
+                        packages: packages(item).length,
+                      })
+                    }}
                   </div>
                   <div class="table-secondary-text">
                     {{
                       [
                         ...new Set(
-                          packages(t).flatMap((p) =>
+                          packages(item).flatMap((p) =>
                             p.tool.platforms.map((x) => x.os + " / " + x.arch),
                           ),
                         ),
-                      ].join("、")
+                      ].join(", ")
                     }}
                   </div>
                 </td>
-                <td>
+                <td :data-label="t('tools.list.colVerification')">
                   <span
                     class="badge"
                     :class="
-                      packages(t).length &&
-                      packages(t).every((p) => p.file_verified)
+                      packages(item).length &&
+                      packages(item).every((p) => p.file_verified)
                         ? 'badge-online'
                         : 'badge-info'
                     "
                   >
                     {{
-                      packages(t).length &&
-                      packages(t).every((p) => p.file_verified)
-                        ? "校验通过"
-                        : "待校验"
+                      packages(item).length &&
+                      packages(item).every((p) => p.file_verified)
+                        ? t("tools.list.verified")
+                        : t("tools.list.pendingVerify")
                     }}
                   </span>
                 </td>
-                <td>
-                  <span class="badge" :class="platformBadgeClass(t)">{{
-                    platformStatus(t)
+                <td :data-label="t('tools.list.colPlatformTests')">
+                  <span class="badge" :class="platformBadgeClass(item)">{{
+                    platformStatus(item)
                   }}</span>
                 </td>
                 <td>
@@ -531,38 +590,44 @@ function platformBadgeClass(t: ManagedTool) {
                     <input
                       type="checkbox"
                       role="switch"
-                      :aria-label="'启用' + t.name"
-                      :checked="t.enabled"
+                      :aria-label="
+                        t('tools.list.enableAriaLabel', { name: item.name })
+                      "
+                      :checked="item.enabled"
                       :disabled="disabled"
                       @change="
                         c.toolCenterMutation(
                           {
                             action: 'set_tool_enabled',
-                            tool_id: t.id,
+                            tool_id: item.id,
                             enabled: ($event.target as HTMLInputElement)
                               .checked,
                           },
-                          '工具启用状态已更新',
+                          t('tools.list.enabledUpdatedToast'),
                         )
                       "
                     />
-                    <span>{{ t.enabled ? "已启用" : "未启用" }}</span>
+                    <span>{{
+                      item.enabled
+                        ? t("common.status.enabled")
+                        : t("common.status.disabled")
+                    }}</span>
                   </label>
                 </td>
                 <td>
                   <div class="action-row">
                     <button
                       class="btn btn-secondary btn-sm"
-                      @click="c.selectManagedTool(t.id)"
+                      @click="c.selectManagedTool(item.id)"
                     >
-                      详情
+                      {{ t("common.details") }}
                     </button>
                     <button
                       class="btn btn-secondary btn-sm"
                       :disabled="disabled"
-                      @click="c.openToolCenterEditor(t.id)"
+                      @click="c.openToolCenterEditor(item.id)"
                     >
-                      编辑
+                      {{ t("common.edit") }}
                     </button>
                   </div>
                 </td>
@@ -572,28 +637,41 @@ function platformBadgeClass(t: ManagedTool) {
         </div>
         <EmptyState
           v-else
-          :title="tc.loading ? '正在读取工具目录…' : '暂无匹配工具'"
-          description="调整筛选条件，或上传工具包后登记资料。"
+          :title="
+            tc.loading
+              ? t('tools.list.emptyLoadingTitle')
+              : t('tools.list.emptyNoneTitle')
+          "
+          :description="t('tools.list.emptyDesc')"
         />
         <footer
           v-if="tools.length"
           class="tools-pagination tools-list-pagination"
         >
-          <span role="status"
-            >共 {{ tools.length }} 个工具 · 第 {{ toolPage }} /
-            {{ toolPages }} 页</span
-          >
+          <span role="status">{{
+            t("tools.list.paginationStatus", {
+              total: tools.length,
+              page: toolPage,
+              pages: toolPages,
+            })
+          }}</span>
           <div>
             <label class="page-size-label">
-              <span>每页</span>
+              <span>{{ t("common.perPage") }}</span>
               <select
                 v-model.number="tc.listPageSize"
                 class="select"
-                aria-label="每页工具数"
+                :aria-label="t('tools.list.pageSizeAriaLabel')"
               >
-                <option :value="20">20 项</option>
-                <option :value="50">50 项</option>
-                <option :value="100">100 项</option>
+                <option :value="20">
+                  {{ t("tools.list.pageSizeUnit", { n: 20 }) }}
+                </option>
+                <option :value="50">
+                  {{ t("tools.list.pageSizeUnit", { n: 50 }) }}
+                </option>
+                <option :value="100">
+                  {{ t("tools.list.pageSizeUnit", { n: 100 }) }}
+                </option>
               </select>
             </label>
             <button
@@ -601,14 +679,14 @@ function platformBadgeClass(t: ManagedTool) {
               :disabled="toolPage <= 1"
               @click="changeToolPage(-1)"
             >
-              上一页
+              {{ t("common.prevPage") }}
             </button>
             <button
               class="btn btn-secondary btn-sm"
               :disabled="toolPage >= toolPages"
               @click="changeToolPage(1)"
             >
-              下一页
+              {{ t("common.nextPage") }}
             </button>
           </div>
         </footer>
@@ -616,13 +694,18 @@ function platformBadgeClass(t: ManagedTool) {
 
       <details v-if="catalog?.audit?.length" class="card tools-audit">
         <summary>
-          最近工具管理记录（{{ catalog.audit.slice(0, 20).length }} 条）
+          {{
+            t("tools.list.recentAuditSummary", {
+              count: catalog.audit.slice(0, 20).length,
+            })
+          }}
         </summary>
         <ul>
           <li v-for="(a, i) in catalog.audit.slice(0, 20)" :key="i">
             <span class="font-mono">{{ c.formatApiDate(a.created_at) }}</span> ·
-            <strong>{{ a.actor }}</strong> · {{ a.action }} ·
-            {{ a.result }}（修订 {{ a.revision }}）
+            <strong>{{ a.actor }}</strong> · {{ a.action }} · {{ a.result }} ({{
+              t("tools.list.auditRevision", { revision: a.revision })
+            }})
           </li>
         </ul>
       </details>

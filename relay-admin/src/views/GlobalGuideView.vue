@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { RefreshCw, Save } from "@lucide/vue";
-import { apiFetch } from "../services/core.js";
+import { apiFetch, formatApiDate } from "../services/core.js";
 import { state } from "../services/store.js";
+import { t } from "../i18n";
 
 const MAX_BYTES = 32768;
 const markdown = ref("");
@@ -48,7 +49,8 @@ async function load() {
     updatedAt.value = data?.updated_at || null;
     loaded.value = true;
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "全局指引读取失败";
+    error.value =
+      cause instanceof Error ? cause.message : t("globalGuide.loadFailed");
   } finally {
     loading.value = false;
   }
@@ -73,7 +75,8 @@ async function save() {
     savedMarkdown.value = markdown.value;
     saved.value = true;
   } catch (cause) {
-    error.value = cause instanceof Error ? cause.message : "全局指引保存失败";
+    error.value =
+      cause instanceof Error ? cause.message : t("globalGuide.saveFailed");
   } finally {
     saving.value = false;
   }
@@ -86,21 +89,20 @@ onMounted(load);
   <div class="content-container">
     <header class="page-header">
       <div>
-        <h1 class="page-title" tabindex="-1">RemoteOps 全局指引</h1>
-        <p class="page-desc">
-          维护面向所有 MCP
-          客户端的全局操作说明；工具中心的工具选择指南仍独立维护。
-        </p>
+        <h1 class="page-title" tabindex="-1">{{ t("globalGuide.title") }}</h1>
+        <p class="page-desc">{{ t("globalGuide.desc") }}</p>
       </div>
       <div class="page-header-actions">
-        <span v-if="isDirty" class="badge badge-degraded">有未保存修改</span>
+        <span v-if="isDirty" class="badge badge-degraded">{{
+          t("common.unsavedChanges")
+        }}</span>
         <button
           class="btn btn-secondary btn-sm"
           :disabled="loading"
           @click="load"
         >
           <RefreshCw :size="14" aria-hidden="true" />
-          <span>{{ loading ? "读取中…" : "重新读取" }}</span>
+          <span>{{ loading ? t("common.loading") : t("common.reload") }}</span>
         </button>
       </div>
     </header>
@@ -108,14 +110,23 @@ onMounted(load);
     <form class="card guide-form" @submit.prevent="save">
       <div class="card-header-row">
         <div class="guide-meta">
-          <span class="tag">修订 #{{ revision }}</span>
+          <span class="tag">{{
+            t("globalGuide.revisionTag", { revision })
+          }}</span>
           <span v-if="updatedAt" class="table-secondary-text">
-            上次更新：{{ new Date(updatedAt).toLocaleString("zh-CN") }}
+            {{
+              t("globalGuide.lastUpdated", { date: formatApiDate(updatedAt) })
+            }}
           </span>
         </div>
         <span class="table-secondary-text font-mono">
-          {{ usedBytes.toLocaleString() }} /
-          {{ MAX_BYTES.toLocaleString() }} 字节（{{ usedPercent }}%）
+          {{
+            t("globalGuide.bytesCounter", {
+              used: usedBytes.toLocaleString(),
+              max: MAX_BYTES.toLocaleString(),
+              percent: usedPercent,
+            })
+          }}
         </span>
       </div>
 
@@ -128,30 +139,32 @@ onMounted(load);
       </div>
 
       <div class="input-group">
-        <label for="global-guide-markdown" class="input-label"
-          >全局指引正文（Markdown）</label
-        >
+        <label for="global-guide-markdown" class="input-label">{{
+          t("globalGuide.editorLabel")
+        }}</label>
         <textarea
           id="global-guide-markdown"
           v-model="markdown"
           class="input font-mono guide-editor"
           rows="18"
           maxlength="32768"
-          placeholder="在此编写 RemoteOps 全局操作指引与安全边界说明…"
-          aria-label="RemoteOps 全局指引正文"
+          :placeholder="t('globalGuide.editorPlaceholder')"
+          :aria-label="t('globalGuide.editorAriaLabel')"
         />
       </div>
 
       <p v-if="error" class="mcp-error" role="alert">{{ error }}</p>
       <p v-if="saved" class="status-success" role="status">
-        已保存。新 MCP 初始化或显式刷新时会读取该版本。
+        {{ t("globalGuide.savedNotice") }}
       </p>
 
       <div class="mcp-form-actions">
-        <span class="mcp-note">提交时附带期望修订号，防止覆盖并发修改。</span>
+        <span class="mcp-note">{{ t("globalGuide.revisionNote") }}</span>
         <button type="submit" class="btn btn-primary btn-sm" :disabled="saving">
           <Save :size="15" aria-hidden="true" />
-          <span>{{ saving ? "保存中…" : "保存全局指引" }}</span>
+          <span>{{
+            saving ? t("common.savingShort") : t("globalGuide.saveBtn")
+          }}</span>
         </button>
       </div>
     </form>

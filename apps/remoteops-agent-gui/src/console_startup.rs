@@ -26,9 +26,14 @@ pub(super) fn run(args: &Args, profile: ProductProfile) -> std::process::ExitCod
     match result {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(error) => {
+            let translator = remoteops_i18n::Translator::new(
+                args.lang
+                    .unwrap_or_else(remoteops_i18n::Language::detect_system),
+            );
+            let detail = remoteops_agent::redact_diagnostic(&format!("{error:#}"));
             eprintln!(
-                "控制台模式启动失败：{}",
-                remoteops_agent::redact_diagnostic(&format!("{error:#}"))
+                "{}",
+                translator.text_with("agent.startup.console_failed", &[("error", &detail)])
             );
             std::process::ExitCode::FAILURE
         }

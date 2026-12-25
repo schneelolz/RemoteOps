@@ -39,7 +39,7 @@ use widgets::{ButtonKind, card, icon, icon_button, styled_button};
 
 /// `RemoteOps` 原生 GUI 的命令行参数。
 #[derive(Debug, Parser)]
-#[command(version, about = "RemoteOps Windows-first 人工控制端 GUI")]
+#[command(version, about = "RemoteOps Windows-first Controller GUI")]
 struct Args {
     /// Relay TLS 地址。
     #[arg(long, env = "REMOTEOPS_RELAY")]
@@ -111,8 +111,8 @@ enum InputMode {
 impl InputMode {
     fn label(self, translator: &Translator) -> String {
         translator.text(match self {
-            Self::AskAi => "controller.input.ask_ai",
-            Self::DirectExecute => "controller.input.direct_execute",
+            Self::AskAi => "controller.composer.ask_ai",
+            Self::DirectExecute => "controller.composer.execute",
         })
     }
 }
@@ -389,14 +389,8 @@ impl RemoteOpsApp {
             translator.text("app.controller_title"),
         ));
 
-        let has_live_config = args.relay.is_some()
-            && args.server_name.is_some()
-            && args.ca_cert.is_some()
-            && args.controller_token.is_some()
-            && args.owner_id.is_some()
-            && !args.demo;
-        let saved_ai_settings = AiSettingsStore::load().ok().flatten();
-        let saved_ai_token = AiSettingsStore::read_token().ok().flatten();
+        let saved_ai_settings = AiSettingsStore::load(language).ok().flatten();
+        let saved_ai_token = AiSettingsStore::read_token(language).ok().flatten();
         let cli_base_url = args.ai_base_url.take();
         let cli_api_key = args.ai_api_key.take();
         let ai_settings_form = cli_base_url.as_ref().map_or_else(
@@ -411,7 +405,7 @@ impl RemoteOpsApp {
         let ai_token_available = active_ai_token.is_some();
         let ai = active_ai_token.and_then(|api_key| {
             ai_settings_form
-                .normalized()
+                .normalized(language)
                 .ok()
                 .map(|settings| AiClientConfig {
                     base_url: settings.base_url,
@@ -422,20 +416,25 @@ impl RemoteOpsApp {
         });
         let ai_configured = ai.is_some();
         let approval_mode = ApprovalMode::from(args.permission_mode);
-        let backend = if has_live_config {
-            spawn_live(LiveConfig {
-                relay_address: args.relay.expect("已检查 Relay 地址"),
-                server_name: args.server_name.expect("已检查 Relay 服务名"),
-                ca_certificate: args.ca_cert.expect("已检查 CA 证书"),
-                controller_token: args.controller_token.expect("已检查人工 Token"),
-                owner_id: args.owner_id.expect("已检查 Controller Owner ID"),
-                permission_mode: args.permission_mode.into(),
-                audit_log: args.audit_log,
-                reconnect_seconds: args.reconnect_seconds,
-                ai,
+        let live_config = (!args.demo)
+            .then(|| {
+                Some(LiveConfig {
+                    relay_address: args.relay?,
+                    server_name: args.server_name?,
+                    ca_certificate: args.ca_cert?,
+                    controller_token: args.controller_token?,
+                    owner_id: args.owner_id?,
+                    permission_mode: args.permission_mode.into(),
+                    audit_log: args.audit_log,
+                    reconnect_seconds: args.reconnect_seconds,
+                    ai,
+                })
             })
-        } else {
-            spawn_demo()
+            .flatten();
+        let has_live_config = live_config.is_some();
+        let backend = match live_config {
+            Some(config) => spawn_live(config, language),
+            None => spawn_demo(language),
         };
 
         Self {
@@ -490,6 +489,7 @@ impl RemoteOpsApp {
     /// 切换界面语言，并重新应用可选外部语言包。
     fn set_language(&mut self, language: Language, ctx: &egui::Context) {
         self.translator.set_language(language);
+        self.backend.set_language(language);
         if let Some(path) = &self.language_file {
             let _ = self.translator.overlay_file(path);
         }
@@ -712,24 +712,22 @@ impl RemoteOpsApp {
             .iter_mut()
             .find(|item| item.interaction_id == interaction_id)
         {
-            let tool = if let Some(tool) = interaction
+            if let Some(tool) = interaction
                 .tools
                 .iter_mut()
                 .find(|tool| tool.request_id == request_id)
             {
-                tool
+                tool.summary = Some(summary);
+                tool.exit_code = exit_code;
             } else {
                 interaction.tools.push(AiToolRun {
                     request_id,
                     command,
-                    summary: None,
-                    exit_code: None,
+                    summary: Some(summary),
+                    exit_code,
                     expanded: false,
                 });
-                interaction.tools.last_mut().expect("刚插入的工具必须存在")
-            };
-            tool.summary = Some(summary);
-            tool.exit_code = exit_code;
+            }
         }
     }
 
@@ -907,18 +905,22 @@ impl RemoteOpsApp {
                                     });
                                 ui.add_space(2.0);
                                 ui.vertical(|ui| {
-                                    ui.label(
-                                        RichText::new(
-                                            connection
-                                                .alias
-                                                .as_deref()
-                                                .unwrap_or(&connection.hostname),
+                                    ui.add(
+                                        egui::Label::new(
+                                            RichText::new(
+                                                connection
+                                                    .alias
+                                                    .as_deref()
+                                                    .unwrap_or(&connection.hostname),
+                                            )
+                                            .size(14.0)
+                                            .strong(),
                                         )
-                                        .size(14.0)
-                                        .strong(),
+                                        .truncate(),
                                     );
                                     ui.add_space(4.0);
-                                    ui.horizontal(|ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
                                         ui.label(icon(icons::CIRCLE, 8.0, palette.green));
                                         ui.label(
                                             RichText::new(connection_state_label(
@@ -928,21 +930,19 @@ impl RemoteOpsApp {
                                             .size(12.0)
                                             .color(palette.text_muted),
                                         );
+                                        if selected {
+                                            ui.label(
+                                                RichText::new(self.translator.text_with(
+                                                    "controller.connection.ai_target",
+                                                    &[("icon", icons::LOCK_SIMPLE)],
+                                                ))
+                                                .size(11.0)
+                                                .strong()
+                                                .color(palette.blue),
+                                            );
+                                        }
                                     });
                                 });
-                                if selected {
-                                    ui.with_layout(Layout::right_to_left(Align::BOTTOM), |ui| {
-                                        ui.label(
-                                            RichText::new(self.translator.text_with(
-                                                "controller.connection.ai_target",
-                                                &[("icon", icons::LOCK_SIMPLE)],
-                                            ))
-                                            .size(11.0)
-                                            .strong()
-                                            .color(palette.blue),
-                                        );
-                                    });
-                                }
                             });
                         })
                         .response
@@ -1241,7 +1241,17 @@ impl RemoteOpsApp {
             .selected_session
             .and_then(|id| self.desktop_errors.get(&id))
         {
-            ui.label(format!("实时桌面未能继续 · {message}"));
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        self.translator
+                            .text_with("controller.desktop.error", &[("message", message)]),
+                    )
+                    .size(12.0)
+                    .color(palette.red),
+                )
+                .wrap(),
+            );
         }
         card(
             palette,
@@ -1343,80 +1353,94 @@ impl RemoteOpsApp {
                     }
                 });
 
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    #[cfg(windows)]
-                    if let Some(target) = self.selected_connection().filter(|c| {
-                        c.state == ConnectionState::Online
-                            && c.environment
-                                .tools
-                                .iter()
-                                .any(|t| t.name == "remoteops-desktop-v1" && t.available)
-                    }) {
-                        let id = target.session_id;
-                        let title = target.hostname.clone();
-                        let active = self.desktop_active.contains(&id);
-                        let label = if active {
-                            "桌面已打开"
-                        } else if self.desktop_errors.contains_key(&id) {
-                            "重试实时桌面"
+                ui.with_layout(Layout::top_down(Align::Max), |ui| {
+                    ui.horizontal(|ui| {
+                        let pause_kind = if self.ai_paused {
+                            ButtonKind::Warning
                         } else {
-                            "实时桌面"
+                            ButtonKind::Secondary
                         };
-                        if ui.add_enabled(!active, egui::Button::new(label)).clicked() {
-                            self.desktop_errors.remove(&id);
-                            self.desktop_active.insert(id);
-                            self.send(BackendCommand::OpenDesktop {
-                                session_id: id,
-                                title,
-                            });
-                        }
-                    }
-
-                    let pause_kind = if self.ai_paused {
-                        ButtonKind::Warning
-                    } else {
-                        ButtonKind::Secondary
-                    };
-                    let pause_icon = if self.ai_paused {
-                        icons::ARROW_CLOCKWISE
-                    } else {
-                        icons::PAUSE_CIRCLE
-                    };
-                    let pause_label = if self.ai_paused {
-                        self.translator.text("controller.resume_ai")
-                    } else {
-                        self.translator.text("controller.pause_ai")
-                    };
-                    if icon_button(
-                        ui,
-                        pause_icon,
-                        &pause_label,
-                        pause_kind,
-                        palette,
-                        Vec2::new(154.0, 44.0),
-                    )
-                    .clicked()
-                        && let Some(session_id) = self.selected_session
-                    {
-                        if self.ai_paused {
-                            self.send(BackendCommand::ReleaseTakeover { session_id });
+                        let pause_icon = if self.ai_paused {
+                            icons::ARROW_CLOCKWISE
                         } else {
-                            self.send(BackendCommand::Takeover { session_id });
+                            icons::PAUSE_CIRCLE
+                        };
+                        let pause_label = if self.ai_paused {
+                            self.translator.text("controller.resume_ai")
+                        } else {
+                            self.translator.text("controller.pause_ai")
+                        };
+                        if icon_button(
+                            ui,
+                            pause_icon,
+                            &pause_label,
+                            pause_kind,
+                            palette,
+                            Vec2::new(140.0, 40.0),
+                        )
+                        .clicked()
+                            && let Some(session_id) = self.selected_session
+                        {
+                            if self.ai_paused {
+                                self.send(BackendCommand::ReleaseTakeover { session_id });
+                            } else {
+                                self.send(BackendCommand::Takeover { session_id });
+                            }
+                            self.ai_paused = !self.ai_paused;
                         }
-                        self.ai_paused = !self.ai_paused;
-                    }
 
-                    ui.add_sized(
-                        [290.0, 44.0],
+                        #[cfg(windows)]
+                        if let Some(target) = self.selected_connection().filter(|c| {
+                            c.state == ConnectionState::Online
+                                && c.environment
+                                    .tools
+                                    .iter()
+                                    .any(|t| t.name == "remoteops-desktop-v1" && t.available)
+                        }) {
+                            let id = target.session_id;
+                            let title = target.hostname.clone();
+                            let active = self.desktop_active.contains(&id);
+                            let label = self.translator.text(if active {
+                                "controller.desktop.opened"
+                            } else if self.desktop_errors.contains_key(&id) {
+                                "controller.desktop.retry"
+                            } else {
+                                "controller.desktop.open"
+                            });
+                            if ui
+                                .add_enabled_ui(!active, |ui| {
+                                    styled_button(
+                                        ui,
+                                        RichText::new(label).size(13.0).strong(),
+                                        ButtonKind::Ghost,
+                                        palette,
+                                        Vec2::new(108.0, 40.0),
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                            {
+                                self.desktop_errors.remove(&id);
+                                self.desktop_active.insert(id);
+                                self.send(BackendCommand::OpenDesktop {
+                                    session_id: id,
+                                    title,
+                                });
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "{}    {}",
+                                "{}  ·  {}",
                                 self.translator.text("controller.approval.title"),
                                 self.approval_mode.label(&self.translator)
                             ))
                             .size(13.0)
                             .color(palette.text_muted),
-                        ),
+                        )
+                        .wrap(),
                     );
                 });
             });
@@ -1972,24 +1996,29 @@ impl RemoteOpsApp {
         self.pending_import_token = None;
         self.ai_settings_message = None;
         self.ai_test_in_progress = false;
-        if let Ok(Some(settings)) = AiSettingsStore::load() {
+        let language = self.translator.language();
+        if let Ok(Some(settings)) = AiSettingsStore::load(language) {
             self.ai_settings_form = settings;
         }
-        self.ai_token_available = AiSettingsStore::read_token().ok().flatten().is_some();
+        self.ai_token_available = AiSettingsStore::read_token(language)
+            .ok()
+            .flatten()
+            .is_some();
     }
 
     /// 使用弹窗当前值构建完整 AI 客户端配置。
     fn pending_ai_client_config(&self) -> Result<AiClientConfig, String> {
+        let language = self.translator.language();
         let settings = self
             .ai_settings_form
-            .normalized()
+            .normalized(language)
             .map_err(|error| error.to_string())?;
         let api_key = if !self.ai_token_input.trim().is_empty() {
             self.ai_token_input.trim().to_owned()
         } else if let Some(token) = self.pending_import_token.as_deref() {
             token.to_owned()
         } else {
-            AiSettingsStore::read_token()?
+            AiSettingsStore::read_token(language)?
                 .filter(|token| !token.trim().is_empty())
                 .ok_or_else(|| {
                     self.translator
@@ -2006,7 +2035,7 @@ impl RemoteOpsApp {
 
     /// 从本机 Codex 配置读取 Provider、模型、协议和 Token。
     fn import_codex_ai_settings(&mut self) {
-        match AiSettingsStore::import_from_codex() {
+        match AiSettingsStore::import_from_codex(self.translator.language()) {
             Ok(imported) => {
                 self.ai_settings_form = imported.settings;
                 self.ai_token_available =
@@ -2041,6 +2070,7 @@ impl RemoteOpsApp {
 
     /// 安全保存 AI 设置并立即更新后端客户端。
     fn save_ai_settings(&mut self) {
+        let language = self.translator.language();
         match self.pending_ai_client_config() {
             Ok(config) => {
                 let settings = AiSettings {
@@ -2048,7 +2078,7 @@ impl RemoteOpsApp {
                     model: config.model.clone(),
                     protocol: config.protocol,
                 };
-                match AiSettingsStore::save(&settings, &config.api_key) {
+                match AiSettingsStore::save(&settings, &config.api_key, language) {
                     Ok(()) => {
                         self.ai_settings_form = settings;
                         self.ai_settings_message =
@@ -2068,7 +2098,7 @@ impl RemoteOpsApp {
 
     /// 删除 `RemoteOps` 自己保存的 AI 设置和凭据。
     fn clear_ai_settings(&mut self) {
-        match delete_all().map_err(|error| error.to_string()) {
+        match delete_all(self.translator.language()).map_err(|error| error.to_string()) {
             Ok(()) => {
                 self.ai_settings_form = AiSettings::default();
                 self.ai_token_input.clear();
@@ -2176,7 +2206,7 @@ impl RemoteOpsApp {
                                 .strong(),
                         );
                         ui.add_space(6.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             for protocol in [
                                 AiProtocol::Auto,
                                 AiProtocol::Responses,
@@ -2192,7 +2222,7 @@ impl RemoteOpsApp {
                                         ButtonKind::Ghost
                                     },
                                     palette,
-                                    Vec2::new(170.0, 40.0),
+                                    Vec2::new(164.0, 40.0),
                                 )
                                 .clicked()
                                 {
@@ -2280,13 +2310,13 @@ impl RemoteOpsApp {
                         );
                         ui.add_space(14.0);
 
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if styled_button(
                                 ui,
                                 self.translator.text("controller.ai_settings.import"),
                                 ButtonKind::Secondary,
                                 palette,
-                                Vec2::new(190.0, 42.0),
+                                Vec2::new(160.0, 42.0),
                             )
                             .clicked()
                             {
@@ -2304,7 +2334,7 @@ impl RemoteOpsApp {
                                         },
                                         ButtonKind::Ghost,
                                         palette,
-                                        Vec2::new(138.0, 42.0),
+                                        Vec2::new(136.0, 42.0),
                                     )
                                 })
                                 .inner
@@ -2317,7 +2347,7 @@ impl RemoteOpsApp {
                                 self.translator.text("controller.ai_settings.delete"),
                                 ButtonKind::Ghost,
                                 palette,
-                                Vec2::new(120.0, 42.0),
+                                Vec2::new(148.0, 42.0),
                             )
                             .clicked()
                             {
@@ -2513,7 +2543,7 @@ impl RemoteOpsApp {
                     [ui.available_width(), 44.0],
                     TextEdit::singleline(&mut self.pairing_code)
                         .hint_text(self.translator.text("controller.pairing.code_hint"))
-                        .char_limit(11)
+                        .char_limit(40)
                         .margin(Margin::symmetric(8, 0))
                         .vertical_align(Align::Center)
                         .desired_width(f32::INFINITY),
@@ -2715,7 +2745,7 @@ impl eframe::App for RemoteOpsApp {
 
 /// 校验并规范化配对弹窗的输入。
 fn pairing_request(code: &str, alias: &str) -> Result<(String, Option<String>), &'static str> {
-    let code = AccessCode::parse(code.trim()).map_err(|_| "请输入九位控制码或 UUID v4 长授权码")?;
+    let code = AccessCode::parse(code.trim()).map_err(|_| "controller.pairing.invalid_code")?;
     let alias = alias.trim();
     Ok((
         code.to_string(),
@@ -2843,8 +2873,12 @@ fn render_event(ui: &mut Ui, event: &RemoteEvent, palette: Palette, translator: 
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!(
-                                        "{}  {code}：{message}",
-                                        icons::X_CIRCLE
+                                        "{}  {}",
+                                        icons::X_CIRCLE,
+                                        translator.text_with(
+                                            "controller.timeline.failed_format",
+                                            &[("code", code), ("message", message)],
+                                        )
                                     ))
                                     .size(13.0)
                                     .strong()
@@ -2986,10 +3020,17 @@ fn render_request_timeline_item(
                     }
                     RequestTerminal::Failed { code, message } => {
                         ui.label(
-                            RichText::new(format!("{}  {code}：{message}", icons::X_CIRCLE))
-                                .size(13.0)
-                                .strong()
-                                .color(palette.red),
+                            RichText::new(format!(
+                                "{}  {}",
+                                icons::X_CIRCLE,
+                                translator.text_with(
+                                    "controller.timeline.failed_format",
+                                    &[("code", code), ("message", message)],
+                                )
+                            ))
+                            .size(13.0)
+                            .strong()
+                            .color(palette.red),
                         );
                     }
                     RequestTerminal::Cancelled => {
@@ -3542,22 +3583,72 @@ fn render_approval(
     }
 }
 
-/// 返回适合人类阅读的操作摘要。
+/// 返回适合人类阅读的安全操作摘要，避免直接调试输出泄露文本或凭据字段。
 fn operation_summary(operation: &RemoteOperation, translator: &Translator) -> String {
     match operation {
         RemoteOperation::RunCommand {
+            command, readonly, ..
+        }
+        | RemoteOperation::RunShellCommand {
             command, readonly, ..
         } => {
             if *readonly {
                 command.clone()
             } else {
-                format!(
-                    "{}：{command}",
-                    translator.text("controller.operation.change_command")
+                translator.text_with(
+                    "controller.operation.change_command_with",
+                    &[("command", command)],
                 )
             }
         }
-        _ => format!("{operation:?}"),
+        RemoteOperation::VisualTypeText { .. } => {
+            translator.text("controller.operation.visual_type_text")
+        }
+        RemoteOperation::VisualSendInput { .. } => {
+            translator.text("controller.operation.visual_send_input")
+        }
+        RemoteOperation::VisualInvoke { action, .. } => {
+            translator.text_with("controller.operation.visual_invoke", &[("action", action)])
+        }
+        RemoteOperation::VisualObserve { .. } => {
+            translator.text("controller.operation.visual_observe")
+        }
+        RemoteOperation::VisualWaitFor { .. } => {
+            translator.text("controller.operation.visual_wait_for")
+        }
+        RemoteOperation::VisualStop => translator.text("controller.operation.visual_stop"),
+        RemoteOperation::FillBrowserPassword { .. } => {
+            translator.text("controller.operation.fill_browser_password")
+        }
+        RemoteOperation::PrepareBrowserPassword {
+            expected_origin, ..
+        } => translator.text_with(
+            "controller.operation.prepare_browser_password",
+            &[("origin", expected_origin)],
+        ),
+        RemoteOperation::OpenSerial { port_name, .. } => {
+            translator.text_with("controller.operation.open_serial", &[("port", port_name)])
+        }
+        RemoteOperation::WriteSerial { byte_count, .. } => translator.text_with(
+            "controller.operation.write_serial",
+            &[("bytes", &byte_count.to_string())],
+        ),
+        RemoteOperation::CloseSerial { .. } => translator.text("controller.operation.close_serial"),
+        RemoteOperation::ListSerial => translator.text("controller.operation.list_serial"),
+        RemoteOperation::RunSerialQuery { command, .. } => command.clone(),
+        RemoteOperation::RunSsh { host, command, .. } => format!("ssh {host}: {command}"),
+        _ => {
+            let kind = serde_json::to_value(operation)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| translator.text("controller.unknown"));
+            translator.text_with("controller.operation.generic", &[("name", &kind)])
+        }
     }
 }
 
@@ -3677,7 +3768,52 @@ mod tests {
     fn pairing_request_rejects_invalid_code() {
         assert_eq!(
             pairing_request("12345678", "客户 A"),
-            Err("请输入九位控制码或 UUID v4 长授权码")
+            Err("controller.pairing.invalid_code")
+        );
+    }
+
+    #[test]
+    fn pairing_request_accepts_uuid_v4_access_code() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(pairing_request(uuid, ""), Ok((uuid.to_owned(), None)));
+    }
+
+    #[test]
+    fn operation_summary_never_exposes_visual_type_text_plaintext() {
+        let operation = remoteops_domain::RemoteOperation::VisualTypeText {
+            target: remoteops_domain::VisualTarget::Coordinate {
+                window_fingerprint: "win-1".to_owned(),
+                display_id: "display-1".to_owned(),
+                x: 10,
+                y: 20,
+                screenshot_scale_percent: 100,
+                end_x: None,
+                end_y: None,
+            },
+            text: "super-secret-plaintext".to_owned(),
+        };
+        for language in [Language::ZhCn, Language::EnUs] {
+            let translator = Translator::new(language);
+            let summary = super::operation_summary(&operation, &translator);
+            assert!(!summary.contains("super-secret-plaintext"));
+            assert!(!summary.contains("VisualTypeText"));
+        }
+    }
+
+    #[test]
+    fn operation_summary_uses_localized_colon_for_change_command() {
+        let operation = remoteops_domain::RemoteOperation::RunCommand {
+            shell: remoteops_domain::ShellKind::WindowsPowerShell,
+            command: "Restart-Service Spooler".to_owned(),
+            readonly: false,
+        };
+        assert_eq!(
+            super::operation_summary(&operation, &Translator::new(Language::ZhCn)),
+            "变更命令：Restart-Service Spooler"
+        );
+        assert_eq!(
+            super::operation_summary(&operation, &Translator::new(Language::EnUs)),
+            "Change command: Restart-Service Spooler"
         );
     }
 

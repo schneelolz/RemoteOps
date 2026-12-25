@@ -3,8 +3,9 @@ import { computed, onMounted, onBeforeUnmount, ref, watch } from "vue";
 import ModalShell from "../components/ModalShell.vue";
 import EmptyState from "../components/EmptyState.vue";
 import { KeyRound, RefreshCw } from "@lucide/vue";
-import { apiFetch, copyToClipboard } from "../services/core";
+import { apiFetch, copyToClipboard, formatApiDate } from "../services/core";
 import { state } from "../services/store";
+import { t } from "../i18n";
 
 type Grant = {
   grant_id: string;
@@ -62,7 +63,8 @@ function rowBadgeClass(grant?: Grant) {
 const filteredRows = computed(() => {
   const q = keyword.value.trim().toLowerCase();
   return rows.value.filter(({ grant, device }) => {
-    const title = device?.client_name || grant?.client_name || "未命名设备";
+    const title =
+      device?.client_name || grant?.client_name || t("human.unnamedDevice");
     const id = device?.installation_id || grant?.grant_id || "";
     const matchText =
       !q || title.toLowerCase().includes(q) || id.toLowerCase().includes(q);
@@ -138,22 +140,22 @@ const result = ref(""),
 const now = ref(Date.now());
 let timer: number | undefined;
 let secretGeneration = 0;
-const labels: Record<string, string> = {
-  pending: "待导入",
-  expired: "已过期",
-  redeemed: "已导入",
-  revoked: "已撤销",
-};
+const labels = computed<Record<string, string>>(() => ({
+  pending: t("human.grantStates.pending"),
+  expired: t("human.grantStates.expired"),
+  redeemed: t("human.grantStates.redeemed"),
+  revoked: t("human.grantStates.revoked"),
+}));
 const root = "/api/admin/human";
 const date = (value: string) => {
   const parsed = new Date(value);
-  return Number.isNaN(parsed.getTime()) ? "—" : parsed.toLocaleString();
+  return Number.isNaN(parsed.getTime()) ? "—" : formatApiDate(value);
 };
 function parseRequiredIso(value: string): string {
-  if (!value) throw new Error("请选择有效的设备使用期限");
+  if (!value) throw new Error(t("human.errors.expiryRequired"));
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) {
-    throw new Error("设备使用期限格式无效，请重新选择");
+    throw new Error(t("human.errors.expiryInvalid"));
   }
   return parsed.toISOString();
 }
@@ -186,7 +188,8 @@ async function run(action: () => Promise<void>) {
   try {
     await action();
   } catch (e) {
-    error.value = e instanceof Error ? e.message : "请求失败，请重试";
+    error.value =
+      e instanceof Error ? e.message : t("common.requestFailedRetry");
   } finally {
     busy.value = false;
   }
@@ -267,10 +270,8 @@ onBeforeUnmount(() => {
   >
     <header class="page-header">
       <div>
-        <h1 class="page-title" tabindex="-1">人工运维端接入</h1>
-        <p class="page-desc">
-          工程师在运维桌面端导入一次授权串，即可在该电脑上连接中继并管理设备期限。
-        </p>
+        <h1 class="page-title" tabindex="-1">{{ t("human.title") }}</h1>
+        <p class="page-desc">{{ t("human.desc") }}</p>
       </div>
       <div class="page-header-actions">
         <button
@@ -279,7 +280,7 @@ onBeforeUnmount(() => {
           @click="run(reload)"
         >
           <RefreshCw :size="14" aria-hidden="true" />
-          <span>刷新授权</span>
+          <span>{{ t("human.refreshBtn") }}</span>
         </button>
         <button
           class="btn btn-primary btn-sm"
@@ -290,7 +291,7 @@ onBeforeUnmount(() => {
           "
         >
           <KeyRound :size="15" aria-hidden="true" />
-          <span>生成授权串</span>
+          <span>{{ t("human.issueBtn") }}</span>
         </button>
       </div>
     </header>
@@ -301,23 +302,27 @@ onBeforeUnmount(() => {
 
     <div class="filter-toolbar tools-toolbar compact-toolbar">
       <div class="input-group toolbar-search">
-        <label class="sr-only" for="human-search">搜索运维设备</label>
+        <label class="sr-only" for="human-search">{{
+          t("human.searchLabel")
+        }}</label>
         <input
           id="human-search"
           v-model="keyword"
           class="input"
           type="search"
-          placeholder="搜索设备名称或授权 ID…"
+          :placeholder="t('human.searchPlaceholder')"
         />
       </div>
       <div class="input-group toolbar-select">
-        <label class="sr-only" for="human-status-filter">授权状态</label>
+        <label class="sr-only" for="human-status-filter">{{
+          t("human.statusFilterLabel")
+        }}</label>
         <select id="human-status-filter" v-model="statusFilter" class="select">
-          <option value="all">全部状态</option>
-          <option value="active">有效设备</option>
-          <option value="pending">待导入</option>
-          <option value="expired">已过期／到期</option>
-          <option value="revoked">已撤销</option>
+          <option value="all">{{ t("common.allStatuses") }}</option>
+          <option value="active">{{ t("human.filterActive") }}</option>
+          <option value="pending">{{ t("human.filterPending") }}</option>
+          <option value="expired">{{ t("human.filterExpired") }}</option>
+          <option value="revoked">{{ t("human.filterRevoked") }}</option>
         </select>
       </div>
       <button
@@ -329,20 +334,23 @@ onBeforeUnmount(() => {
           statusFilter = 'all';
         "
       >
-        重置
+        {{ t("common.reset") }}
       </button>
     </div>
 
-    <section class="table-container table-card" aria-label="人工运维授权">
+    <section
+      class="table-container table-card"
+      :aria-label="t('human.tableAriaLabel')"
+    >
       <div v-if="pagedRows.length" class="table-wrapper">
         <table class="ops-table">
           <thead>
             <tr>
-              <th scope="col">设备名称</th>
-              <th scope="col">授权串</th>
-              <th scope="col">设备使用期限</th>
-              <th scope="col">最近连接</th>
-              <th scope="col">操作</th>
+              <th scope="col">{{ t("human.colDeviceName") }}</th>
+              <th scope="col">{{ t("human.colGrantCode") }}</th>
+              <th scope="col">{{ t("human.colDeviceTerm") }}</th>
+              <th scope="col">{{ t("human.colLastSeen") }}</th>
+              <th scope="col">{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -350,46 +358,54 @@ onBeforeUnmount(() => {
               v-for="{ grant, device } in pagedRows"
               :key="grant?.grant_id || device!.installation_id"
             >
-              <td data-label="设备名称">
+              <td :data-label="t('human.colDeviceName')">
                 <strong class="table-primary-text">{{
-                  device?.client_name || grant?.client_name || "未命名设备"
+                  device?.client_name ||
+                  grant?.client_name ||
+                  t("human.unnamedDevice")
                 }}</strong>
               </td>
-              <td data-label="授权串">
+              <td :data-label="t('human.colGrantCode')">
                 <span class="badge" :class="rowBadgeClass(grant)">
                   <span class="badge-dot" aria-hidden="true"></span>
-                  {{ grant ? labels[grantState(grant)] || "未知" : "已登记" }}
+                  {{
+                    grant
+                      ? labels[grantState(grant)] || t("common.unknown")
+                      : t("human.registered")
+                  }}
                 </span>
                 <div
                   v-if="grant && grantState(grant) === 'pending'"
                   class="table-secondary-text"
                 >
-                  可导入至 {{ date(grant.expires_at) }}
+                  {{
+                    t("human.importableUntil", { date: date(grant.expires_at) })
+                  }}
                 </div>
               </td>
-              <td data-label="设备使用期限">
+              <td :data-label="t('human.colDeviceTerm')">
                 <template v-if="device">
-                  <span v-if="device.revoked" class="badge badge-danger"
-                    >已撤销</span
-                  >
+                  <span v-if="device.revoked" class="badge badge-danger">{{
+                    t("common.status.revoked")
+                  }}</span>
                   <template v-else-if="device.device_until">
                     <span
                       v-if="Date.parse(device.device_until) <= now"
                       class="badge badge-degraded"
-                      >已到期</span
+                      >{{ t("common.status.expired") }}</span
                     >
                     <span class="font-mono">{{
                       date(device.device_until)
                     }}</span>
                   </template>
-                  <template v-else>永不过期</template>
+                  <template v-else>{{ t("human.neverExpires") }}</template>
                 </template>
                 <template v-else>—</template>
               </td>
-              <td data-label="最近连接" class="font-mono">
+              <td :data-label="t('human.colLastSeen')" class="font-mono">
                 {{ device?.last_seen ? date(device.last_seen) : "—" }}
               </td>
-              <td data-label="操作">
+              <td :data-label="t('common.actions')">
                 <div class="action-row">
                   <template v-if="device && !device.revoked">
                     <button
@@ -400,7 +416,7 @@ onBeforeUnmount(() => {
                         edit(device);
                       "
                     >
-                      修改期限 / 续期
+                      {{ t("human.editTermBtn") }}
                     </button>
                     <button
                       class="btn btn-secondary btn-sm"
@@ -409,11 +425,11 @@ onBeforeUnmount(() => {
                         revoke(
                           '/clients/' +
                             encodeURIComponent(device.installation_id),
-                          '撤销后，这台电脑会断开连接，再次使用需要新的授权串。确认撤销？',
+                          t('human.revokeDeviceConfirm'),
                         )
                       "
                     >
-                      撤销设备
+                      {{ t("human.revokeDeviceBtn") }}
                     </button>
                   </template>
                   <button
@@ -423,11 +439,11 @@ onBeforeUnmount(() => {
                     @click="
                       revoke(
                         '/setups/' + encodeURIComponent(grant.grant_id),
-                        '确认作废这条尚未导入的授权串？',
+                        t('human.voidGrantConfirm'),
                       )
                     "
                   >
-                    作废授权串
+                    {{ t("human.voidGrantBtn") }}
                   </button>
                   <span v-else>—</span>
                 </div>
@@ -440,34 +456,43 @@ onBeforeUnmount(() => {
         v-else
         :title="
           busy
-            ? '正在读取授权记录…'
+            ? t('human.emptyLoading')
             : rows.length
-              ? '没有匹配的授权记录'
-              : '暂无人工运维授权'
+              ? t('human.emptyFilteredTitle')
+              : t('human.emptyNoneTitle')
         "
         :description="
-          rows.length
-            ? '尝试清空关键字或切换状态筛选。'
-            : '点击右上角“生成授权串”为工程师设备签发一次性导入凭据。'
+          rows.length ? t('human.emptyFilteredDesc') : t('human.emptyNoneDesc')
         "
       />
       <footer v-if="filteredRows.length" class="table-pagination">
         <span role="status">
-          共 <strong>{{ filteredRows.length }}</strong> /
-          {{ rows.length }} 条授权记录 · 第 {{ currentPage }} /
-          {{ totalPages }} 页
+          {{
+            t("human.paginationStatus", {
+              matched: filteredRows.length,
+              total: rows.length,
+              page: currentPage,
+              pages: totalPages,
+            })
+          }}
         </span>
         <div class="table-pagination-controls">
           <label class="page-size-label">
-            <span>每页</span>
+            <span>{{ t("common.perPage") }}</span>
             <select
               v-model.number="pageSize"
               class="select"
-              aria-label="每页授权数"
+              :aria-label="t('human.pageSizeAriaLabel')"
             >
-              <option :value="25">25 条</option>
-              <option :value="50">50 条</option>
-              <option :value="100">100 条</option>
+              <option :value="25">
+                {{ t("human.pageSizeUnit", { n: 25 }) }}
+              </option>
+              <option :value="50">
+                {{ t("human.pageSizeUnit", { n: 50 }) }}
+              </option>
+              <option :value="100">
+                {{ t("human.pageSizeUnit", { n: 100 }) }}
+              </option>
             </select>
           </label>
           <button
@@ -476,7 +501,7 @@ onBeforeUnmount(() => {
             :disabled="currentPage <= 1"
             @click="page = Math.max(1, currentPage - 1)"
           >
-            上一页
+            {{ t("common.prevPage") }}
           </button>
           <button
             type="button"
@@ -484,7 +509,7 @@ onBeforeUnmount(() => {
             :disabled="currentPage >= totalPages"
             @click="page = Math.min(totalPages, currentPage + 1)"
           >
-            下一页
+            {{ t("common.nextPage") }}
           </button>
         </div>
       </footer>
@@ -492,7 +517,7 @@ onBeforeUnmount(() => {
 
     <ModalShell
       v-if="issuing"
-      title="生成设备授权串"
+      :title="t('human.issueModalTitle')"
       :busy="busy"
       @close="closeIssue"
     >
@@ -500,28 +525,32 @@ onBeforeUnmount(() => {
         <p v-if="error" class="mcp-error" role="alert">{{ error }}</p>
         <form v-if="!result" class="grant-form" @submit.prevent="issue">
           <div class="input-group">
-            <label class="input-label" for="human-device-name">设备名称</label>
+            <label class="input-label" for="human-device-name">{{
+              t("human.deviceNameLabel")
+            }}</label>
             <input
               id="human-device-name"
               v-model="name"
               class="input"
               required
               maxlength="80"
-              placeholder="例如：值班室电脑"
+              :placeholder="t('human.deviceNamePlaceholder')"
             />
           </div>
           <div class="input-group">
-            <label class="input-label" for="human-code-hours"
-              >授权串有效期</label
-            >
+            <label class="input-label" for="human-code-hours">{{
+              t("human.codeExpiryLabel")
+            }}</label>
             <select id="human-code-hours" v-model.number="hours" class="select">
-              <option :value="1">1 小时</option>
-              <option :value="24">24 小时</option>
-              <option :value="168">7 天</option>
+              <option :value="1">{{ t("human.expiry1h") }}</option>
+              <option :value="24">{{ t("human.expiry24h") }}</option>
+              <option :value="168">{{ t("human.expiry7d") }}</option>
             </select>
           </div>
           <fieldset class="device-term">
-            <legend class="input-label">设备使用期限</legend>
+            <legend class="input-label">
+              {{ t("human.deviceTermLegend") }}
+            </legend>
             <div class="term-controls">
               <div class="term-options">
                 <label>
@@ -531,7 +560,7 @@ onBeforeUnmount(() => {
                     name="device-term"
                     :value="false"
                   />
-                  指定到期时间
+                  {{ t("human.specifyExpiry") }}
                 </label>
                 <label>
                   <input
@@ -540,7 +569,7 @@ onBeforeUnmount(() => {
                     name="device-term"
                     :value="true"
                   />
-                  永不过期
+                  {{ t("human.neverExpires") }}
                 </label>
               </div>
               <input
@@ -548,7 +577,7 @@ onBeforeUnmount(() => {
                 v-model="until"
                 class="input term-date"
                 type="datetime-local"
-                aria-label="设备到期时间"
+                :aria-label="t('human.deviceExpiryAriaLabel')"
                 required
               />
             </div>
@@ -558,26 +587,22 @@ onBeforeUnmount(() => {
             :disabled="busy"
             type="submit"
           >
-            <KeyRound :size="16" aria-hidden="true" />生成授权串
+            <KeyRound :size="16" aria-hidden="true" />{{ t("human.issueBtn") }}
           </button>
         </form>
         <div v-if="result" class="issued">
           <label
-            >本次授权串（仅显示一次）<textarea
-              :value="result"
-              readonly
-              rows="2"
-              spellcheck="false"
-            />
+            >{{ t("human.issuedCodeLabel")
+            }}<textarea :value="result" readonly rows="2" spellcheck="false" />
           </label>
           <div class="actions">
             <button
               class="btn btn-primary"
-              @click="copyToClipboard(result, '授权串')"
+              @click="copyToClipboard(result, t('human.copyCodeName'))"
             >
-              复制授权串</button
+              {{ t("human.copyCodeBtn") }}</button
             ><button class="btn btn-secondary" @click="closeIssue">
-              收起并清除
+              {{ t("human.clearCloseBtn") }}
             </button>
           </div>
         </div>
@@ -587,9 +612,11 @@ onBeforeUnmount(() => {
     <ModalShell
       v-if="editId"
       :title="
-        '修改设备期限 · ' +
-        (devices.find((d) => d.installation_id === editId)?.client_name ||
-          '运维端')
+        t('human.editModalTitle', {
+          name:
+            devices.find((d) => d.installation_id === editId)?.client_name ||
+            t('human.fallbackClientName'),
+        })
       "
       :busy="busy"
       @close="
@@ -600,7 +627,8 @@ onBeforeUnmount(() => {
       <form class="edit modal-body" @submit.prevent="save">
         <p v-if="error" class="mcp-error" role="alert">{{ error }}</p>
         <label
-          >设备可使用至<input
+          >{{ t("human.deviceValidUntilLabel")
+          }}<input
             type="datetime-local"
             step="1"
             v-model="editUntil"
@@ -608,9 +636,13 @@ onBeforeUnmount(() => {
             :disabled="editForever"
         /></label>
         <label class="check"
-          ><input type="checkbox" v-model="editForever" />永不过期</label
+          ><input type="checkbox" v-model="editForever" />{{
+            t("human.neverExpires")
+          }}</label
         >
-        <button class="btn btn-primary" :disabled="busy">保存期限</button>
+        <button class="btn btn-primary" :disabled="busy">
+          {{ t("human.saveTermBtn") }}
+        </button>
       </form>
     </ModalShell>
   </div>
@@ -705,7 +737,8 @@ label.check {
   .ops-table td:nth-child(4)::before {
     content: attr(data-label);
     display: inline-block;
-    min-width: 7em;
+    min-width: 9.5em;
+    margin-right: 8px;
     color: var(--text-secondary);
   }
   .ops-table td:last-child {

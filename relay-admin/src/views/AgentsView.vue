@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from "vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
 import ColumnPicker from "../components/ColumnPicker.vue";
 import EmptyState from "../components/EmptyState.vue";
 
@@ -45,20 +46,39 @@ function isCodeActive(a: Agent) {
   return a.codeConfigured && c.isLeaseActive(a.leaseExpiresAt);
 }
 
+function statusLabel(status: string) {
+  if (status === "online") return t("common.status.online");
+  if (status === "reconnecting") return t("common.status.reconnecting");
+  return t("common.status.offline");
+}
+
+function statusBadgeClass(status: string) {
+  if (status === "online") return "badge-online";
+  if (status === "reconnecting") return "badge-degraded";
+  return "badge-offline";
+}
+
 function value(a: Agent, key: string) {
   const values: Record<string, unknown> = {
-    connectionStatus: a.status === "online" ? "在线" : "离线",
+    connectionStatus: statusLabel(a.status),
     hostname: a.hostname,
     macAddress: a.macAddress,
-    controlCode: isCodeActive(a) ? "有效可用" : "未生效／已过期",
+    controlCode: isCodeActive(a)
+      ? t("agents.codeActive")
+      : t("agents.codeInactive"),
     session: a.sessionId,
-    controlMode: `${a.permissionLabel} / MCP ${a.mcpControlLabel}`,
-    ready: a.ready ? "已就绪" : "未就绪",
+    controlMode: t("sessions.controlModeDisplay", {
+      permission: a.permissionLabel,
+      mcp: a.mcpControlLabel,
+    }),
+    ready: a.ready ? t("common.status.ready") : t("common.status.notReady"),
     agentId: a.id,
     os: a.os,
     lease: a.lease,
     lastHeartbeat: a.heartbeat,
-    paired: a.everPaired ? "已配对" : "尚未配对",
+    paired: a.everPaired
+      ? t("common.status.paired")
+      : t("common.status.unpaired"),
   };
   return values[key] ?? "-";
 }
@@ -71,11 +91,8 @@ function isMonoKey(key: string) {
   <div class="content-container table-page-viewport">
     <header class="page-header">
       <div>
-        <h1 class="page-title" tabindex="-1">Agent 节点</h1>
-        <p class="page-desc">
-          管理现场节点连接、临时控制码与授权上限。关闭 Agent
-          进程不会关闭宿主机。
-        </p>
+        <h1 class="page-title" tabindex="-1">{{ t("agents.title") }}</h1>
+        <p class="page-desc">{{ t("agents.desc") }}</p>
       </div>
       <div class="page-header-actions">
         <button
@@ -83,27 +100,35 @@ function isMonoKey(key: string) {
           :disabled="!c.state.selectedAgents.size || c.state.shutdownBusy"
           @click="c.openAgentShutdown(false)"
         >
-          关闭所选（{{ c.state.selectedAgents.size }}）
+          {{
+            t("agents.shutdownSelected", {
+              count: c.state.selectedAgents.size,
+            })
+          }}
         </button>
         <button
           class="btn btn-danger btn-sm"
           :disabled="!c.agents.some(c.canShutdownAgent) || c.state.shutdownBusy"
           @click="c.openAgentShutdown(true)"
         >
-          关闭全部在线 Agent
+          {{ t("agents.shutdownAllOnline") }}
         </button>
       </div>
     </header>
 
     <div class="filter-toolbar tools-toolbar compact-toolbar">
-      <div class="status-pills" role="group" aria-label="按在线状态快速筛选">
+      <div
+        class="status-pills"
+        role="group"
+        :aria-label="t('agents.statusFilterAriaLabel')"
+      >
         <button
           type="button"
           class="status-pill-btn"
           :class="{ active: c.state.agentStatus === 'ALL' }"
           @click="c.state.agentStatus = 'ALL'"
         >
-          <span>全部</span>
+          <span>{{ t("agents.filterAll") }}</span>
           <strong>{{ c.agents.length }}</strong>
         </button>
         <button
@@ -112,7 +137,7 @@ function isMonoKey(key: string) {
           :class="{ active: c.state.agentStatus === 'online' }"
           @click="c.state.agentStatus = 'online'"
         >
-          <span>在线</span>
+          <span>{{ t("common.status.online") }}</span>
           <strong>{{ onlineCount }}</strong>
         </button>
         <button
@@ -121,19 +146,21 @@ function isMonoKey(key: string) {
           :class="{ active: c.state.agentStatus === 'offline' }"
           @click="c.state.agentStatus = 'offline'"
         >
-          <span>离线</span>
+          <span>{{ t("common.status.offline") }}</span>
           <strong>{{ offlineCount }}</strong>
         </button>
       </div>
 
       <div class="input-group toolbar-search">
-        <label class="sr-only" for="agent-search">搜索节点</label>
+        <label class="sr-only" for="agent-search">{{
+          t("agents.searchLabel")
+        }}</label>
         <input
           id="agent-search"
           v-model="c.state.agentKeyword"
           class="input"
           type="search"
-          placeholder="搜索计算机名、Agent ID、MAC 或操作系统…"
+          :placeholder="t('agents.searchPlaceholder')"
         />
       </div>
 
@@ -146,7 +173,7 @@ function isMonoKey(key: string) {
           c.state.agentStatus = 'ALL';
         "
       >
-        重置
+        {{ t("common.reset") }}
       </button>
 
       <ColumnPicker scope="agents" :definitions="c.agentColumnDefinitions" />
@@ -159,7 +186,7 @@ function isMonoKey(key: string) {
             <tr>
               <th class="agent-selection-cell">
                 <input
-                  aria-label="选择当前筛选内可关闭节点"
+                  :aria-label="t('agents.selectVisibleAriaLabel')"
                   type="checkbox"
                   :checked="allChecked"
                   :disabled="!eligible.length"
@@ -175,7 +202,7 @@ function isMonoKey(key: string) {
                   c.agentColumnDefinitions.find((col) => col.key === key)?.label
                 }}
               </th>
-              <th>操作</th>
+              <th>{{ t("common.actions") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -188,7 +215,9 @@ function isMonoKey(key: string) {
               <td class="agent-selection-cell" @click.stop>
                 <input
                   type="checkbox"
-                  :aria-label="'选择 ' + a.hostname"
+                  :aria-label="
+                    t('agents.selectAgentAriaLabel', { hostname: a.hostname })
+                  "
                   :checked="c.state.selectedAgents.has(a.id)"
                   :disabled="!c.canShutdownAgent(a) || c.state.shutdownBusy"
                   @change="
@@ -203,12 +232,10 @@ function isMonoKey(key: string) {
                 <span
                   v-if="key === 'connectionStatus'"
                   class="badge"
-                  :class="
-                    a.status === 'online' ? 'badge-online' : 'badge-offline'
-                  "
+                  :class="statusBadgeClass(a.status)"
                 >
                   <span class="badge-dot" aria-hidden="true"></span>
-                  {{ a.status === "online" ? "在线" : "离线" }}
+                  {{ statusLabel(a.status) }}
                 </span>
                 <strong
                   v-else-if="key === 'hostname'"
@@ -264,7 +291,7 @@ function isMonoKey(key: string) {
                     class="btn btn-secondary btn-sm"
                     @click="c.openAgentDrawer(a.id)"
                   >
-                    详情
+                    {{ t("common.details") }}
                   </button>
                   <button
                     class="btn btn-secondary btn-sm"
@@ -276,7 +303,7 @@ function isMonoKey(key: string) {
                       })
                     "
                   >
-                    关闭 Agent
+                    {{ t("agents.shutdownBtn") }}
                   </button>
                 </div>
               </td>
@@ -286,26 +313,38 @@ function isMonoKey(key: string) {
       </div>
       <EmptyState
         v-else
-        title="没有匹配的节点"
-        description="调整筛选条件，或等待现场 Agent 主动连接到 Relay。"
+        :title="t('agents.emptyTitle')"
+        :description="t('agents.emptyDesc')"
       />
       <footer v-if="rows.length" class="table-pagination">
         <span role="status">
-          在线 <strong>{{ onlineCount }}</strong> 台 · 匹配
-          <strong>{{ rows.length }}</strong> / {{ c.agents.length }} 台 · 第
-          {{ currentPage }} / {{ totalPages }} 页
+          {{
+            t("agents.paginationStatus", {
+              online: onlineCount,
+              matched: rows.length,
+              total: c.agents.length,
+              page: currentPage,
+              pages: totalPages,
+            })
+          }}
         </span>
         <div class="table-pagination-controls">
           <label class="page-size-label">
-            <span>每页</span>
+            <span>{{ t("common.perPage") }}</span>
             <select
               v-model.number="pageSize"
               class="select"
-              aria-label="每页节点数"
+              :aria-label="t('agents.pageSizeAriaLabel')"
             >
-              <option :value="25">25 台</option>
-              <option :value="50">50 台</option>
-              <option :value="100">100 台</option>
+              <option :value="25">
+                {{ t("agents.pageSizeUnit", { n: 25 }) }}
+              </option>
+              <option :value="50">
+                {{ t("agents.pageSizeUnit", { n: 50 }) }}
+              </option>
+              <option :value="100">
+                {{ t("agents.pageSizeUnit", { n: 100 }) }}
+              </option>
             </select>
           </label>
           <button
@@ -314,7 +353,7 @@ function isMonoKey(key: string) {
             :disabled="currentPage <= 1"
             @click="page = Math.max(1, currentPage - 1)"
           >
-            上一页
+            {{ t("common.prevPage") }}
           </button>
           <button
             type="button"
@@ -322,7 +361,7 @@ function isMonoKey(key: string) {
             :disabled="currentPage >= totalPages"
             @click="page = Math.min(totalPages, currentPage + 1)"
           >
-            下一页
+            {{ t("common.nextPage") }}
           </button>
         </div>
       </footer>

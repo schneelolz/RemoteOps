@@ -2,6 +2,7 @@
 import { computed, ref, watch } from "vue";
 import { Download } from "@lucide/vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
 import EmptyState from "../components/EmptyState.vue";
 
 const page = ref(1);
@@ -65,7 +66,15 @@ function exportRows() {
   const quote = (value: unknown) =>
     '"' + String(value ?? "").replace(/"/g, '""') + '"';
   const csv = [
-    ["时间", "操作人", "操作", "目标", "结果", "来源", "详情"],
+    [
+      t("audit.csvHeaders.time"),
+      t("audit.csvHeaders.operator"),
+      t("audit.csvHeaders.action"),
+      t("audit.csvHeaders.target"),
+      t("audit.csvHeaders.result"),
+      t("audit.csvHeaders.source"),
+      t("audit.csvHeaders.details"),
+    ],
     ...rows.value.map((a) => [
       a.time,
       a.operator,
@@ -96,10 +105,8 @@ function exportRows() {
   <div class="content-container table-page-viewport">
     <header class="page-header">
       <div>
-        <h1 class="page-title" tabindex="-1">审计日志</h1>
-        <p class="page-desc">
-          查看最近 200 条管理与安全事件，支持按条件筛选并导出 CSV。
-        </p>
+        <h1 class="page-title" tabindex="-1">{{ t("audit.title") }}</h1>
+        <p class="page-desc">{{ t("audit.desc") }}</p>
       </div>
       <div class="page-header-actions">
         <button
@@ -108,43 +115,49 @@ function exportRows() {
           @click="exportRows"
         >
           <Download :size="15" aria-hidden="true" />
-          <span>导出 CSV</span>
+          <span>{{ t("audit.exportCsvBtn") }}</span>
         </button>
       </div>
     </header>
 
     <div class="filter-toolbar tools-toolbar compact-toolbar">
       <div class="input-group toolbar-search">
-        <label for="audit-search" class="sr-only">搜索日志</label>
+        <label for="audit-search" class="sr-only">{{
+          t("audit.searchLabel")
+        }}</label>
         <input
           id="audit-search"
           v-model="c.state.filters.keyword"
           class="input"
           type="search"
-          placeholder="搜索操作人、操作类型、目标或详情…"
+          :placeholder="t('audit.searchPlaceholder')"
         />
       </div>
       <div class="input-group toolbar-select">
-        <label for="audit-type-filter" class="sr-only">操作类型</label>
+        <label for="audit-type-filter" class="sr-only">{{
+          t("audit.actionFilterLabel")
+        }}</label>
         <select
           id="audit-type-filter"
           v-model="c.state.filters.auditType"
           class="select"
         >
-          <option value="ALL">全部操作</option>
+          <option value="ALL">{{ t("audit.allActions") }}</option>
           <option v-for="action in actions" :key="action">{{ action }}</option>
         </select>
       </div>
       <div class="input-group toolbar-select">
-        <label for="audit-result-filter" class="sr-only">执行结果</label>
+        <label for="audit-result-filter" class="sr-only">{{
+          t("audit.resultFilterLabel")
+        }}</label>
         <select
           id="audit-result-filter"
           v-model="c.state.filters.auditResult"
           class="select"
         >
-          <option value="ALL">全部结果</option>
-          <option value="SUCCESS">成功</option>
-          <option value="FAILED">失败</option>
+          <option value="ALL">{{ t("audit.allResults") }}</option>
+          <option value="SUCCESS">{{ t("common.status.success") }}</option>
+          <option value="FAILED">{{ t("common.status.failed") }}</option>
         </select>
       </div>
       <button
@@ -153,7 +166,7 @@ function exportRows() {
         class="btn btn-ghost btn-sm"
         @click="clearFilters"
       >
-        重置
+        {{ t("common.reset") }}
       </button>
     </div>
 
@@ -162,12 +175,12 @@ function exportRows() {
         <table class="ops-table audit-table">
           <thead>
             <tr>
-              <th>时间</th>
-              <th>操作人／来源</th>
-              <th>操作</th>
-              <th>目标</th>
-              <th>结果</th>
-              <th>详情</th>
+              <th>{{ t("audit.colTime") }}</th>
+              <th>{{ t("audit.colOperatorSource") }}</th>
+              <th>{{ t("audit.colAction") }}</th>
+              <th>{{ t("audit.colTarget") }}</th>
+              <th>{{ t("audit.colResult") }}</th>
+              <th>{{ t("audit.colDetails") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -189,7 +202,11 @@ function exportRows() {
                   "
                 >
                   <span class="badge-dot" aria-hidden="true"></span>
-                  {{ a.result === "SUCCESS" ? "成功" : "失败" }}
+                  {{
+                    a.result === "SUCCESS"
+                      ? t("common.status.success")
+                      : t("common.status.failed")
+                  }}
                 </span>
               </td>
               <td>{{ a.details }}</td>
@@ -199,25 +216,36 @@ function exportRows() {
       </div>
       <EmptyState
         v-else
-        title="暂无匹配日志"
-        description="尝试清除筛选关键字或切换操作类型。"
+        :title="t('audit.emptyTitle')"
+        :description="t('audit.emptyDesc')"
       />
       <footer v-if="rows.length" class="table-pagination">
         <span role="status">
-          共 <strong>{{ rows.length }}</strong> 条审计记录 · 第
-          {{ currentPage }} / {{ totalPages }} 页
+          {{
+            t("audit.paginationStatus", {
+              total: rows.length,
+              page: currentPage,
+              pages: totalPages,
+            })
+          }}
         </span>
         <div class="table-pagination-controls">
           <label class="page-size-label">
-            <span>每页</span>
+            <span>{{ t("common.perPage") }}</span>
             <select
               v-model.number="pageSize"
               class="select"
-              aria-label="每页日志数"
+              :aria-label="t('audit.pageSizeAriaLabel')"
             >
-              <option :value="25">25 条</option>
-              <option :value="50">50 条</option>
-              <option :value="100">100 条</option>
+              <option :value="25">
+                {{ t("audit.pageSizeUnit", { n: 25 }) }}
+              </option>
+              <option :value="50">
+                {{ t("audit.pageSizeUnit", { n: 50 }) }}
+              </option>
+              <option :value="100">
+                {{ t("audit.pageSizeUnit", { n: 100 }) }}
+              </option>
             </select>
           </label>
           <button
@@ -226,7 +254,7 @@ function exportRows() {
             :disabled="currentPage <= 1"
             @click="page = Math.max(1, currentPage - 1)"
           >
-            上一页
+            {{ t("common.prevPage") }}
           </button>
           <button
             type="button"
@@ -234,7 +262,7 @@ function exportRows() {
             :disabled="currentPage >= totalPages"
             @click="page = Math.min(totalPages, currentPage + 1)"
           >
-            下一页
+            {{ t("common.nextPage") }}
           </button>
         </div>
       </footer>
