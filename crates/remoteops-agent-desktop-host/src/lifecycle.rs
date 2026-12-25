@@ -100,7 +100,7 @@ impl LifecycleTicker {
     /// 推进显示时钟；调用者在暂停、隐藏或最小化时停止推进。
     pub fn advance(&mut self, now: f64, animate: bool) {
         if !animate {
-            self.shown.extend(self.pending.drain(..));
+            self.shown.append(&mut self.pending);
             while self.shown.len() > 5 {
                 self.shown.pop_front();
             }

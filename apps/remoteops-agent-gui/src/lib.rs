@@ -3894,6 +3894,143 @@ fn test_key_startup_error(cli: bool, message: &str) -> std::process::ExitCode {
     std::process::ExitCode::FAILURE
 }
 
+impl RemoteOpsAgentApp {
+    fn running_size(&self) -> Vec2 {
+        self.options.running_size()
+    }
+    // 先由宿主校验连接代次，再向呈现扩展发送不可变事件。
+    fn observe_extension_event(&mut self, event: &AgentEvent) {
+        let Some(extension) = self.options.extension.as_mut() else {
+            return;
+        };
+        match event {
+            AgentEvent::ControllerCountChanged {
+                active_connections: 0,
+            } => extension.observe(&GuiEvent::Reset),
+            AgentEvent::ControllerCountChanged { .. } => {
+                extension.observe(&GuiEvent::ControllerConnected);
+            }
+            AgentEvent::OperationLog(log) if matches!(self.status, UiStatus::Controlled) => {
+                extension.observe(&GuiEvent::OperationLog(log.clone()));
+            }
+            AgentEvent::OperationStateChanged { request_id, state }
+                if matches!(self.status, UiStatus::Controlled) =>
+            {
+                extension.observe(&GuiEvent::OperationState {
+                    request_id: *request_id,
+                    state: *state,
+                });
+            }
+            _ => {}
+        }
+    }
+    fn snapshot(&self) -> GuiSnapshot {
+        let phase = match self.status {
+            UiStatus::Starting => ConnectionPhase::Starting,
+            UiStatus::Connecting => ConnectionPhase::Connecting,
+            UiStatus::Waiting => ConnectionPhase::Waiting,
+            UiStatus::Controlled => ConnectionPhase::Controlled,
+            UiStatus::Reconnecting(_) => ConnectionPhase::Reconnecting,
+            UiStatus::Stopped => ConnectionPhase::Stopped,
+            UiStatus::Failed(_) => ConnectionPhase::Failed,
+        };
+        let connected = matches!(
+            phase,
+            ConnectionPhase::Waiting | ConnectionPhase::Controlled
+        );
+        let effective_control = connected
+            .then(|| self.current_control_state())
+            .flatten()
+            .map(|s| {
+                let expired = s.expires_at.is_some_and(|t| t <= Utc::now());
+                EffectiveControl {
+                    mode: if expired {
+                        ControllerControlMode::Expired
+                    } else {
+                        s.mode
+                    },
+                    source: if expired { None } else { s.source },
+                    expires_at: s.expires_at,
+                }
+            });
+        GuiSnapshot {
+            phase,
+            control_code: (connected
+                && self
+                    .pairing_code_expires_at
+                    .is_some_and(|expires| expires > Utc::now()))
+            .then(|| self.pairing_code.clone())
+            .flatten(),
+            effective_control,
+            default_full_control: self.permission_control.default_full_control(),
+            running_tasks: self.running_operations.len(),
+            last_result: self.last_operation_result.map(|(state, _)| state),
+            logs: self.operation_logs.iter().rev().take(64).cloned().collect(),
+            request_pending: self.control_ui.pending.is_some(),
+            error: self.control_ui.error.clone(),
+            language: self.translator.language(),
+        }
+    }
+    // 仅跳过呈现组件；扩展返回的动作仍统一交给宿主处理。
+    fn render_region(
+        &mut self,
+        slot: ExtensionSlot,
+        ui: &mut egui::Ui,
+        render_default: impl FnOnce(&mut Self, &mut egui::Ui),
+    ) {
+        let mode = self
+            .options
+            .extension
+            .as_ref()
+            .map_or(ExtensionMode::Append, |extension| extension.mode(slot));
+        if mode == ExtensionMode::Append {
+            render_default(self, ui);
+        }
+        self.render_extension(slot, ui);
+    }
+
+    fn render_extension(&mut self, slot: ExtensionSlot, ui: &mut egui::Ui) {
+        let snapshot = self.snapshot();
+        let actions = self
+            .options
+            .extension
+            .as_mut()
+            .map_or_else(Vec::new, |e| e.render(slot, ui, &snapshot));
+        for action in actions {
+            match action {
+                GuiAction::CopyControlCode => {
+                    if let Some(code) = &snapshot.control_code {
+                        ui.ctx().copy_text(code.clone());
+                    }
+                }
+                GuiAction::OpenLogs => {
+                    self.log_drawer_open = true;
+                    self.log_unread = 0;
+                }
+                GuiAction::OpenPermissions => self.control_ui.open = true,
+                GuiAction::SaveDefaultPreference(true) => {
+                    self.control_ui.open = true;
+                    self.control_ui.confirm_default = true;
+                }
+                GuiAction::SaveDefaultPreference(false) => self.save_default_control(false),
+                GuiAction::RequestControl(ControllerControlMode::FullAccess) => {
+                    self.control_ui.open = true;
+                    self.control_ui.confirm_local = true;
+                }
+                GuiAction::RequestControl(mode) => self.request_local_control(mode),
+                GuiAction::StopAssistance => self.show_stop_confirmation = true,
+            }
+        }
+    }
+}
+
+fn diagnostic_identity() -> String {
+    DIAGNOSTIC_PRODUCT.get().map_or_else(
+        || format!("RemoteOps {}", env!("CARGO_PKG_VERSION")),
+        |p| format!("{} {}", p.name, p.version),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5777,140 +5914,4 @@ pub fn build_info(profile: &ProductProfile) -> BuildInfo {
         source_commit: env!("REMOTEOPS_SOURCE_COMMIT"),
         source_dirty: env!("REMOTEOPS_SOURCE_DIRTY"),
     }
-}
-impl RemoteOpsAgentApp {
-    fn running_size(&self) -> Vec2 {
-        self.options.running_size()
-    }
-    // 先由宿主校验连接代次，再向呈现扩展发送不可变事件。
-    fn observe_extension_event(&mut self, event: &AgentEvent) {
-        let Some(extension) = self.options.extension.as_mut() else {
-            return;
-        };
-        match event {
-            AgentEvent::ControllerCountChanged {
-                active_connections: 0,
-            } => extension.observe(&GuiEvent::Reset),
-            AgentEvent::ControllerCountChanged { .. } => {
-                extension.observe(&GuiEvent::ControllerConnected);
-            }
-            AgentEvent::OperationLog(log) if matches!(self.status, UiStatus::Controlled) => {
-                extension.observe(&GuiEvent::OperationLog(log.clone()));
-            }
-            AgentEvent::OperationStateChanged { request_id, state }
-                if matches!(self.status, UiStatus::Controlled) =>
-            {
-                extension.observe(&GuiEvent::OperationState {
-                    request_id: *request_id,
-                    state: *state,
-                });
-            }
-            _ => {}
-        }
-    }
-    fn snapshot(&self) -> GuiSnapshot {
-        let phase = match self.status {
-            UiStatus::Starting => ConnectionPhase::Starting,
-            UiStatus::Connecting => ConnectionPhase::Connecting,
-            UiStatus::Waiting => ConnectionPhase::Waiting,
-            UiStatus::Controlled => ConnectionPhase::Controlled,
-            UiStatus::Reconnecting(_) => ConnectionPhase::Reconnecting,
-            UiStatus::Stopped => ConnectionPhase::Stopped,
-            UiStatus::Failed(_) => ConnectionPhase::Failed,
-        };
-        let connected = matches!(
-            phase,
-            ConnectionPhase::Waiting | ConnectionPhase::Controlled
-        );
-        let effective_control = connected
-            .then(|| self.current_control_state())
-            .flatten()
-            .map(|s| {
-                let expired = s.expires_at.is_some_and(|t| t <= Utc::now());
-                EffectiveControl {
-                    mode: if expired {
-                        ControllerControlMode::Expired
-                    } else {
-                        s.mode
-                    },
-                    source: if expired { None } else { s.source },
-                    expires_at: s.expires_at,
-                }
-            });
-        GuiSnapshot {
-            phase,
-            control_code: (connected
-                && self
-                    .pairing_code_expires_at
-                    .is_some_and(|expires| expires > Utc::now()))
-            .then(|| self.pairing_code.clone())
-            .flatten(),
-            effective_control,
-            default_full_control: self.permission_control.default_full_control(),
-            running_tasks: self.running_operations.len(),
-            last_result: self.last_operation_result.map(|(state, _)| state),
-            logs: self.operation_logs.iter().rev().take(64).cloned().collect(),
-            request_pending: self.control_ui.pending.is_some(),
-            error: self.control_ui.error.clone(),
-            language: self.translator.language(),
-        }
-    }
-    // 仅跳过呈现组件；扩展返回的动作仍统一交给宿主处理。
-    fn render_region(
-        &mut self,
-        slot: ExtensionSlot,
-        ui: &mut egui::Ui,
-        render_default: impl FnOnce(&mut Self, &mut egui::Ui),
-    ) {
-        let mode = self
-            .options
-            .extension
-            .as_ref()
-            .map_or(ExtensionMode::Append, |extension| extension.mode(slot));
-        if mode == ExtensionMode::Append {
-            render_default(self, ui);
-        }
-        self.render_extension(slot, ui);
-    }
-
-    fn render_extension(&mut self, slot: ExtensionSlot, ui: &mut egui::Ui) {
-        let snapshot = self.snapshot();
-        let actions = self
-            .options
-            .extension
-            .as_mut()
-            .map_or_else(Vec::new, |e| e.render(slot, ui, &snapshot));
-        for action in actions {
-            match action {
-                GuiAction::CopyControlCode => {
-                    if let Some(code) = &snapshot.control_code {
-                        ui.ctx().copy_text(code.clone());
-                    }
-                }
-                GuiAction::OpenLogs => {
-                    self.log_drawer_open = true;
-                    self.log_unread = 0;
-                }
-                GuiAction::OpenPermissions => self.control_ui.open = true,
-                GuiAction::SaveDefaultPreference(true) => {
-                    self.control_ui.open = true;
-                    self.control_ui.confirm_default = true;
-                }
-                GuiAction::SaveDefaultPreference(false) => self.save_default_control(false),
-                GuiAction::RequestControl(ControllerControlMode::FullAccess) => {
-                    self.control_ui.open = true;
-                    self.control_ui.confirm_local = true;
-                }
-                GuiAction::RequestControl(mode) => self.request_local_control(mode),
-                GuiAction::StopAssistance => self.show_stop_confirmation = true,
-            }
-        }
-    }
-}
-
-fn diagnostic_identity() -> String {
-    DIAGNOSTIC_PRODUCT.get().map_or_else(
-        || format!("RemoteOps {}", env!("CARGO_PKG_VERSION")),
-        |p| format!("{} {}", p.name, p.version),
-    )
 }
