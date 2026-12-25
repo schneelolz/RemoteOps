@@ -6,17 +6,10 @@ useDefault = true
 # The Relay admin prototype originally contained a deterministic SHA-256
 # display fixture. It is test data, not a credential, but older history is
 # scanned by the scheduled secret check and the generic-api-key rule flags it.
-[[allowlists]]
+[allowlist]
 description = "Allow the historical deterministic admin-console fingerprint fixture"
-condition = "AND"
 commits = ["519ba519a91538f796c9c71e7898de9b819d5109"]
-paths = ['''^relay-admin-prototype/app\.js$''']
-
-[[allowlists]]
-description = "Allow synthetic truncated PEM test fixture introduced in audit redactor unit test commit"
-condition = "AND"
-commits = ["813264397e3c64d2d314284f421cfa88092d7f90"]
-paths = ['''^crates/remoteops-audit/src/lib\.rs$''']
+paths = ["relay-admin-prototype/app.js"]
 
 [[rules]]
 id = "personal-windows-user-path"
