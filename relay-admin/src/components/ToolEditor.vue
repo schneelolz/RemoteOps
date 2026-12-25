@@ -1,16 +1,17 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, watch } from "vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
 import type { ToolVersion } from "../models";
 import ModalShell from "./ModalShell.vue";
 const tc = c.state.toolCenter,
   kind = computed(() => c.state.activeModal),
   d = computed(() => tc.draft);
-const tabs = [
-  ["basic", "基本资料"],
-  ["packages", "版本与平台包"],
-  ["advanced", "高级定义"],
-];
+const tabs = computed(() => [
+  ["basic", t("tools.editor.tabBasic")],
+  ["packages", t("tools.editor.tabPackages")],
+  ["advanced", t("tools.editor.tabAdvanced")],
+]);
 const example = ref("none");
 const exampleText = computed(() =>
   JSON.stringify(c.browserStartupExample(example.value), null, 2),
@@ -26,21 +27,35 @@ const versions = computed(() => {
 const title = computed(() =>
   kind.value === "toolCenterEdit"
     ? c.state.modalTargetData?.existing
-      ? "编辑工具资料"
-      : "新增工具"
+      ? t("tools.editor.editTitle")
+      : t("tools.editor.addTitle")
     : kind.value === "toolCenterPackage"
-      ? "上传或导入工具包"
-      : "登记实际环境测试",
+      ? t("tools.editor.importTitle")
+      : t("tools.editor.testTitle"),
 );
-const fields = [
-  ["id", "工具标识"],
-  ["name", "工具名称"],
-  ["purpose", "用途"],
-  ["instructions", "使用说明"],
-  ["examplesText", "使用示例（每行一项）"],
-  ["dependenciesText", "依赖（每行一项）"],
-] as const;
+const fields = computed(
+  () =>
+    [
+      ["id", t("tools.editor.fieldId")],
+      ["name", t("tools.editor.fieldName")],
+      ["purpose", t("tools.editor.fieldPurpose")],
+      ["instructions", t("tools.editor.fieldInstructions")],
+      ["examplesText", t("tools.editor.fieldExamples")],
+      ["dependenciesText", t("tools.editor.fieldDependencies")],
+    ] as const,
+);
+const testFields = computed(
+  () =>
+    [
+      ["os", t("tools.editor.testOs")],
+      ["arch", t("tools.editor.testArch")],
+      ["environment", t("tools.editor.testEnv")],
+      ["result", t("tools.editor.testResult")],
+      ["tested_at", t("tools.editor.testTime")],
+    ] as const,
+);
 async function tabKey(event: KeyboardEvent, index: number) {
+  const list = tabs.value;
   const n =
     event.key === "ArrowRight"
       ? (index + 1) % 3
@@ -53,9 +68,9 @@ async function tabKey(event: KeyboardEvent, index: number) {
             : null;
   if (n !== null) {
     event.preventDefault();
-    tc.editorTab = tabs[n][0];
+    tc.editorTab = list[n][0];
     await nextTick();
-    document.getElementById("tool-editor-tab-" + tabs[n][0])?.focus();
+    document.getElementById("tool-editor-tab-" + list[n][0])?.focus();
   }
 }
 watch(
@@ -75,7 +90,11 @@ watch(
       novalidate
       @submit="c.saveManagedTool"
     >
-      <div class="tools-editor-tabs" role="tablist" aria-label="工具资料分组">
+      <div
+        class="tools-editor-tabs"
+        role="tablist"
+        :aria-label="t('tools.editor.tabsAriaLabel')"
+      >
         <button
           v-for="(tab, i) in tabs"
           :id="'tool-editor-tab-' + tab[0]"
@@ -129,40 +148,56 @@ watch(
           </div>
           <template v-else-if="tc.editorTab === 'packages'"
             ><p class="mcp-note">
-              相同版本已有包不可替换；新增内容请使用新版本。上传及文件校验不会自动登记平台测试通过。
+              {{ t("tools.editor.packagesImmutableNote") }}
             </p>
             <p v-if="!versions" class="mcp-error">
-              版本定义不是有效 JSON，请在高级定义中修正。
+              {{ t("tools.editor.invalidVersionsJson") }}
             </p>
             <section
               v-for="v in versions"
               :key="v.version"
               class="tools-package-detail"
             >
-              <h3>版本 {{ v.version }}</h3>
+              <h3>
+                {{ t("tools.editor.versionHeading", { version: v.version }) }}
+              </h3>
               <dl
                 v-for="p in v.packages"
                 :key="p.tool?.package?.sha256"
                 class="tools-facts"
               >
-                <dt>平台</dt>
+                <dt>{{ t("tools.editor.factPlatform") }}</dt>
                 <dd>
                   {{
                     (p.tool?.platforms || [])
                       .map((x) => x.os + " / " + x.arch)
-                      .join("、")
+                      .join(", ")
                   }}
                 </dd>
-                <dt>执行接口</dt>
-                <dd>{{ p.tool?.startup?.interface || "未填写" }}</dd>
-                <dt>文件校验</dt>
-                <dd>{{ p.file_verified ? "校验通过" : "待校验" }}</dd>
-                <dt>SHA-256</dt>
-                <dd class="font-mono">
-                  {{ p.tool?.package?.sha256 || "未填写" }}
+                <dt>{{ t("tools.editor.factInterface") }}</dt>
+                <dd>
+                  {{ p.tool?.startup?.interface || t("common.unfilled") }}
                 </dd>
-                <dt>测试记录</dt>
-                <dd>{{ p.tests?.length || 0 }} 条，具体覆盖范围见工具详情</dd>
+                <dt>{{ t("tools.editor.factVerification") }}</dt>
+                <dd>
+                  {{
+                    p.file_verified
+                      ? t("tools.list.verified")
+                      : t("tools.list.pendingVerify")
+                  }}
+                </dd>
+                <dt>{{ t("tools.editor.factSha256") }}</dt>
+                <dd class="font-mono">
+                  {{ p.tool?.package?.sha256 || t("common.unfilled") }}
+                </dd>
+                <dt>{{ t("tools.editor.factTestRecords") }}</dt>
+                <dd>
+                  {{
+                    t("tools.editor.testRecordsCount", {
+                      count: p.tests?.length || 0,
+                    })
+                  }}
+                </dd>
               </dl>
             </section>
             <button
@@ -170,14 +205,13 @@ watch(
               class="btn btn-secondary"
               @click="tc.editorTab = 'advanced'"
             >
-              编辑版本与执行定义
+              {{ t("tools.editor.editAdvancedBtn") }}
             </button></template
           ><template v-else
-            ><p class="mcp-note">
-              维护版本、平台包与执行定义。平台范围只登记实际验证的系统，修改启动配置会使旧测试记录失效。
-            </p>
-            <label for="tool-versionsText" class="input-label"
-              >版本与平台包定义（JSON）</label
+            ><p class="mcp-note">{{ t("tools.editor.advancedNote") }}</p>
+            <label for="tool-versionsText" class="input-label">{{
+              t("tools.editor.versionsJsonLabel")
+            }}</label
             ><textarea
               id="tool-versionsText"
               v-model="d.versionsText"
@@ -186,14 +220,23 @@ watch(
               spellcheck="false"
             />
             <details class="tools-definition">
-              <summary>浏览器启动配置示例</summary>
-              <label class="input-label" for="tool-startup-kind"
-                >接口与适配模式</label
+              <summary>{{ t("tools.editor.browserExampleSummary") }}</summary>
+              <label class="input-label" for="tool-startup-kind">{{
+                t("tools.editor.startupKindLabel")
+              }}</label
               ><select id="tool-startup-kind" v-model="example" class="input">
-                <option value="none">通用 MCP</option>
-                <option value="playwright">Playwright MCP</option>
-                <option value="agent_browser">agent-browser MCP</option>
-                <option value="agent_browser_cli">agent-browser CLI</option>
+                <option value="none">
+                  {{ t("tools.editor.startupGenericMcp") }}
+                </option>
+                <option value="playwright">
+                  {{ t("tools.editor.startupPlaywright") }}
+                </option>
+                <option value="agent_browser">
+                  {{ t("tools.editor.startupAgentBrowserMcp") }}
+                </option>
+                <option value="agent_browser_cli">
+                  {{ t("tools.editor.startupAgentBrowserCli") }}
+                </option>
               </select>
               <pre class="tools-prose font-mono">{{ exampleText }}</pre>
             </details></template
@@ -210,16 +253,18 @@ watch(
         </p>
       </div>
       <footer class="modal-footer">
-        <span class="editor-save-note">一次保存全部页签的修改</span
+        <span class="editor-save-note">{{
+          t("tools.editor.saveAllTabsNote")
+        }}</span
         ><button
           type="button"
           class="btn btn-secondary"
           :disabled="tc.busy"
           @click="c.closeModal()"
         >
-          取消</button
+          {{ t("common.cancel") }}</button
         ><button type="submit" class="btn btn-primary" :disabled="tc.busy">
-          {{ tc.busy ? "正在保存…" : "保存工具资料" }}
+          {{ tc.busy ? t("common.saving") : t("tools.editor.saveToolBtn") }}
         </button>
       </footer>
     </form>
@@ -229,14 +274,19 @@ watch(
     >
       <div class="modal-body">
         <fieldset class="tools-fields" :disabled="tc.busy">
-          <label for="tool-package-source" class="input-label">包来源</label
+          <label for="tool-package-source" class="input-label">{{
+            t("tools.editor.packageSourceLabel")
+          }}</label
           ><select id="tool-package-source" v-model="d.source" class="input">
-            <option value="hosted">上传 ZIP 到中继</option>
-            <option value="external">外部 HTTPS 链接</option>
+            <option value="hosted">{{ t("tools.editor.sourceHosted") }}</option>
+            <option value="external">
+              {{ t("tools.editor.sourceExternal") }}
+            </option>
           </select>
           <div v-if="d.source === 'hosted'" class="input-group">
-            <label for="tool-zip" class="input-label"
-              >ZIP 文件（最大 1 GiB）</label
+            <label for="tool-zip" class="input-label">{{
+              t("tools.editor.zipFileLabel")
+            }}</label
             ><input
               id="tool-zip"
               type="file"
@@ -246,28 +296,35 @@ watch(
             />
           </div>
           <template v-else
-            ><label for="tool-url" class="input-label"
-              >HTTPS ZIP 地址（支持签名参数）</label
+            ><label for="tool-url" class="input-label">{{
+              t("tools.editor.externalUrlLabel")
+            }}</label
             ><input
               id="tool-url"
               v-model="d.url"
               type="url"
               class="input"
-              required /><label for="tool-expected_sha256" class="input-label"
-              >预期 SHA-256（可选）</label
+              required /><label
+              for="tool-expected_sha256"
+              class="input-label"
+              >{{ t("tools.editor.expectedShaLabel") }}</label
             ><input
               id="tool-expected_sha256"
               v-model="d.expected_sha256"
               class="input font-mono"
           /></template>
         </fieldset>
-        <p class="mcp-note">
-          中继只校验文件，不执行包内程序。外链运行时由 Agent 直接下载。
-        </p>
+        <p class="mcp-note">{{ t("tools.editor.packageSecurityNote") }}</p>
         <p v-if="tc.progress" role="status">{{ tc.progress }}</p>
         <div v-if="tc.receipt" class="tools-receipt">
-          <strong>文件校验通过，平台尚未测试</strong>
-          <p>{{ tc.receipt.size.toLocaleString() }} 字节</p>
+          <strong>{{ t("tools.editor.receiptTitle") }}</strong>
+          <p>
+            {{
+              t("tools.details.bytesUnit", {
+                size: tc.receipt.size.toLocaleString(),
+              })
+            }}
+          </p>
           <p class="font-mono text-break">{{ tc.receipt.sha256 }}</p>
           <button
             type="button"
@@ -277,7 +334,7 @@ watch(
               c.openToolCenterEditor();
             "
           >
-            使用此包新增工具
+            {{ t("tools.editor.usePackageToCreateBtn") }}
           </button>
         </div>
         <p
@@ -297,9 +354,13 @@ watch(
           :disabled="tc.busy"
           @click="c.closeModal()"
         >
-          取消</button
+          {{ t("common.cancel") }}</button
         ><button class="btn btn-primary" :disabled="tc.busy">
-          {{ tc.busy ? "正在校验…" : "校验并保存包" }}
+          {{
+            tc.busy
+              ? t("tools.editor.verifyingBtn")
+              : t("tools.editor.verifySaveBtn")
+          }}
         </button>
       </footer>
     </form>
@@ -308,13 +369,7 @@ watch(
         <fieldset class="tools-fields" :disabled="tc.busy">
           <div class="tools-form-grid">
             <div
-              v-for="field in [
-                ['os', '操作系统'],
-                ['arch', '架构'],
-                ['environment', '实际系统版本与测试环境'],
-                ['result', '验证步骤与实际结果'],
-                ['tested_at', '测试时间（RFC 3339）'],
-              ] as const"
+              v-for="field in testFields"
               :key="field[0]"
               class="input-group"
               :class="{ 'tools-wide': !['os', 'arch'].includes(field[0]) }"
@@ -339,21 +394,25 @@ watch(
             </div>
           </div>
           <label class="tool-permission"
-            ><input
-              v-model="d.desktop"
-              type="checkbox"
-            />使用真实交互桌面</label
-          ><label for="tool-test-status" class="input-label">测试结果</label
+            ><input v-model="d.desktop" type="checkbox" />{{
+              t("tools.editor.testDesktopLabel")
+            }}</label
+          ><label for="tool-test-status" class="input-label">{{
+            t("tools.editor.testStatusLabel")
+          }}</label
           ><select id="tool-test-status" v-model="d.status" class="input">
-            <option value="pending">待测试</option>
-            <option value="passed">通过</option>
-            <option value="failed">失败</option>
+            <option value="pending">
+              {{ t("tools.details.testStatus.pending") }}
+            </option>
+            <option value="passed">
+              {{ t("tools.details.testStatus.passed") }}
+            </option>
+            <option value="failed">
+              {{ t("tools.details.testStatus.failed") }}
+            </option>
           </select>
         </fieldset>
-        <p class="mcp-note">
-          无头结果不能代表交互桌面通过；各 Windows build
-          独立记录，登记测试不会启用工具。
-        </p>
+        <p class="mcp-note">{{ t("tools.editor.testNote") }}</p>
         <p
           v-if="tc.error"
           id="tool-form-error"
@@ -371,9 +430,9 @@ watch(
           :disabled="tc.busy"
           @click="c.closeModal()"
         >
-          取消</button
+          {{ t("common.cancel") }}</button
         ><button class="btn btn-primary" :disabled="tc.busy">
-          {{ tc.busy ? "正在保存…" : "保存测试记录" }}
+          {{ tc.busy ? t("common.saving") : t("tools.editor.saveTestBtn") }}
         </button>
       </footer>
     </form></ModalShell

@@ -3,7 +3,7 @@ services:
     build:
       context: ../..
       dockerfile: "${REMOTEOPS_RELAY_DOCKERFILE:-deploy/relay/Dockerfile}"
-    image: "${REMOTEOPS_RELAY_IMAGE:-remoteops-relay:0.2.0-preview.17}"
+    image: "${REMOTEOPS_RELAY_IMAGE:-remoteops-relay:0.2.0-preview.38}"
     container_name: "${REMOTEOPS_RELAY_CONTAINER_NAME:-remoteops-relay}"
     restart: "${REMOTEOPS_RESTART_POLICY:-unless-stopped}"
     environment:
@@ -34,7 +34,7 @@ services:
     build:
       context: ../..
       dockerfile: deploy/relay-admin/Dockerfile
-    image: "${REMOTEOPS_RELAY_ADMIN_IMAGE:-remoteops-relay-admin:0.1.1}"
+    image: "${REMOTEOPS_RELAY_ADMIN_IMAGE:-remoteops-relay-admin:0.1.11}"
     container_name: "${REMOTEOPS_RELAY_ADMIN_CONTAINER_NAME:-remoteops-relay-admin}"
     restart: "${REMOTEOPS_RESTART_POLICY:-unless-stopped}"
     read_only: true

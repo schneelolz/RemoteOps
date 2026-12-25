@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import { Eye, EyeOff, ShieldCheck } from "@lucide/vue";
 import { changePassword } from "../services/operations";
+import { t } from "../i18n";
 
 const current = ref(""),
   password = ref(""),
@@ -16,7 +17,7 @@ async function save() {
   if (busy.value) return;
   error.value = "";
   if (password.value !== confirm.value) {
-    error.value = "两次输入的新密码不一致";
+    error.value = t("settings.mismatchError");
     return;
   }
   busy.value = true;
@@ -25,7 +26,7 @@ async function save() {
     current.value = password.value = confirm.value = "";
     showCurrent.value = showNew.value = showConfirm.value = false;
   } catch {
-    error.value = "密码修改失败，请检查当前密码和服务连接。";
+    error.value = t("settings.saveFailedError");
   } finally {
     busy.value = false;
   }
@@ -35,40 +36,42 @@ async function save() {
   <div class="content-container">
     <header class="page-header">
       <div>
-        <h1 class="page-title" tabindex="-1">安全设置</h1>
-        <p class="page-desc">
-          管理控制台管理员口令。修改密码后当前管理会话将立即失效，需要使用新密码重新登录。
-        </p>
+        <h1 class="page-title" tabindex="-1">{{ t("settings.title") }}</h1>
+        <p class="page-desc">{{ t("settings.desc") }}</p>
       </div>
     </header>
 
     <form class="card settings-form" @submit.prevent="save">
-      <h2 class="section-title">修改管理员密码</h2>
+      <h2 class="section-title">{{ t("settings.changePasswordTitle") }}</h2>
       <div class="settings-policy">
         <ShieldCheck :size="16" aria-hidden="true" />
-        <span
-          >新密码长度至少 12 个字符，建议混合使用大小写字母、数字与符号。</span
-        >
+        <span>{{ t("settings.policyHint") }}</span>
       </div>
 
       <div class="input-group">
-        <label for="current-admin-password" class="input-label">当前密码</label>
+        <label for="current-admin-password" class="input-label">{{
+          t("settings.currentPasswordLabel")
+        }}</label>
         <div class="password-input">
           <input
             id="current-admin-password"
             v-model="current"
             class="input"
             :type="showCurrent ? 'text' : 'password'"
-            placeholder="请输入当前管理员密码"
+            :placeholder="t('settings.currentPasswordPlaceholder')"
             autocomplete="current-password"
             required
           />
           <button
             type="button"
             class="password-toggle-icon"
-            :aria-label="showCurrent ? '隐藏密码' : '显示密码'"
+            :aria-label="
+              showCurrent ? t('common.hidePassword') : t('common.showPassword')
+            "
             :aria-pressed="showCurrent"
-            :title="showCurrent ? '隐藏密码' : '显示密码'"
+            :title="
+              showCurrent ? t('common.hidePassword') : t('common.showPassword')
+            "
             @click="showCurrent = !showCurrent"
           >
             <EyeOff v-if="showCurrent" :size="18" aria-hidden="true" />
@@ -78,16 +81,16 @@ async function save() {
       </div>
 
       <div class="input-group">
-        <label for="new-admin-password" class="input-label"
-          >新密码（至少 12 字符）</label
-        >
+        <label for="new-admin-password" class="input-label">{{
+          t("settings.newPasswordLabel")
+        }}</label>
         <div class="password-input">
           <input
             id="new-admin-password"
             v-model="password"
             class="input"
             :type="showNew ? 'text' : 'password'"
-            placeholder="请输入至少 12 位新密码"
+            :placeholder="t('settings.newPasswordPlaceholder')"
             autocomplete="new-password"
             minlength="12"
             required
@@ -95,9 +98,13 @@ async function save() {
           <button
             type="button"
             class="password-toggle-icon"
-            :aria-label="showNew ? '隐藏密码' : '显示密码'"
+            :aria-label="
+              showNew ? t('common.hidePassword') : t('common.showPassword')
+            "
             :aria-pressed="showNew"
-            :title="showNew ? '隐藏密码' : '显示密码'"
+            :title="
+              showNew ? t('common.hidePassword') : t('common.showPassword')
+            "
             @click="showNew = !showNew"
           >
             <EyeOff v-if="showNew" :size="18" aria-hidden="true" />
@@ -107,25 +114,29 @@ async function save() {
       </div>
 
       <div class="input-group">
-        <label for="confirm-admin-password" class="input-label"
-          >确认新密码</label
-        >
+        <label for="confirm-admin-password" class="input-label">{{
+          t("settings.confirmPasswordLabel")
+        }}</label>
         <div class="password-input">
           <input
             id="confirm-admin-password"
             v-model="confirm"
             class="input"
             :type="showConfirm ? 'text' : 'password'"
-            placeholder="请再次输入新密码"
+            :placeholder="t('settings.confirmPasswordPlaceholder')"
             autocomplete="new-password"
             required
           />
           <button
             type="button"
             class="password-toggle-icon"
-            :aria-label="showConfirm ? '隐藏密码' : '显示密码'"
+            :aria-label="
+              showConfirm ? t('common.hidePassword') : t('common.showPassword')
+            "
             :aria-pressed="showConfirm"
-            :title="showConfirm ? '隐藏密码' : '显示密码'"
+            :title="
+              showConfirm ? t('common.hidePassword') : t('common.showPassword')
+            "
             @click="showConfirm = !showConfirm"
           >
             <EyeOff v-if="showConfirm" :size="18" aria-hidden="true" />
@@ -138,7 +149,7 @@ async function save() {
 
       <div class="settings-form-actions">
         <button type="submit" class="btn btn-primary btn-sm" :disabled="busy">
-          {{ busy ? "正在保存…" : "确认修改密码" }}
+          {{ busy ? t("common.saving") : t("settings.submitBtn") }}
         </button>
       </div>
     </form>

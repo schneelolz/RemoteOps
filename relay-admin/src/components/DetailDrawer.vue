@@ -2,6 +2,45 @@
 import { computed, nextTick, onBeforeUnmount, watch } from "vue";
 import { Copy, X } from "@lucide/vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
+
+const fieldKeys = new Set([
+  "hostname",
+  "agentName",
+  "macAddress",
+  "os",
+  "permissionLabel",
+  "relayPermissionLabel",
+  "mcpControlLabel",
+  "sessionId",
+  "heartbeat",
+  "lease",
+  "ready",
+  "everPaired",
+  "controllerHostname",
+  "controllerMacAddress",
+  "agentMacAddress",
+  "controllerInstanceId",
+  "controllerType",
+  "controllerName",
+  "humanController",
+  "ownerUuid",
+  "role",
+  "connectTime",
+  "leaseExpire",
+  "leaseExpiresAt",
+  "codeConfigured",
+  "isClosed",
+  "agentStatus",
+  "supportsAgentShutdown",
+  "agentGeneration",
+  "pendingApprovals",
+  "inflightRequests",
+  "agentId",
+  "lastHeartbeat",
+  "generation",
+  "status",
+]);
 
 const item = computed(
   () => c.state.activeDrawerAgent || c.state.activeDrawerSession,
@@ -9,46 +48,13 @@ const item = computed(
 const isAgent = computed(() => !!c.state.activeDrawerAgent);
 const fields = computed(() =>
   item.value
-    ? Object.entries(item.value).filter(([key]) => Object.hasOwn(labels, key))
+    ? Object.entries(item.value).filter(([key]) => fieldKeys.has(key))
     : [],
 );
-const labels: Record<string, string> = {
-  hostname: "计算机名",
-  agentName: "Agent 名称",
-  macAddress: "MAC 地址",
-  os: "操作系统",
-  permissionLabel: "Agent 权限",
-  relayPermissionLabel: "Relay 权限",
-  mcpControlLabel: "MCP 模式",
-  sessionId: "会话 ID",
-  heartbeat: "最后心跳",
-  lease: "租约",
-  ready: "就绪状态",
-  everPaired: "配对记录",
-  controllerHostname: "客户端名称",
-  controllerMacAddress: "客户端 MAC 地址",
-  agentMacAddress: "Agent MAC 地址",
-  controllerInstanceId: "控制器 ID",
-  controllerType: "控制器类型",
-  controllerName: "控制器名称",
-  humanController: "人工 Controller",
-  ownerUuid: "Owner 身份",
-  role: "会话角色",
-  connectTime: "连接时间",
-  leaseExpire: "会话租约到期",
-  leaseExpiresAt: "节点租约到期",
-  codeConfigured: "已配置控制码",
-  isClosed: "会话已关闭",
-  agentStatus: "Agent 状态",
-  supportsAgentShutdown: "支持关闭 Agent",
-  agentGeneration: "Agent 连接代次",
-  pendingApprovals: "待审批",
-  inflightRequests: "执行中请求",
-  agentId: "Agent ID",
-  lastHeartbeat: "最后心跳",
-  generation: "连接代次",
-  status: "连接状态",
-};
+
+function fieldLabel(key: string) {
+  return fieldKeys.has(key) ? t(`drawer.fields.${key}`) : key;
+}
 
 function isMono(key: string) {
   return (
@@ -110,7 +116,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", keys));
         <header class="drawer-header">
           <div class="drawer-title-wrap">
             <h2 id="drawer-title">
-              {{ isAgent ? "Agent 节点详情" : "会话详情" }}
+              {{ isAgent ? t("drawer.agentTitle") : t("drawer.sessionTitle") }}
             </h2>
             <p class="font-mono text-break table-secondary-text">
               {{ item.id }}
@@ -118,7 +124,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", keys));
           </div>
           <button
             class="btn btn-ghost btn-sm"
-            aria-label="关闭详情"
+            :aria-label="t('common.closeDetails')"
             @click="c.closeDrawer()"
           >
             <X :size="18" aria-hidden="true" />
@@ -127,13 +133,13 @@ onBeforeUnmount(() => document.removeEventListener("keydown", keys));
         <div class="drawer-body">
           <dl class="tools-facts drawer-facts">
             <template v-for="[key, value] in fields" :key="key">
-              <dt>{{ labels[key] || key }}</dt>
+              <dt>{{ fieldLabel(key) }}</dt>
               <dd :class="{ 'font-mono': isMono(key) }">
                 {{
                   typeof value === "boolean"
                     ? value
-                      ? "是"
-                      : "否"
+                      ? t("common.yes")
+                      : t("common.no")
                     : (value ?? "-")
                 }}
               </dd>
@@ -148,7 +154,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", keys));
             "
           >
             <Copy :size="15" aria-hidden="true" />
-            <span>复制标识</span>
+            <span>{{ t("drawer.copyIdBtn") }}</span>
           </button>
           <template
             v-if="!isAgent && !item.isClosed && item.status !== 'WAITING'"
@@ -162,7 +168,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", keys));
                 })
               "
             >
-              关闭会话
+              {{ t("drawer.closeSessionBtn") }}
             </button>
             <button
               class="btn btn-danger"
@@ -173,7 +179,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", keys));
                 })
               "
             >
-              紧急停止
+              {{ t("drawer.emergencyStopBtn") }}
             </button>
           </template>
           <button
@@ -186,7 +192,7 @@ onBeforeUnmount(() => document.removeEventListener("keydown", keys));
               })
             "
           >
-            关闭 Agent
+            {{ t("drawer.shutdownAgentBtn") }}
           </button>
         </footer>
       </section>

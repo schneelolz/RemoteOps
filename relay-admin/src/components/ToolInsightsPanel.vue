@@ -14,6 +14,7 @@ import {
   X,
 } from "@lucide/vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
 import type {
   ToolFeedbackEntry,
   ToolFeedbackPage,
@@ -59,7 +60,9 @@ function formatPlatform(
   arch: string,
   windowsBuild: number | null,
 ) {
-  const base = [osFamily, arch].filter(Boolean).join(" / ") || "未知环境";
+  const base =
+    [osFamily, arch].filter(Boolean).join(" / ") ||
+    t("tools.insights.unknownEnv");
   return windowsBuild ? `${base} · Build ${windowsBuild}` : base;
 }
 
@@ -77,7 +80,9 @@ function rateWidth(rate: number | null | undefined) {
 
 function problemLabel(code: string) {
   return (
-    (c.TOOL_PROBLEM_LABELS as Record<string, string>)[code] || code || "其他"
+    (c.TOOL_PROBLEM_LABELS as Record<string, string>)[code] ||
+    code ||
+    t("tools.insights.otherProblem")
   );
 }
 
@@ -146,9 +151,17 @@ onMounted(() => {
 
 <template>
   <div class="tools-insights">
-    <div class="insights-control-bar" role="region" aria-label="统计筛选条件">
+    <div
+      class="insights-control-bar"
+      role="region"
+      :aria-label="t('tools.insights.filtersAriaLabel')"
+    >
       <div class="insights-control-left">
-        <div class="insights-segmented" role="group" aria-label="统计时间范围">
+        <div
+          class="insights-segmented"
+          role="group"
+          :aria-label="t('tools.insights.rangeAriaLabel')"
+        >
           <button
             v-for="days in dayPresets"
             :key="days"
@@ -158,20 +171,22 @@ onMounted(() => {
             :aria-pressed="tc.insightsDays === days"
             @click="selectDays(days)"
           >
-            近 {{ days }} 天
+            {{ t("tools.insights.lastDays", { days }) }}
           </button>
         </div>
 
         <div class="insights-tool-select">
           <Filter :size="14" class="insights-select-icon" aria-hidden="true" />
-          <label for="insights-tool-filter" class="sr-only">按工具筛选</label>
+          <label for="insights-tool-filter" class="sr-only">{{
+            t("tools.insights.toolFilterLabel")
+          }}</label>
           <select
             id="insights-tool-filter"
             class="select"
             :value="tc.insightsToolId"
             @change="onToolChange(($event.target as HTMLSelectElement).value)"
           >
-            <option value="">全部工具</option>
+            <option value="">{{ t("tools.insights.allTools") }}</option>
             <option v-for="id in toolOptions" :key="id" :value="id">
               {{ id }}
             </option>
@@ -200,7 +215,7 @@ onMounted(() => {
           :class="{ 'icon-spin': tc.insightsLoading || tc.feedbackLoading }"
           aria-hidden="true"
         />
-        <span>刷新数据</span>
+        <span>{{ t("tools.insights.refreshBtn") }}</span>
       </button>
     </div>
 
@@ -211,7 +226,7 @@ onMounted(() => {
     <div class="metrics-grid insights-metrics-grid">
       <article class="card stat-card insights-kpi-card">
         <div class="stat-header">
-          <span>实际执行次数</span>
+          <span>{{ t("tools.insights.kpiExecutedTitle") }}</span>
           <span class="stat-icon-wrap stat-icon-info" aria-hidden="true">
             <Activity :size="16" />
           </span>
@@ -221,15 +236,19 @@ onMounted(() => {
         </strong>
         <div class="stat-footer">
           <span>
-            总请求 {{ stats?.summary.total_invocations ?? 0 }} · 策略拒绝
-            {{ stats?.summary.rejected_count ?? 0 }}
+            {{
+              t("tools.insights.kpiExecutedFooter", {
+                total: stats?.summary.total_invocations ?? 0,
+                rejected: stats?.summary.rejected_count ?? 0,
+              })
+            }}
           </span>
         </div>
       </article>
 
       <article class="card stat-card insights-kpi-card">
         <div class="stat-header">
-          <span>执行成功率</span>
+          <span>{{ t("tools.insights.kpiSuccessRateTitle") }}</span>
           <span
             class="stat-icon-wrap"
             :class="'stat-icon-' + rateTone(stats?.summary.success_rate)"
@@ -250,15 +269,19 @@ onMounted(() => {
         </div>
         <div class="stat-footer">
           <span>
-            成功 {{ stats?.summary.success_count ?? 0 }} · 失败
-            {{ stats?.summary.failed_count ?? 0 }}（不含策略拒绝）
+            {{
+              t("tools.insights.kpiSuccessRateFooter", {
+                success: stats?.summary.success_count ?? 0,
+                failed: stats?.summary.failed_count ?? 0,
+              })
+            }}
           </span>
         </div>
       </article>
 
       <article class="card stat-card insights-kpi-card">
         <div class="stat-header">
-          <span>平均执行耗时</span>
+          <span>{{ t("tools.insights.kpiAvgDurationTitle") }}</span>
           <span class="stat-icon-wrap stat-icon-purple" aria-hidden="true">
             <Clock :size="16" />
           </span>
@@ -267,7 +290,7 @@ onMounted(() => {
           {{ formatDuration(stats?.summary.avg_duration_ms) }}
         </strong>
         <div class="stat-footer">
-          <span>覆盖启动、受控验证与子操作调用</span>
+          <span>{{ t("tools.insights.kpiAvgDurationFooter") }}</span>
         </div>
       </article>
 
@@ -277,7 +300,7 @@ onMounted(() => {
         @click="scrollToFeedback()"
       >
         <div class="stat-header">
-          <span>待处理问题反馈</span>
+          <span>{{ t("tools.insights.kpiFeedbackTitle") }}</span>
           <span
             class="stat-icon-wrap"
             :class="
@@ -294,7 +317,7 @@ onMounted(() => {
           {{ stats?.summary.open_feedback_count ?? 0 }}
         </strong>
         <div class="stat-footer">
-          <span>前往下方问题反馈箱处理</span>
+          <span>{{ t("tools.insights.kpiFeedbackFooter") }}</span>
           <ArrowRight :size="14" class="stat-arrow" aria-hidden="true" />
         </div>
       </button>
@@ -303,11 +326,13 @@ onMounted(() => {
     <section class="table-container insights-section">
       <div class="table-header-bar insights-table-header">
         <div>
-          <h2 class="section-title">工具使用概览</h2>
+          <h2 class="section-title">
+            {{ t("tools.insights.usageOverviewTitle") }}
+          </h2>
         </div>
         <div class="insights-header-meta">
           <span class="table-helper-text">
-            点击行可按工具联动筛选下方错误与反馈
+            {{ t("tools.insights.usageOverviewHint") }}
           </span>
           <button
             v-if="tc.insightsToolId"
@@ -315,7 +340,7 @@ onMounted(() => {
             class="btn btn-ghost btn-sm"
             @click="clearToolFilter()"
           >
-            显示全部工具
+            {{ t("tools.insights.showAllToolsBtn") }}
           </button>
         </div>
       </div>
@@ -323,19 +348,19 @@ onMounted(() => {
         v-if="stats?.by_tool?.length"
         class="table-wrapper"
         role="region"
-        aria-label="按工具版本汇总统计"
+        :aria-label="t('tools.insights.usageTableAriaLabel')"
         tabindex="0"
       >
         <table class="ops-table insights-tool-table">
           <thead>
             <tr>
-              <th>工具 / 版本</th>
-              <th>操作次数（启动 / 调用）</th>
-              <th>成功 / 失败 / 拒绝</th>
-              <th>执行成功率</th>
-              <th>平均耗时</th>
-              <th>待处理反馈</th>
-              <th>最近使用</th>
+              <th>{{ t("tools.insights.colToolVersion") }}</th>
+              <th>{{ t("tools.insights.colOpsCount") }}</th>
+              <th>{{ t("tools.insights.colOutcomeCounts") }}</th>
+              <th>{{ t("tools.insights.colSuccessRate") }}</th>
+              <th>{{ t("tools.insights.colAvgDuration") }}</th>
+              <th>{{ t("tools.insights.colOpenFeedback") }}</th>
+              <th>{{ t("tools.insights.colLastUsed") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -357,7 +382,11 @@ onMounted(() => {
               <td class="font-mono insights-tabular">
                 {{ row.start_count }} / {{ row.call_count }}
                 <span v-if="row.validate_count" class="table-secondary-text">
-                  （验证 {{ row.validate_count }}）
+                  {{
+                    t("tools.insights.validateCountNote", {
+                      count: row.validate_count,
+                    })
+                  }}
                 </span>
               </td>
               <td class="font-mono insights-tabular">
@@ -404,7 +433,11 @@ onMounted(() => {
                       : 'badge-offline'
                   "
                 >
-                  {{ row.open_feedback_count }} 条
+                  {{
+                    t("tools.insights.feedbackCountUnit", {
+                      count: row.open_feedback_count,
+                    })
+                  }}
                 </span>
               </td>
               <td class="font-mono table-secondary-text insights-tabular">
@@ -416,16 +449,24 @@ onMounted(() => {
       </div>
       <EmptyState
         v-else
-        :title="tc.insightsLoading ? '正在读取使用统计…' : '暂无工具调用记录'"
-        description="工具通过中继启动或调用后，系统会自动汇总次数、成功率与耗时。"
+        :title="
+          tc.insightsLoading
+            ? t('tools.insights.emptyStatsLoading')
+            : t('tools.insights.emptyStatsNone')
+        "
+        :description="t('tools.insights.emptyStatsDesc')"
       />
     </section>
 
     <div class="insights-split">
       <section class="card insights-panel">
         <div class="card-header-row">
-          <h2 class="section-title">失败与拒绝原因分布</h2>
-          <span class="table-helper-text">占异常总数比例</span>
+          <h2 class="section-title">
+            {{ t("tools.insights.errorDistTitle") }}
+          </h2>
+          <span class="table-helper-text">{{
+            t("tools.insights.errorDistHint")
+          }}</span>
         </div>
         <ul v-if="stats?.error_distribution?.length" class="insights-bar-list">
           <li
@@ -444,7 +485,11 @@ onMounted(() => {
                     item.outcome === 'rejected' ? 'badge-info' : 'badge-danger'
                   "
                 >
-                  {{ item.outcome === "rejected" ? "策略拒绝" : "执行失败" }}
+                  {{
+                    item.outcome === "rejected"
+                      ? t("tools.insights.outcomeRejected")
+                      : t("tools.insights.outcomeFailed")
+                  }}
                 </span>
               </div>
               <div class="insights-bar-count font-mono insights-tabular">
@@ -467,27 +512,31 @@ onMounted(() => {
             </div>
           </li>
         </ul>
-        <p v-else class="mcp-note">所选时间范围内无失败或拒绝记录。</p>
+        <p v-else class="mcp-note">{{ t("tools.insights.noErrorDist") }}</p>
       </section>
 
       <section class="card insights-panel">
         <div class="card-header-row">
-          <h2 class="section-title">系统与 Windows Build 失败分布</h2>
-          <span class="table-helper-text">按失败数排序</span>
+          <h2 class="section-title">
+            {{ t("tools.insights.platformFailTitle") }}
+          </h2>
+          <span class="table-helper-text">{{
+            t("tools.insights.platformFailHint")
+          }}</span>
         </div>
         <div
           v-if="stats?.platform_failures?.length"
           class="table-wrapper"
           role="region"
-          aria-label="平台与 Windows Build 失败分布"
+          :aria-label="t('tools.insights.platformFailAriaLabel')"
           tabindex="0"
         >
           <table class="ops-table insights-compact-table">
             <thead>
               <tr>
-                <th>目标环境 / Build</th>
-                <th>失败 / 执行</th>
-                <th>失败率</th>
+                <th>{{ t("tools.insights.colTargetEnv") }}</th>
+                <th>{{ t("tools.insights.colFailedExecuted") }}</th>
+                <th>{{ t("tools.insights.colFailureRate") }}</th>
               </tr>
             </thead>
             <tbody>
@@ -495,7 +544,7 @@ onMounted(() => {
                 <td class="font-mono">
                   <span>{{
                     [item.os_family, item.arch].filter(Boolean).join(" / ") ||
-                    "未知环境"
+                    t("tools.insights.unknownEnv")
                   }}</span>
                   <span
                     v-if="item.windows_build"
@@ -533,7 +582,7 @@ onMounted(() => {
             </tbody>
           </table>
         </div>
-        <p v-else class="mcp-note">所选时间范围内无平台级执行失败。</p>
+        <p v-else class="mcp-note">{{ t("tools.insights.noPlatformFail") }}</p>
       </section>
     </div>
 
@@ -541,27 +590,27 @@ onMounted(() => {
       <div class="table-header-bar insights-table-header">
         <h2 class="section-title">
           <AlertTriangle :size="16" aria-hidden="true" />
-          <span>最近自动采集失败摘要（兜底层）</span>
+          <span>{{ t("tools.insights.recentFailTitle") }}</span>
         </h2>
         <span class="table-helper-text">
-          中继旁路自动脱敏截断，不含业务参数与输出正文
+          {{ t("tools.insights.recentFailHint") }}
         </span>
       </div>
       <div
         v-if="stats?.recent_failures?.length"
         class="table-wrapper"
         role="region"
-        aria-label="最近自动采集失败摘要"
+        :aria-label="t('tools.insights.recentFailAriaLabel')"
         tabindex="0"
       >
         <table class="ops-table insights-failures-table">
           <thead>
             <tr>
-              <th>时间</th>
-              <th>工具 / 操作</th>
-              <th>错误码</th>
-              <th>脱敏摘要</th>
-              <th>环境 / 耗时</th>
+              <th>{{ t("tools.insights.colTime") }}</th>
+              <th>{{ t("tools.insights.colToolOp") }}</th>
+              <th>{{ t("tools.insights.colErrorCode") }}</th>
+              <th>{{ t("tools.insights.colSanitizedSummary") }}</th>
+              <th>{{ t("tools.insights.colEnvDuration") }}</th>
             </tr>
           </thead>
           <tbody>
@@ -589,7 +638,7 @@ onMounted(() => {
                 </span>
               </td>
               <td class="insights-wrap-cell">
-                {{ item.error_summary || "无附加摘要" }}
+                {{ item.error_summary || t("tools.insights.noExtraSummary") }}
               </td>
               <td class="font-mono table-secondary-text insights-tabular">
                 <div>
@@ -609,8 +658,8 @@ onMounted(() => {
       </div>
       <EmptyState
         v-else
-        title="最近无失败记录"
-        description="当工具启动、调用失败或被策略拒绝时，中继会自动记录一条脱敏摘要。"
+        :title="t('tools.insights.noRecentFailTitle')"
+        :description="t('tools.insights.noRecentFailDesc')"
       />
     </section>
 
@@ -619,18 +668,25 @@ onMounted(() => {
         <div>
           <h2 class="section-title">
             <MessageSquareWarning :size="18" aria-hidden="true" />
-            <span>问题反馈箱（主动补充）</span>
+            <span>{{ t("tools.insights.feedbackTitle") }}</span>
             <span v-if="feedback?.open_count" class="badge badge-degraded">
-              {{ feedback.open_count }} 条待处理
+              {{
+                t("tools.insights.feedbackOpenBadge", {
+                  count: feedback.open_count,
+                })
+              }}
             </span>
           </h2>
           <p class="page-desc">
-            收集 AI 通过 <code>report_tool_issue</code>
-            上报的字段缺失、文档误导、超时与被迫回退场景。
+            {{ t("tools.insights.feedbackDescPrefix")
+            }}<code>report_tool_issue</code
+            >{{ t("tools.insights.feedbackDescSuffix") }}
           </p>
         </div>
         <div class="insights-feedback-filters">
-          <label for="feedback-status-filter" class="sr-only">反馈状态</label>
+          <label for="feedback-status-filter" class="sr-only">{{
+            t("tools.insights.feedbackStatusLabel")
+          }}</label>
           <select
             id="feedback-status-filter"
             class="select"
@@ -639,13 +695,21 @@ onMounted(() => {
               onFeedbackStatusChange(($event.target as HTMLSelectElement).value)
             "
           >
-            <option value="open">待处理</option>
-            <option value="resolved">已解决</option>
-            <option value="ignored">已忽略</option>
-            <option value="all">全部状态</option>
+            <option value="open">
+              {{ t("tools.insights.feedbackStatus.open") }}
+            </option>
+            <option value="resolved">
+              {{ t("tools.insights.feedbackStatus.resolved") }}
+            </option>
+            <option value="ignored">
+              {{ t("tools.insights.feedbackStatus.ignored") }}
+            </option>
+            <option value="all">{{ t("common.allStatuses") }}</option>
           </select>
 
-          <label for="feedback-problem-filter" class="sr-only">问题类型</label>
+          <label for="feedback-problem-filter" class="sr-only">{{
+            t("tools.insights.feedbackProblemLabel")
+          }}</label>
           <select
             id="feedback-problem-filter"
             class="select"
@@ -656,7 +720,7 @@ onMounted(() => {
               )
             "
           >
-            <option value="">全部类型</option>
+            <option value="">{{ t("tools.insights.allProblemTypes") }}</option>
             <option
               v-for="(label, key) in c.TOOL_PROBLEM_LABELS"
               :key="key"
@@ -713,7 +777,7 @@ onMounted(() => {
           <div v-if="item.sanitized_error" class="insights-feedback-block">
             <span class="insights-block-label">
               <Terminal :size="13" aria-hidden="true" />
-              <span>脱敏报错要点</span>
+              <span>{{ t("tools.insights.sanitizedErrorLabel") }}</span>
             </span>
             <pre class="insights-feedback-code">{{ item.sanitized_error }}</pre>
           </div>
@@ -721,7 +785,7 @@ onMounted(() => {
           <div v-if="item.suggested_fix" class="insights-feedback-block">
             <span class="insights-block-label">
               <Lightbulb :size="13" aria-hidden="true" />
-              <span>改进建议</span>
+              <span>{{ t("tools.insights.suggestedFixLabel") }}</span>
             </span>
             <p class="insights-feedback-fix">{{ item.suggested_fix }}</p>
           </div>
@@ -734,7 +798,7 @@ onMounted(() => {
               :disabled="!canMark(item, 'resolved')"
               @click="c.updateToolFeedbackStatus(item.id, 'resolved')"
             >
-              标记已解决
+              {{ t("tools.insights.markResolvedBtn") }}
             </button>
             <button
               v-if="item.status !== 'ignored'"
@@ -743,7 +807,7 @@ onMounted(() => {
               :disabled="!canMark(item, 'ignored')"
               @click="c.updateToolFeedbackStatus(item.id, 'ignored')"
             >
-              忽略
+              {{ t("tools.insights.ignoreBtn") }}
             </button>
             <button
               v-if="item.status !== 'open'"
@@ -752,15 +816,19 @@ onMounted(() => {
               :disabled="!canMark(item, 'open')"
               @click="c.updateToolFeedbackStatus(item.id, 'open')"
             >
-              重新打开
+              {{ t("tools.insights.reopenBtn") }}
             </button>
           </footer>
         </article>
       </div>
       <EmptyState
         v-else
-        :title="tc.feedbackLoading ? '正在读取问题反馈…' : '暂无匹配的问题反馈'"
-        description="AI 调用 report_tool_issue 上报脱敏反馈后，会显示在这里供集中跟踪和关闭。"
+        :title="
+          tc.feedbackLoading
+            ? t('tools.insights.emptyFeedbackLoading')
+            : t('tools.insights.emptyFeedbackNone')
+        "
+        :description="t('tools.insights.emptyFeedbackDesc')"
       />
     </section>
   </div>

@@ -22,7 +22,10 @@ impl Inbox {
         }))
     }
     pub(super) fn push(&self, action: Action) {
-        let mut pending = self.0.lock().unwrap();
+        let mut pending = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if matches!(action, Action::Heartbeat) {
             pending.heartbeat = Instant::now();
             return;
@@ -47,16 +50,32 @@ impl Inbox {
         }
     }
     pub(super) fn next(&self) -> Option<Command> {
-        self.0.lock().unwrap().commands.pop_front()
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .commands
+            .pop_front()
     }
     pub(super) fn heartbeat_time(&self) -> Instant {
-        self.0.lock().unwrap().heartbeat
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .heartbeat
     }
     pub(super) fn live(&self) -> bool {
-        self.0.lock().unwrap().heartbeat.elapsed() < LEASE
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .heartbeat
+            .elapsed()
+            < LEASE
     }
     pub(super) fn is_empty(&self) -> bool {
-        self.0.lock().unwrap().commands.is_empty()
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .commands
+            .is_empty()
     }
 }
 

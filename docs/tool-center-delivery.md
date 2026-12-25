@@ -32,7 +32,7 @@ MCP 新工具：`manage_relay_tools` 支持 `snapshot`、`set_policy`、`put_too
 
 AI 工作流：实际测试 → 整理用途、说明、示例及执行定义 → 上传/导入 → 登记实际环境和结果 → 按用户指令启用。上传回执只证明文件安全检查与摘要校验完成，不表示程序可运行。
 
-协议升级为 19，Relay 继续接受协议 17/18；仅协议 19 Agent 接收新目录消息。旧端集中执行明确要求升级。Relay `0.2.0-preview.12`、MCP `0.2.0-preview.19`、Agent 核心 `0.2.0-preview.32`、协议包 `0.2.0-preview.8`。JLAI 候选 `0.4.0-jlai.8`，保留 `.7`。
+协议升级为 19，Relay 继续接受协议 17/18；仅协议 19 Agent 接收新目录消息。旧端集中执行明确要求升级。Relay `0.2.0-preview.12`、MCP `0.2.0-preview.19`、Agent 核心 `0.2.0-preview.32`、协议包 `0.2.0-preview.8`。
 
 ## 验证
 
@@ -49,20 +49,4 @@ AI 工作流：实际测试 → 整理用途、说明、示例及执行定义 �
 
 交互桌面浏览器、未测试 Windows build、其他系统/架构、真实跨机弱网和满 1 GiB 压力尚需相应环境验收。headless 测试未转换为平台通过。缓存与目录推送针对单 Relay 进程实例；多个进程共享同一工具库时不提供跨进程热通知。
 
-候选主程序已构建，候选 `cargo test --lib` 11 项通过，候选格式/严格 clippy 通过；`Test-JlaiWin32Candidate.ps1` 首轮 159 项无窗口检查通过（最终带 manifest 为 169 项），实际 84 次诊断子进程、未观察到主窗口、没有请求 Relay 连接。通用 `Test-AgentGuiConsole.ps1` 的 help/version/无效配置 3 项通过，但其 `no-graphics-startup` 项依赖旧 GUI 的 `agent-gui-runtime` 日志，在 Win32 宿主不适用，未通过；采用上述真实 Win32 无窗口检查作为替代证据，未改写失败记录。
-
-JLAI 现有正式薄产品检查通过（14 个公共包固定至既有 rev），构建脚本检查 47 项通过；该检查只确认正式产品边界，不能用作 `.8` 测试候选的来源证明。
-
-## 候选产物及归档
-
-- JLAI `0.4.0-jlai.8`：8,455,680 字节，实际文件/产品版本 `0.4.0-jlai.8`，协议 19；SHA-256 `e4f0ea64f611edaf713d9b65e72f7588eb96d4e303979ea53c0d5ab0ffec8f29`。
-- Relay `0.2.0-preview.12`：11,121,152 字节；SHA-256 `797ba1e41c5139ffaa67c345f4d0278acfd0120f0a6b734ed36c88a77b24179d`。
-- MCP `0.2.0-preview.19`：9,809,920 字节；SHA-256 `186a2e96eb4a0bb85affa7a8de6dd970278cc07f48ac459e182f59b93bac56ac`。
-- 三者及其他配套均为未签名测试候选；Release 使用同一内容快照，正式薄产品固定 Git rev 不变。
-- 构建命令：`Build-JlaiWin32Candidate.ps1 -BaseSourceRoot D:\Projects\Other\RemoteOps -WorkDirectory C:\Temp\RemoteOps-jlai8-tools-20261105\build -OutputDirectory C:\Temp\RemoteOps-jlai8-tools-20261105\delivery -TargetDirectory C:\Users\ywb\AppData\Local\Temp\RemoteOps-size-20261030-target`。候选及配套 `release-small` 均通过。
-- `Validate-ToolCenterCandidate.ps1` 57 项通过：194 份底座、6 份产品、9 份额外后台输入逐文件摘要一致，产品依赖无锁文件漂移，协议/PE 版本、许可证及内嵌资源摘要符合记录。
-- 最终带 manifest 的 `Test-JlaiWin32Candidate.ps1` 为 169 项通过（84 次诊断子进程）；`Test-JlaiExecutableIcon.ps1` 30 项通过，7 帧解码。
-- 新 EXE 已分别放入 `C:\Users\ywb\Desktop\RemoteOps\0.4.0-jlai.8` 和 `Z:\RemoteOps\0.4.0-jlai.8`，两份摘要一致；旧 `.7` 两份摘要保持原值。
-- 最终归档：`D:\Projects\Other\RemoteOps-JLAI\artifacts\win32-single\0.4.0-jlai.8-20261105`，含 EXE、`archive/companions` 配套、源码 ZIP、来源与锁文件、许可证、QA 脚本、日志、截图及摘要清单。后台额外输入由 `companion-web-inputs.json` 独立追溯，没有混入 Agent 核心来源标识。
-
-本批候选完成本机验证，不表示生产部署、真实 MCP 应用宿主到远端 Agent 的完整跨机链路、交互桌面平台或 1 GiB 压力验收通过。
+本批本地验证不表示生产部署、真实 MCP 应用宿主到远端 Agent 的完整跨机链路、交互桌面平台或 1 GiB 压力验收通过。

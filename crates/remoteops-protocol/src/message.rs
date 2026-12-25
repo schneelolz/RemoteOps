@@ -100,7 +100,7 @@ impl ControllerKind {
 }
 
 /// Agent 建立传输连接时的身份和能力声明。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentHello {
     /// 协议版本。
     pub protocol_version: u16,
@@ -145,8 +145,44 @@ pub struct AgentHello {
     pub supports_agent_shutdown: bool,
 }
 
+impl std::fmt::Debug for AgentHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentHello")
+            .field("protocol_version", &self.protocol_version)
+            .field("agent_instance_id", &self.agent_instance_id)
+            .field("boot_id", &self.boot_id)
+            .field("test_key_fingerprint", &self.test_key_fingerprint)
+            .field("target_context", &self.target_context)
+            .field("pairing_mode", &self.pairing_mode)
+            .field("managed_enrollment", &self.managed_enrollment)
+            .field(
+                "resume_token",
+                &self.resume_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("hostname", &self.hostname)
+            .field("operating_system", &self.operating_system)
+            .field("capabilities", &self.capabilities)
+            .field("environment", &self.environment)
+            .field(
+                "credential_encryption_public_key",
+                &self.credential_encryption_public_key,
+            )
+            .field(
+                "credential_encryption_key_id",
+                &self.credential_encryption_key_id,
+            )
+            .field("mac_address", &self.mac_address)
+            .field(
+                "supports_mixed_pairing_code",
+                &self.supports_mixed_pairing_code,
+            )
+            .field("supports_agent_shutdown", &self.supports_agent_shutdown)
+            .finish()
+    }
+}
+
 /// Controller 建立传输连接时的身份声明。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ControllerHello {
     /// 协议版本。
     pub protocol_version: u16,
@@ -164,6 +200,20 @@ pub struct ControllerHello {
     /// Controller 主机的高置信度 MAC 地址；旧客户端未提供时为空。
     #[serde(default)]
     pub mac_address: Option<String>,
+}
+
+impl std::fmt::Debug for ControllerHello {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControllerHello")
+            .field("protocol_version", &self.protocol_version)
+            .field("controller_instance_id", &self.controller_instance_id)
+            .field("owner_id", &self.owner_id)
+            .field("kind", &self.kind)
+            .field("auth_token", &"[REDACTED]")
+            .field("hostname", &self.hostname)
+            .field("mac_address", &self.mac_address)
+            .finish()
+    }
 }
 
 /// Relay 维护的 `RemoteOps` 全局操作指引。内容仅提供模型上下文，不授予权限。
@@ -192,7 +242,7 @@ pub enum ClientHello {
 }
 
 /// Relay 接受 Agent 后颁发的信息。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct AgentWelcome {
     /// 已发布组件的版本目录，旧 Relay 可以省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -222,6 +272,33 @@ pub struct AgentWelcome {
     pub connection_generation: u64,
     /// 心跳建议间隔。
     pub heartbeat_interval_seconds: u64,
+}
+
+impl std::fmt::Debug for AgentWelcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentWelcome")
+            .field("release_catalog", &self.release_catalog)
+            .field("allow_agent_ai_disconnect", &self.allow_agent_ai_disconnect)
+            .field(
+                "allow_agent_human_disconnect",
+                &self.allow_agent_human_disconnect,
+            )
+            .field("test_key_accepted", &self.test_key_accepted)
+            .field(
+                "pairing_code",
+                &self.pairing_code.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("pairing_mode", &self.pairing_mode)
+            .field("managed_target_id", &self.managed_target_id)
+            .field("lease_expires_at", &self.lease_expires_at)
+            .field("resume_token", &"[REDACTED]")
+            .field("connection_generation", &self.connection_generation)
+            .field(
+                "heartbeat_interval_seconds",
+                &self.heartbeat_interval_seconds,
+            )
+            .finish()
+    }
 }
 
 /// Agent 确认已经安全收到新的恢复令牌。
@@ -416,7 +493,7 @@ pub struct ReleaseSessionResult {
 }
 
 /// Relay 向 Agent 声明当前唯一有权发送请求的 Controller 绑定。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ControllerBinding {
     /// Relay 核实本次配对的 MCP 安装与设备授权；旧 Relay 省略。
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -441,8 +518,24 @@ pub struct ControllerBinding {
     pub binding_token: String,
 }
 
+impl std::fmt::Debug for ControllerBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ControllerBinding")
+            .field("installation_grant", &self.installation_grant)
+            .field("session_id", &self.session_id)
+            .field("controller_instance_id", &self.controller_instance_id)
+            .field("owner_id", &self.owner_id)
+            .field("controller_kind", &self.controller_kind)
+            .field("permission_mode", &self.permission_mode)
+            .field("controller_control_mode", &self.controller_control_mode)
+            .field("control_state", &self.control_state)
+            .field("binding_token", &"[REDACTED]")
+            .finish()
+    }
+}
+
 /// Relay 对单次远程请求给出的可信授权声明。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RelayAuthorization {
     /// Controller 实例标识。
     pub controller_instance_id: ControllerInstanceId,
@@ -456,6 +549,19 @@ pub struct RelayAuthorization {
     pub binding_token: String,
     /// Relay 策略层确认的审批状态。
     pub approval: ApprovalState,
+}
+
+impl std::fmt::Debug for RelayAuthorization {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RelayAuthorization")
+            .field("controller_instance_id", &self.controller_instance_id)
+            .field("owner_id", &self.owner_id)
+            .field("controller_kind", &self.controller_kind)
+            .field("permission_mode", &self.permission_mode)
+            .field("binding_token", &"[REDACTED]")
+            .field("approval", &self.approval)
+            .finish()
+    }
 }
 
 /// 只有 Relay 可以发往 Agent 的已授权远程请求。
@@ -554,7 +660,7 @@ pub struct RemoteResponse {
 }
 
 /// TLS 连接上的完整消息集合。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "payload", rename_all = "snake_case")]
 pub enum WireMessage {
     /// 已配对控制链上的桌面生命周期和人工输入。
@@ -781,6 +887,300 @@ pub enum WireMessage {
         /// 可选关联请求。
         request_id: Option<RequestId>,
     },
+}
+
+impl std::fmt::Debug for WireMessage {
+    #[allow(clippy::too_many_lines)]
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Desktop(value) => f.debug_tuple("Desktop").field(value).finish(),
+            Self::DesktopMedia(value) => f.debug_tuple("DesktopMedia").field(value).finish(),
+            Self::TcpForwardV2(value) => f.debug_tuple("TcpForwardV2").field(value).finish(),
+            Self::TcpForwardPolicyRequest {
+                request_id,
+                session_id,
+            } => f
+                .debug_struct("TcpForwardPolicyRequest")
+                .field("request_id", request_id)
+                .field("session_id", session_id)
+                .finish(),
+            Self::TcpForwardPolicyResponse {
+                request_id,
+                snapshot,
+                error,
+            } => f
+                .debug_struct("TcpForwardPolicyResponse")
+                .field("request_id", request_id)
+                .field("snapshot", snapshot)
+                .field("error", error)
+                .finish(),
+            Self::TcpForwardAuthorized { authorized, rules } => f
+                .debug_struct("TcpForwardAuthorized")
+                .field("authorized", authorized)
+                .field("rules", rules)
+                .finish(),
+            Self::ControlInitializationComplete { state } => f
+                .debug_struct("ControlInitializationComplete")
+                .field("state", state)
+                .finish(),
+            Self::TcpForwardOpen {
+                request_id,
+                session_id,
+                target_host,
+                target_port,
+                max_connections,
+            } => f
+                .debug_struct("TcpForwardOpen")
+                .field("request_id", request_id)
+                .field("session_id", session_id)
+                .field("target_host", target_host)
+                .field("target_port", target_port)
+                .field("max_connections", max_connections)
+                .finish(),
+            Self::TcpForwardOpened {
+                request_id,
+                forward_id,
+                connection_id,
+                session_id,
+                target_host,
+                target_port,
+                error,
+            } => f
+                .debug_struct("TcpForwardOpened")
+                .field("request_id", request_id)
+                .field("forward_id", forward_id)
+                .field("connection_id", connection_id)
+                .field("session_id", session_id)
+                .field("target_host", target_host)
+                .field("target_port", target_port)
+                .field("error", error)
+                .finish(),
+            Self::TcpForwardData {
+                forward_id,
+                connection_id,
+                data_base64,
+                eof,
+            } => f
+                .debug_struct("TcpForwardData")
+                .field("forward_id", forward_id)
+                .field("connection_id", connection_id)
+                .field("data_base64", data_base64)
+                .field("eof", eof)
+                .finish(),
+            Self::TcpForwardClose {
+                forward_id,
+                connection_id,
+                reason,
+            } => f
+                .debug_struct("TcpForwardClose")
+                .field("forward_id", forward_id)
+                .field("connection_id", connection_id)
+                .field("reason", reason)
+                .finish(),
+            Self::GlobalGuideRequest { request_id } => f
+                .debug_struct("GlobalGuideRequest")
+                .field("request_id", request_id)
+                .finish(),
+            Self::GlobalGuideResponse {
+                request_id,
+                guide,
+                error,
+            } => f
+                .debug_struct("GlobalGuideResponse")
+                .field("request_id", request_id)
+                .field("guide", guide)
+                .field("error", error)
+                .finish(),
+            Self::ToolCenterCapabilities { schema_version } => f
+                .debug_struct("ToolCenterCapabilities")
+                .field("schema_version", schema_version)
+                .finish(),
+            Self::ToolCenterRequest {
+                request_id,
+                request,
+            } => f
+                .debug_struct("ToolCenterRequest")
+                .field("request_id", request_id)
+                .field("request", request)
+                .finish(),
+            Self::ToolCenterResponse {
+                request_id,
+                response,
+            } => f
+                .debug_struct("ToolCenterResponse")
+                .field("request_id", request_id)
+                .field("response", response)
+                .finish(),
+            Self::ToolFeedbackRequest {
+                request_id,
+                feedback,
+            } => f
+                .debug_struct("ToolFeedbackRequest")
+                .field("request_id", request_id)
+                .field("feedback", feedback)
+                .finish(),
+            Self::ToolFeedbackResponse {
+                request_id,
+                response,
+            } => f
+                .debug_struct("ToolFeedbackResponse")
+                .field("request_id", request_id)
+                .field("response", response)
+                .finish(),
+            Self::ToolCatalog { catalog } => f
+                .debug_struct("ToolCatalog")
+                .field("catalog", catalog)
+                .finish(),
+            Self::ToolCatalogApplied { revision, error } => f
+                .debug_struct("ToolCatalogApplied")
+                .field("revision", revision)
+                .field("error", error)
+                .finish(),
+            Self::ToolPackageRequest {
+                request_id,
+                sha256,
+                offset,
+            } => f
+                .debug_struct("ToolPackageRequest")
+                .field("request_id", request_id)
+                .field("sha256", sha256)
+                .field("offset", offset)
+                .finish(),
+            Self::ToolPackageChunk {
+                request_id,
+                offset,
+                data_base64,
+                eof,
+                error,
+            } => f
+                .debug_struct("ToolPackageChunk")
+                .field("request_id", request_id)
+                .field("offset", offset)
+                .field("data_base64", data_base64)
+                .field("eof", eof)
+                .field("error", error)
+                .finish(),
+            Self::ControlStateRequest(value) => {
+                f.debug_tuple("ControlStateRequest").field(value).finish()
+            }
+            Self::ControlStateResult(value) => {
+                f.debug_tuple("ControlStateResult").field(value).finish()
+            }
+            Self::ControlStateUpdated(value) => {
+                f.debug_tuple("ControlStateUpdated").field(value).finish()
+            }
+            Self::Hello(value) => f.debug_tuple("Hello").field(value).finish(),
+            Self::AgentWelcome(value) => f.debug_tuple("AgentWelcome").field(value).finish(),
+            Self::AgentWelcomeAck(value) => f.debug_tuple("AgentWelcomeAck").field(value).finish(),
+            Self::AgentResumeCommitted(value) => {
+                f.debug_tuple("AgentResumeCommitted").field(value).finish()
+            }
+            Self::AgentResumeCommitAck(value) => {
+                f.debug_tuple("AgentResumeCommitAck").field(value).finish()
+            }
+            Self::AgentLeaseRenewed(value) => {
+                f.debug_tuple("AgentLeaseRenewed").field(value).finish()
+            }
+            Self::ControllerWelcome {
+                release_catalog,
+                test_pairing_supported,
+                bridge_protocol_version,
+                tcp_forward_version,
+                desktop_version,
+                protocol_version,
+                resource_tools_schema_version,
+                tool_center_schema_version,
+                tool_feedback_schema_version,
+                global_guide,
+            } => f
+                .debug_struct("ControllerWelcome")
+                .field("release_catalog", release_catalog)
+                .field("test_pairing_supported", test_pairing_supported)
+                .field("bridge_protocol_version", bridge_protocol_version)
+                .field("tcp_forward_version", tcp_forward_version)
+                .field("desktop_version", desktop_version)
+                .field("protocol_version", protocol_version)
+                .field(
+                    "resource_tools_schema_version",
+                    resource_tools_schema_version,
+                )
+                .field("tool_center_schema_version", tool_center_schema_version)
+                .field("tool_feedback_schema_version", tool_feedback_schema_version)
+                .field("global_guide", global_guide)
+                .finish(),
+            Self::PairRequest(value) => f.debug_tuple("PairRequest").field(value).finish(),
+            Self::PairResult(value) => f.debug_tuple("PairResult").field(value).finish(),
+            Self::ReleaseSessionRequest(value) => {
+                f.debug_tuple("ReleaseSessionRequest").field(value).finish()
+            }
+            Self::ReleaseSessionResult(value) => {
+                f.debug_tuple("ReleaseSessionResult").field(value).finish()
+            }
+            Self::ApprovalRequest(value) => f.debug_tuple("ApprovalRequest").field(value).finish(),
+            Self::ApprovalDecision(value) => {
+                f.debug_tuple("ApprovalDecision").field(value).finish()
+            }
+            Self::ApprovalResult(value) => f.debug_tuple("ApprovalResult").field(value).finish(),
+            Self::Heartbeat {
+                sent_at,
+                controller_modes,
+            } => f
+                .debug_struct("Heartbeat")
+                .field("sent_at", sent_at)
+                .field("controller_modes", controller_modes)
+                .finish(),
+            Self::AgentPermissionModeChanged(value) => f
+                .debug_tuple("AgentPermissionModeChanged")
+                .field(value)
+                .finish(),
+            Self::HeartbeatAck { received_at } => f
+                .debug_struct("HeartbeatAck")
+                .field("received_at", received_at)
+                .finish(),
+            Self::RemoteRequest(value) => f.debug_tuple("RemoteRequest").field(value).finish(),
+            Self::AuthorizedRemoteRequest(value) => f
+                .debug_tuple("AuthorizedRemoteRequest")
+                .field(value)
+                .finish(),
+            Self::RemoteResponse(value) => f.debug_tuple("RemoteResponse").field(value).finish(),
+            Self::RemoteEvent(value) => f.debug_tuple("RemoteEvent").field(value).finish(),
+            Self::ConnectionUpdated(value) => {
+                f.debug_tuple("ConnectionUpdated").field(value).finish()
+            }
+            Self::ConnectionRemoved { session_id, reason } => f
+                .debug_struct("ConnectionRemoved")
+                .field("session_id", session_id)
+                .field("reason", reason)
+                .finish(),
+            Self::ControllerBinding(value) => {
+                f.debug_tuple("ControllerBinding").field(value).finish()
+            }
+            Self::ControllerBindingRevoked {
+                session_id,
+                binding_token: _,
+            } => f
+                .debug_struct("ControllerBindingRevoked")
+                .field("session_id", session_id)
+                .field("binding_token", &"[REDACTED]")
+                .finish(),
+            Self::AgentShutdownRequest(value) => {
+                f.debug_tuple("AgentShutdownRequest").field(value).finish()
+            }
+            Self::AgentShutdownResult(value) => {
+                f.debug_tuple("AgentShutdownResult").field(value).finish()
+            }
+            Self::Error {
+                code,
+                message,
+                request_id,
+            } => f
+                .debug_struct("Error")
+                .field("code", code)
+                .field("message", message)
+                .field("request_id", request_id)
+                .finish(),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1109,5 +1509,138 @@ mod tests {
 
         assert!(!forwarded.contains("secret"));
         assert!(!forwarded.contains("must-not-be-forwarded"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wire_and_credential_structs_redact_tokens_in_debug() {
+        let resume_secret = "resume-secret-token-must-not-leak";
+        let auth_secret = "auth-secret-token-must-not-leak";
+        let welcome_resume = "welcome-resume-secret-must-not-leak";
+        let binding_secret = "binding-secret-token-must-not-leak";
+        let authz_binding = "authz-binding-secret-must-not-leak";
+        let revoked_binding = "revoked-binding-secret-must-not-leak";
+
+        let agent_hello = AgentHello {
+            protocol_version: PROTOCOL_VERSION,
+            agent_instance_id: AgentInstanceId::new(),
+            boot_id: AgentBootId::new(),
+            test_key_fingerprint: None,
+            target_context: None,
+            pairing_mode: PairingMode::AutoPerBoot,
+            managed_enrollment: None,
+            resume_token: Some(resume_secret.to_owned()),
+            hostname: "lab-host".to_owned(),
+            operating_system: "Windows".to_owned(),
+            capabilities: CapabilitySet::default(),
+            environment: EnvironmentProfile::empty(),
+            credential_encryption_public_key: String::new(),
+            credential_encryption_key_id: String::new(),
+            mac_address: None,
+            supports_mixed_pairing_code: true,
+            supports_agent_shutdown: true,
+        };
+        let controller_hello = ControllerHello {
+            protocol_version: PROTOCOL_VERSION,
+            controller_instance_id: ControllerInstanceId::new(),
+            owner_id: ControllerOwnerId::new(),
+            kind: ControllerKind::Ai,
+            auth_token: auth_secret.to_owned(),
+            hostname: None,
+            mac_address: None,
+        };
+        let agent_welcome = AgentWelcome {
+            release_catalog: None,
+            allow_agent_ai_disconnect: false,
+            allow_agent_human_disconnect: false,
+            test_key_accepted: false,
+            pairing_code: Some(AccessCode::parse("738291604").unwrap()),
+            pairing_mode: PairingMode::AutoPerBoot,
+            managed_target_id: None,
+            lease_expires_at: Utc::now(),
+            resume_token: welcome_resume.to_owned(),
+            connection_generation: 1,
+            heartbeat_interval_seconds: 15,
+        };
+        let controller_binding = ControllerBinding {
+            installation_grant: None,
+            session_id: SessionId::new(),
+            controller_instance_id: ControllerInstanceId::new(),
+            owner_id: ControllerOwnerId::new(),
+            controller_kind: ControllerKind::Ai,
+            permission_mode: PermissionMode::ApprovalRequired,
+            controller_control_mode: None,
+            control_state: None,
+            binding_token: binding_secret.to_owned(),
+        };
+        let relay_auth = RelayAuthorization {
+            controller_instance_id: ControllerInstanceId::new(),
+            owner_id: ControllerOwnerId::new(),
+            controller_kind: ControllerKind::Ai,
+            permission_mode: PermissionMode::ApprovalRequired,
+            binding_token: authz_binding.to_owned(),
+            approval: ApprovalState::NotRequired,
+        };
+        let authorized_request = AuthorizedRemoteRequest {
+            request: RemoteRequest {
+                request_id: RequestId::new(),
+                session_id: SessionId::new(),
+                source: EventSource::Ai,
+                operation: RemoteOperation::ListProcesses,
+                approval_id: None,
+                payload_base64: None,
+                control_proof: None,
+            },
+            authorization: relay_auth.clone(),
+        };
+
+        let messages = [
+            WireMessage::Hello(ClientHello::Agent(agent_hello.clone())),
+            WireMessage::Hello(ClientHello::Controller(controller_hello.clone())),
+            WireMessage::AgentWelcome(agent_welcome.clone()),
+            WireMessage::ControllerBinding(controller_binding.clone()),
+            WireMessage::AuthorizedRemoteRequest(authorized_request),
+            WireMessage::ControllerBindingRevoked {
+                session_id: SessionId::new(),
+                binding_token: revoked_binding.to_owned(),
+            },
+        ];
+
+        let all_secrets = [
+            resume_secret,
+            auth_secret,
+            welcome_resume,
+            binding_secret,
+            authz_binding,
+            revoked_binding,
+            "738291604",
+            "738-291-604",
+        ];
+
+        for debug in [
+            format!("{agent_hello:?}"),
+            format!("{controller_hello:?}"),
+            format!("{agent_welcome:?}"),
+            format!("{controller_binding:?}"),
+            format!("{relay_auth:?}"),
+        ]
+        .into_iter()
+        .chain(messages.iter().map(|message| format!("{message:?}")))
+        {
+            for secret in all_secrets {
+                assert!(
+                    !debug.contains(secret),
+                    "Debug 输出不得包含敏感凭据 {secret}：{debug}"
+                );
+            }
+            assert!(debug.contains("[REDACTED]"));
+        }
+
+        // 确保线协议 JSON 序列化不受 Debug 脱敏影响。
+        for message in messages {
+            let encoded = serde_json::to_vec(&message).expect("消息应可序列化");
+            let decoded: WireMessage = serde_json::from_slice(&encoded).expect("消息应可反序列化");
+            assert_eq!(decoded, message);
+        }
     }
 }

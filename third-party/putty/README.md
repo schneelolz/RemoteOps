@@ -2,14 +2,14 @@
 
 本轮固定使用用户已验证的 Windows x64 Plink 0.83，不内嵌源码。
 
-- 本机文件：`D:\Tools\putty\PLINK.EXE`。
+- 本地位置：优先通过环境变量 `REMOTEOPS_PLINK_PATH` 指定，或在 `PATH` 中查找 `plink.exe`（也可在脚本调用时显式传入 `-PlinkSourcePath` 或 `--plink <Plink 0.83 路径>`）。
 - SHA-256：`50479953865b30775056441b10fdcb984126ba4f98af4f64756902a807b453e7`，与[官方 0.83 摘要](https://the.earth.li/~sgtatham/putty/0.83/sha256sums)的 w64/plink.exe 一致。
 - 官方组件地址：[Plink 0.83 x64](https://the.earth.li/~sgtatham/putty/0.83/w64/plink.exe)。官方较新版本不自动替换此固定组件，升级需重测。
 - 许可：[MIT / PuTTY 许可](https://the.earth.li/~sgtatham/putty/0.83/htmldoc/AppendixD.html)。本目录 LICENCE.txt 来自已核对 SHA-256 的官方 putty-src.zip 中 LICENCE，随组件一同分发。
 
 运行位置为新程序同目录 `tools/plink.exe`。用 `scripts/Copy-BundledPlink.ps1 -SourcePath <官方匹配EXE> -DestinationDirectory <新版目录>` 打包，不改旧版安装。OpenSSH fallback 需要加 `-AskpassPath <本次构建的remoteops-ssh-askpass.exe>` 一并携带。
 
-`scripts/Build-Windows.ps1` 常规发布会在全新的 Windows 输出根携带 Agent 所需的 `tools/plink.exe`、`tools/Plink-LICENCE.txt` 与 `remoteops-ssh-askpass.exe`。`-PlinkSourcePath` 默认指向上述本机已验证文件，其他构建机须显式指定官方匹配文件；不自动下载。`-IncludeNativePreview` 显式增加 `native-preview` 独立目录及同一组侧工具，不替换旧 `remoteops-agent-gui.exe`，默认不把预览当成正式版本。输出目录只允许不存在或为空的普通目录，拒绝覆盖已有交付；也拒绝链接/重解析路径。上层 `Build-Release.ps1` 同样在构建前拒绝已有非空目录，不再删除原发布根目录；旧 `-CleanLegacyArtifacts` 开关会明确拒绝执行，避免顺手删除仍需保留的旧版。上层也支持传递 `-PlinkSourcePath` 和 `-IncludeNativePreview`。
+`scripts/Build-Windows.ps1` 常规发布会在全新的 Windows 输出根携带 Agent 所需的 `tools/plink.exe`、`tools/Plink-LICENCE.txt` 与 `remoteops-ssh-askpass.exe`。未显式传入 `-PlinkSourcePath` 时，默认优先查找环境变量 `REMOTEOPS_PLINK_PATH`，其次在 `PATH` 中查找 `plink.exe`，找不到或摘要不匹配时直接报错；不自动下载。`-IncludeNativePreview` 显式增加 `native-preview` 独立目录及同一组侧工具，不替换旧 `remoteops-agent-gui.exe`，默认不把预览当成正式版本。输出目录只允许不存在或为空的普通目录，拒绝覆盖已有交付；也拒绝链接/重解析路径。上层 `Build-Release.ps1` 同样在构建前拒绝已有非空目录，不再删除原发布根目录；旧 `-CleanLegacyArtifacts` 开关会明确拒绝执行，避免顺手删除仍需保留的旧版。上层也支持传递 `-PlinkSourcePath` 和 `-IncludeNativePreview`。
 
 组件复制在写入前核验固定 Plink SHA-256、官方许可证 SHA-256 `914288c99f1b97fdfba323ad56cd935b0f195ce399a650ea6b1039abb0e2d879` 和 helper 的 `--protocol-version` 输出 `remoteops-askpass-channel-v2`。目的文件已存在时只接受相同摘要，许可证和 helper 也不例外；复制后再次核验。发布目录的 `bundled-tools.json` 记录组件摘要和 helper 协议，第三方清单另列 Plink 0.83 / MIT 及完整许可。
 
@@ -34,7 +34,7 @@ python -m venv $fixtureVenv
     'paramiko==4.0.0' 'bcrypt==5.0.0' 'cryptography==50.0.2' 'invoke==3.0.3' `
     'PyNaCl==1.6.2' 'cffi==2.1.1' 'pycparser==3.12'
 & "$fixtureVenv\Scripts\python.exe" scripts/test-ssh-plink-e2e.py test `
-    --plink D:\Tools\putty\PLINK.EXE `
+    --plink <Plink 0.83 路径> `
     --report "$env:LOCALAPPDATA\Temp\RemoteOps-ssh-plink-validation\run.json"
 ```
 

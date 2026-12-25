@@ -908,6 +908,8 @@ struct LocalPermissionPolicy {
     persistent_full_access_owners: BTreeSet<ControllerOwnerId>,
     /// 启动参数为当前进程信任的 Owner。
     session_full_access_owners: BTreeSet<ControllerOwnerId>,
+    /// 宿主当前界面语言；缺省保持中文。
+    ui_language: AgentUiLanguage,
 }
 
 impl LocalPermissionPolicy {
@@ -921,7 +923,17 @@ impl LocalPermissionPolicy {
                 .copied()
                 .collect(),
             session_full_access_owners: config.session_full_access_owners.clone(),
+            ui_language: AgentUiLanguage::default(),
         }
+    }
+
+    fn with_ui_language(mut self, ui_language: AgentUiLanguage) -> Self {
+        self.ui_language = ui_language;
+        self
+    }
+
+    fn english(&self) -> bool {
+        self.ui_language.is_english()
     }
 
     fn allows(&self, owner_id: ControllerOwnerId, permission_mode: PermissionMode) -> bool {
@@ -963,14 +975,25 @@ impl AgentEventSink {
         matches!(self, Self::Bounded(_))
     }
 }
-fn emit_agent_event(sender: Option<&AgentEventSink>, event: AgentEvent) {
+fn redact_agent_event(event: &mut AgentEvent) {
+    match event {
+        AgentEvent::Reconnecting { message, .. } | AgentEvent::Failed { message } => {
+            *message = redact_diagnostic(message);
+        }
+        AgentEvent::ScopedOperation { event, .. } => redact_agent_event(event),
+        _ => {}
+    }
+}
+
+fn emit_agent_event(sender: Option<&AgentEventSink>, mut event: AgentEvent) {
+    redact_agent_event(&mut event);
     if let Some(sender) = sender {
         sender.send(event);
     }
 }
 
 /// Agent 本地身份和 Relay 恢复令牌。
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Deserialize, Serialize)]
 struct AgentState {
     /// 跨进程保持不变的 Agent 实例标识。
     agent_instance_id: AgentInstanceId,
@@ -979,6 +1002,19 @@ struct AgentState {
     // 旧状态缺少此字段时，由恢复令牌是否存在推断登记结果。
     #[serde(default)]
     registration_completed: Option<bool>,
+}
+
+impl std::fmt::Debug for AgentState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentState")
+            .field("agent_instance_id", &self.agent_instance_id)
+            .field(
+                "resume_token",
+                &self.resume_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("registration_completed", &self.registration_completed)
+            .finish()
+    }
 }
 
 #[derive(Clone)]
@@ -1252,6 +1288,13 @@ enum CancelTaskOutcome {
     AlreadyCancelled,
     /// 当前连接不知道该目标请求。
     NotFound,
+}
+
+/// 已记录终态的请求归属，防止跨会话查询或越权取消。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RecentTaskTerminal {
+    session_id: SessionId,
+    terminal: TaskTerminal,
 }
 
 const MAX_RECENT_TASK_TERMINALS: usize = 1_024;
@@ -1645,6 +1688,12 @@ async fn run_agent_with_event_sink(
         host_business::validate_description(&provider.describe())?;
     }
     if let Some(diagnostic) = boundary.visual_diagnostic() {
+        let redacted = redact_diagnostic(&diagnostic);
+        let message = if boundary.is_english() {
+            format!("Visual probe: {redacted}")
+        } else {
+            format!("图形探测：{redacted}")
+        };
         emit_agent_event(
             event_sender.as_ref(),
             AgentEvent::OperationLog(AgentOperationLog {
@@ -1652,7 +1701,7 @@ async fn run_agent_with_event_sink(
                 request_id: None,
                 occurred_at: Utc::now(),
                 level: AgentLogLevel::Info,
-                message: format!("图形探测：{diagnostic}"),
+                message,
             }),
         );
     }
@@ -1689,10 +1738,10 @@ async fn run_agent_with_event_sink(
     let sequence = Arc::new(AtomicU64::new(1));
     let shell_sessions = Arc::new(Mutex::new(BTreeMap::<ShellId, ShellRuntime>::new()));
     let serial_sessions = Arc::new(Mutex::new(BTreeMap::<SerialSessionId, SerialRuntime>::new()));
-    let local_permission_policy = Arc::new(LocalPermissionPolicy::from_config(
-        &config,
-        permission_control.clone(),
-    ));
+    let local_permission_policy = Arc::new(
+        LocalPermissionPolicy::from_config(&config, permission_control.clone())
+            .with_ui_language(options.ui_language.clone()),
+    );
 
     emit_agent_event(
         event_sender.as_ref(),
@@ -1719,7 +1768,11 @@ async fn run_agent_with_event_sink(
             result = timeout(AGENT_HANDSHAKE_TIMEOUT, connect_tls(&config.relay, &config.server_name, client_config.clone())) => {
                 match result {
                     Ok(inner) => inner.map_err(anyhow::Error::from),
-                    Err(_) => Err(anyhow!("连接 Relay 超时")),
+                    Err(_) => Err(anyhow!(if boundary.is_english() {
+                        "Timed out connecting to Relay"
+                    } else {
+                        "连接 Relay 超时"
+                    })),
                 }
             },
             () = wait_for_shutdown(&mut shutdown) => break,
@@ -1733,11 +1786,17 @@ async fn run_agent_with_event_sink(
                     agent_instance_id,
                 );
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                warn!(error = %error, retry_seconds, "连接 Relay 失败，将自动重试");
+                let redacted_error = redact_diagnostic(&error.to_string());
+                warn!(error = %redacted_error, retry_seconds, "连接 Relay 失败，将自动重试");
+                let message = if boundary.is_english() {
+                    format!("Unable to connect to Relay: {redacted_error}")
+                } else {
+                    format!("无法连接 Relay：{redacted_error}")
+                };
                 emit_agent_event(
                     event_sender.as_ref(),
                     AgentEvent::Reconnecting {
-                        message: format!("无法连接 Relay：{error}"),
+                        message,
                         retry_seconds,
                     },
                 );
@@ -1816,11 +1875,17 @@ async fn run_agent_with_event_sink(
                     agent_instance_id,
                 );
                 consecutive_failures = consecutive_failures.saturating_add(1);
-                error!(error = %error, retry_seconds, "Relay 连接中断");
+                let redacted_error = redact_diagnostic(&error.to_string());
+                error!(error = %redacted_error, retry_seconds, "Relay 连接中断");
+                let message = if boundary.is_english() {
+                    format!("Relay connection interrupted: {redacted_error}")
+                } else {
+                    format!("Relay 连接已中断：{redacted_error}")
+                };
                 emit_agent_event(
                     event_sender.as_ref(),
                     AgentEvent::Reconnecting {
-                        message: format!("Relay 连接已中断：{error}"),
+                        message,
                         retry_seconds,
                     },
                 );
@@ -2012,8 +2077,13 @@ where
     };
     let welcome = match response {
         WireMessage::AgentWelcome(welcome) => welcome,
-        WireMessage::Error { code, message, .. } => bail!("{code}: {message}"),
-        other => bail!("Relay 返回了意外消息：{other:?}"),
+        WireMessage::Error { code, message, .. } => {
+            bail!("{code}: {}", redact_diagnostic(&message))
+        }
+        other => bail!(
+            "Relay 返回了意外消息：{}",
+            redact_diagnostic(&format!("{other:?}"))
+        ),
     };
     if welcome.test_key_accepted != test_pairing || (test_pairing && welcome.pairing_code.is_none())
     {
@@ -2048,6 +2118,14 @@ where
         })
         .and_then(|(latest, status)| (status == "update_available").then(|| latest.to_owned()));
     if let Some(latest) = &latest_update {
+        let message = if boundary.is_english() {
+            format!(
+                "Agent is running v{}, update available: v{latest}",
+                context.version
+            )
+        } else {
+            format!("Agent 当前 v{}，可更新至 v{latest}", context.version)
+        };
         emit_agent_event(
             event_sender,
             AgentEvent::OperationLog(AgentOperationLog {
@@ -2055,7 +2133,7 @@ where
                 request_id: None,
                 occurred_at: Utc::now(),
                 level: AgentLogLevel::Info,
-                message: format!("Agent 当前 v{}，可更新至 v{latest}", context.version),
+                message,
             }),
         );
     }
@@ -2115,7 +2193,9 @@ where
         },
     ));
     let log_observer = Arc::new(std::sync::Mutex::new(
-        operation_log::LogObserver::with_sink(event_sender.cloned()).with_epoch(epoch),
+        operation_log::LogObserver::with_sink(event_sender.cloned())
+            .with_epoch(epoch)
+            .with_ui_language(boundary.ui_language()),
     ));
     let writer_logs = log_observer.clone();
     let mut writer_task = tokio::spawn(async move {
@@ -2138,7 +2218,8 @@ where
         }
     });
     let tasks = Arc::new(Mutex::new(BTreeMap::<RequestId, PendingTask>::new()));
-    let recent_task_terminals = Arc::new(Mutex::new(BTreeMap::<RequestId, TaskTerminal>::new()));
+    let recent_task_terminals =
+        Arc::new(Mutex::new(BTreeMap::<RequestId, RecentTaskTerminal>::new()));
     let used_credential_envelopes = Arc::new(Mutex::new(BTreeSet::<RequestId>::new()));
     let file_uploads = Arc::new(Mutex::new(
         BTreeMap::<FileTransferId, FileUploadRuntime>::new(),
@@ -2220,7 +2301,11 @@ where
                 }
             } => {
                 #[cfg(all(windows, feature = "desktop-pilot"))]
-                desktop.stop("现场权限发生变化");
+                desktop.stop(if boundary.is_english() {
+                    "Local permission mode changed"
+                } else {
+                    "现场权限发生变化"
+                });
                 let permission_mode = *permission_mode_updates.borrow_and_update();
                 let permission_mode = if boundary.policy.read_only() { PermissionMode::ReadOnly } else { permission_mode };
                 let _ = sender.send(WireMessage::AgentPermissionModeChanged(
@@ -2429,27 +2514,28 @@ where
             }) => {
                 #[cfg(all(windows, feature = "desktop-pilot"))]
                 desktop.revoke(&binding_token);
-                let human = controller_bindings.values().any(|b| {
-                    b.session_id == session_id
-                        && b.binding_token == binding_token
-                        && b.controller_kind == remoteops_protocol::ControllerKind::Human
-                });
                 if revoke_controller_binding(&mut controller_bindings, session_id, &binding_token) {
                     publish_execution_bindings(&execution_bindings, &controller_bindings);
                     let locally_requested = requested_disconnect.as_ref() == Some(&binding_token);
                     if locally_requested {
                         requested_disconnect = None;
                     }
-                    if human || locally_requested {
-                        abort_pending_tasks_for_session(
-                            &tasks,
-                            Some(&log_observer),
-                            session_id,
-                            Some(&binding_token),
-                            "现场已断开该控制端，操作已中断",
-                        )
-                        .await;
-                    }
+                    // 无论 Human 还是 AI 绑定被撤销（即使同会话尚存其他绑定），
+                    // 均立即中止由该绑定发起的在途任务，防止被撤销端任务继续执行。
+                    let interrupt_message = match (locally_requested, boundary.is_english()) {
+                        (true, true) => "Controller disconnected locally; operation interrupted",
+                        (true, false) => "现场已断开该控制端，操作已中断",
+                        (false, true) => "Controller binding revoked; operation interrupted",
+                        (false, false) => "控制端绑定已撤销，操作已中断",
+                    };
+                    abort_pending_tasks_for_session(
+                        &tasks,
+                        Some(&log_observer),
+                        session_id,
+                        Some(&binding_token),
+                        interrupt_message,
+                    )
+                    .await;
                     close_owned_resources(
                         &shell_sessions,
                         &serial_sessions,
@@ -2466,15 +2552,24 @@ where
                             Some(&log_observer),
                             session_id,
                             None,
-                            "Controller 会话已撤销，操作已中断",
+                            if boundary.is_english() {
+                                "Controller session revoked; operation interrupted"
+                            } else {
+                                "Controller 会话已撤销，操作已中断"
+                            },
                         )
                         .await;
                         close_file_uploads_for_session(&file_uploads, session_id).await;
+                        let _ = visual_provider.stop(session_id).await;
                         if let Some(resources) = &boundary.resources
                             && let Err(error) =
                                 resources.stop_session(&session_id.to_string()).await
                         {
-                            record_resource_cleanup_error(event_sender, &error);
+                            record_resource_cleanup_error(
+                                event_sender,
+                                &error,
+                                boundary.is_english(),
+                            );
                         }
                         close_session_resources(&shell_sessions, &serial_sessions, session_id)
                             .await;
@@ -2507,7 +2602,22 @@ where
                     ));
                     continue;
                 }
-                abort_pending_tasks(&tasks, Some(&log_observer), "Agent 关闭时操作已中断").await;
+                abort_pending_tasks(
+                    &tasks,
+                    Some(&log_observer),
+                    if boundary.is_english() {
+                        "Operation interrupted during Agent shutdown"
+                    } else {
+                        "Agent 关闭时操作已中断"
+                    },
+                )
+                .await;
+                tcp_forwards.stop_all().await;
+                stop_visual_sessions(
+                    &visual_provider,
+                    controller_bindings.values().map(|b| b.session_id).collect(),
+                )
+                .await;
                 close_agent_resources(&shell_sessions, &serial_sessions).await;
                 close_file_uploads(&file_uploads).await;
                 let _ = sender.send(WireMessage::AgentShutdownResult(
@@ -2617,12 +2727,17 @@ where
                         .lock()
                         .await
                         .get(target_request_id)
+                        .filter(|task| task.session_id == request.session_id)
                         .map_or((None, false), |task| {
                             (task.file_transfer_id, task.resource_call)
                         });
-                    let outcome =
-                        cancel_pending_task(&tasks, &recent_task_terminals, *target_request_id)
-                            .await;
+                    let outcome = cancel_pending_task(
+                        &tasks,
+                        &recent_task_terminals,
+                        request.session_id,
+                        *target_request_id,
+                    )
+                    .await;
                     if outcome == CancelTaskOutcome::Cancelled
                         && let Some(transfer_id) = cancelled_upload
                         && let Some(runtime) = file_uploads.lock().await.remove(&transfer_id)
@@ -2648,11 +2763,19 @@ where
                         request_id: request.request_id,
                         session_id: request.session_id,
                         exit_code: Some(0),
-                        summary: match outcome {
-                            CancelTaskOutcome::Cancelled => "已中断目标请求",
-                            CancelTaskOutcome::Completed => "目标请求已完成",
-                            CancelTaskOutcome::AlreadyCancelled => "目标请求已中断",
-                            CancelTaskOutcome::NotFound => "目标请求不存在",
+                        summary: match (outcome, boundary.is_english()) {
+                            (CancelTaskOutcome::Cancelled, true) => "Target request interrupted",
+                            (CancelTaskOutcome::Cancelled, false) => "已中断目标请求",
+                            (CancelTaskOutcome::Completed, true) => {
+                                "Target request already completed"
+                            }
+                            (CancelTaskOutcome::Completed, false) => "目标请求已完成",
+                            (CancelTaskOutcome::AlreadyCancelled, true) => {
+                                "Target request already interrupted"
+                            }
+                            (CancelTaskOutcome::AlreadyCancelled, false) => "目标请求已中断",
+                            (CancelTaskOutcome::NotFound, true) => "Target request not found",
+                            (CancelTaskOutcome::NotFound, false) => "目标请求不存在",
                         }
                         .to_owned(),
                         error_code: None,
@@ -2667,10 +2790,33 @@ where
                     request.operation,
                     RemoteOperation::EmergencyStop | RemoteOperation::CloseConnection
                 ) {
-                    desktop.stop("收到急停或断开连接指令");
+                    desktop.stop(if boundary.is_english() {
+                        "Emergency stop or disconnect received"
+                    } else {
+                        "收到急停或断开连接指令"
+                    });
                 }
                 if matches!(request.operation, RemoteOperation::EmergencyStop) {
-                    abort_pending_tasks(&tasks, Some(&log_observer), "紧急停止，操作已中断").await;
+                    abort_pending_tasks(
+                        &tasks,
+                        Some(&log_observer),
+                        if boundary.is_english() {
+                            "Operation interrupted by emergency stop"
+                        } else {
+                            "紧急停止，操作已中断"
+                        },
+                    )
+                    .await;
+                    tcp_forwards.stop_all().await;
+                    stop_visual_sessions(
+                        &visual_provider,
+                        controller_bindings
+                            .values()
+                            .map(|b| b.session_id)
+                            .chain(std::iter::once(request.session_id))
+                            .collect(),
+                    )
+                    .await;
                     close_agent_resources(&shell_sessions, &serial_sessions).await;
                     close_file_uploads(&file_uploads).await;
                     let cleanup_error = if let Some(resources) = &boundary.resources {
@@ -2679,7 +2825,7 @@ where
                         None
                     };
                     if let Some(error) = &cleanup_error {
-                        record_resource_cleanup_error(event_sender, error);
+                        record_resource_cleanup_error(event_sender, error, boundary.is_english());
                     }
                     send_event(
                         &sender,
@@ -2693,8 +2839,12 @@ where
                         exit_code: cleanup_error.is_none().then_some(0),
                         summary: cleanup_error.as_ref().map_or_else(
                             || {
-                                "已紧急停止全部任务并关闭 Shell、串口、文件上传和资源工具"
-                                    .to_owned()
+                                if boundary.is_english() {
+                                    "Emergency stop completed: aborted tasks and closed shells, serial ports, file uploads, TCP forwards, visual sessions, and resource tools"
+                                } else {
+                                    "已紧急停止全部任务并关闭 Shell、串口、文件上传、TCP 转发、图形会话和资源工具"
+                                }
+                                .to_owned()
                             },
                             |error| error.message.clone(),
                         ),
@@ -2816,6 +2966,7 @@ where
                     if final_terminal.is_reported() {
                         remember_task_terminal(
                             &recent_task_terminals_clone,
+                            request_session_id,
                             request_id,
                             final_terminal,
                         )
@@ -2839,15 +2990,21 @@ where
                 let _ = start_sender.send(());
             }
             Ok(WireMessage::Error { code, message, .. }) => {
+                let redacted_message = redact_diagnostic(&message);
                 if code == "connection_superseded" {
-                    break Some(anyhow!("{code}: {message}"));
+                    break Some(anyhow!("{code}: {redacted_message}"));
                 }
-                warn!(%code, %message, "Relay 返回错误");
+                warn!(%code, message = %redacted_message, "Relay 返回错误");
             }
             Ok(WireMessage::RemoteRequest(request)) => {
                 let _ = sender.send(WireMessage::Error {
                     code: "unauthorized_request".to_owned(),
-                    message: "Agent 拒绝未携带 Relay 授权声明的请求".to_owned(),
+                    message: if boundary.is_english() {
+                        "Agent rejected request without Relay authorization"
+                    } else {
+                        "Agent 拒绝未携带 Relay 授权声明的请求"
+                    }
+                    .to_owned(),
                     request_id: Some(request.request_id),
                 });
             }
@@ -2859,6 +3016,7 @@ where
     };
     #[cfg(all(windows, feature = "desktop-pilot"))]
     drop(desktop);
+    tcp_forwards.stop_all().await;
     drop(tcp_forwards);
     tool_transport.close().await;
     heartbeat_task.abort();
@@ -2868,15 +3026,29 @@ where
     } else {
         writer_task.abort();
     }
-    abort_pending_tasks(&tasks, Some(&log_observer), "连接已断开，操作已中断").await;
+    abort_pending_tasks(
+        &tasks,
+        Some(&log_observer),
+        if boundary.is_english() {
+            "Connection lost; operation interrupted"
+        } else {
+            "连接已断开，操作已中断"
+        },
+    )
+    .await;
     // 逻辑身份可以恢复，持久 Shell 和串口的事件通道只属于本次连接。
     // 先等待在途请求停止，再释放设备，避免重连后保留旧 sender 或重放写操作。
     close_agent_resources(&shell_sessions, &serial_sessions).await;
     close_file_uploads(&file_uploads).await;
+    stop_visual_sessions(
+        &visual_provider,
+        controller_bindings.values().map(|b| b.session_id).collect(),
+    )
+    .await;
     if let Some(resources) = &boundary.resources
         && let Err(error) = resources.stop_all().await
     {
-        record_resource_cleanup_error(event_sender, &error);
+        record_resource_cleanup_error(event_sender, &error, boundary.is_english());
     }
     local_permission_policy.set_active_owner(None);
     emit_agent_event(
@@ -2975,27 +3147,46 @@ fn verify_control_proof(
     binding: &ControllerBinding,
     request: &RemoteRequest,
 ) -> anyhow::Result<()> {
-    let proof = request
-        .control_proof
-        .as_ref()
-        .ok_or_else(|| anyhow!("修改请求缺少控制授权依据"))?;
-    let current = binding
-        .control_state
-        .as_ref()
-        .ok_or_else(|| anyhow!("控制状态尚未同步"))?;
+    let english = local_permission_policy.english();
+    let proof = request.control_proof.as_ref().ok_or_else(|| {
+        anyhow!(if english {
+            "Modifying request is missing control authorization proof"
+        } else {
+            "修改请求缺少控制授权依据"
+        })
+    })?;
+    let current = binding.control_state.as_ref().ok_or_else(|| {
+        anyhow!(if english {
+            "Control state is not synchronized yet"
+        } else {
+            "控制状态尚未同步"
+        })
+    })?;
     if current.initialization_pending {
-        bail!("现场权限仍在初始化");
+        bail!(if english {
+            "Local permission mode is still initializing"
+        } else {
+            "现场权限仍在初始化"
+        });
     }
     if local_permission_policy
         .permission_control
         .is_locally_revoked(current)
     {
-        bail!("现场已撤销当前授权，请等待同步后重新确认");
+        bail!(if english {
+            "Local authorization has been revoked; wait for synchronization and confirm again"
+        } else {
+            "现场已撤销当前授权，请等待同步后重新确认"
+        });
     }
     let mut expected = proof.state.clone();
     expected.expires_at = current.expires_at;
     if &expected != current {
-        bail!("控制授权已变更，请重新确认操作");
+        bail!(if english {
+            "Control authorization has changed; please confirm the operation again"
+        } else {
+            "控制授权已变更，请重新确认操作"
+        });
     }
     if proof.basis == ControlBasis::FullAccess
         && (current.mode != ControllerControlMode::FullAccess
@@ -3003,28 +3194,58 @@ fn verify_control_proof(
                 .expires_at
                 .is_some_and(|expiry| expiry <= Utc::now()))
     {
-        bail!("完全控制授权已撤销或到期");
+        bail!(if english {
+            "Full control authorization has been revoked or expired"
+        } else {
+            "完全控制授权已撤销或到期"
+        });
     }
     if current.mode == ControllerControlMode::ReadOnly {
-        bail!("只读模式禁止修改操作");
+        bail!(if english {
+            "Read-only mode forbids modifying operations"
+        } else {
+            "只读模式禁止修改操作"
+        });
     }
     if current.mode == ControllerControlMode::ExternalApproval
         && proof.basis != ControlBasis::ExternalApproval
     {
-        bail!("必须使用独立外部审批");
+        bail!(if english {
+            "Independent external approval is required"
+        } else {
+            "必须使用独立外部审批"
+        });
+    }
+    if proof.basis == ControlBasis::ExternalApproval
+        && (request.approval_id.is_none()
+            || binding.permission_mode == PermissionMode::ControllerApproved)
+    {
+        bail!(if english {
+            "External approval requires a valid approval ID and cannot use ControllerApproved mode"
+        } else {
+            "外部审批模式必须携带有效审批标识，且不得使用免审批通道"
+        });
     }
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn verify_authorized_request(
     policy: &DefaultPolicy,
     local_permission_policy: &LocalPermissionPolicy,
     bindings: &BTreeMap<ControllerInstanceId, ControllerBinding>,
     authorized: AuthorizedRemoteRequest,
 ) -> anyhow::Result<RemoteRequest> {
+    let english = local_permission_policy.english();
     let binding = bindings
         .get(&authorized.authorization.controller_instance_id)
-        .ok_or_else(|| anyhow!("目标 Controller 没有活动绑定"))?;
+        .ok_or_else(|| {
+            anyhow!(if english {
+                "Target controller has no active binding"
+            } else {
+                "目标 Controller 没有活动绑定"
+            })
+        })?;
     if binding.session_id != authorized.request.session_id
         || binding.owner_id != authorized.authorization.owner_id
         || binding.controller_kind != authorized.authorization.controller_kind
@@ -3034,7 +3255,11 @@ fn verify_authorized_request(
             authorized.authorization.binding_token.as_bytes(),
         )
     {
-        bail!("Relay 授权声明与 Agent 当前 Controller 绑定不匹配");
+        bail!(if english {
+            "Relay authorization claim does not match the Agent's active controller binding"
+        } else {
+            "Relay 授权声明与 Agent 当前 Controller 绑定不匹配"
+        });
     }
 
     let mut request = authorized.request;
@@ -3042,8 +3267,16 @@ fn verify_authorized_request(
         request.operation.resolve_windows_shell();
     }
     if request.source != binding.controller_kind.event_source() {
-        bail!("请求来源与 Relay 已认证的 Controller 身份不匹配");
+        bail!(if english {
+            "Request source does not match the controller identity authenticated by Relay"
+        } else {
+            "请求来源与 Relay 已认证的 Controller 身份不匹配"
+        });
     }
+    let is_upload_commit = matches!(
+        request.operation,
+        RemoteOperation::UploadFileChunk { .. } | RemoteOperation::CompleteUploadFile { .. }
+    );
     let modifying = matches!(
         policy.evaluate_with_mode(
             PermissionMode::ApprovalRequired,
@@ -3051,21 +3284,49 @@ fn verify_authorized_request(
             &request.operation
         ),
         PolicyDecision::RequireApproval { .. }
-    ) || matches!(
-        request.operation,
-        RemoteOperation::UploadFileChunk { .. } | RemoteOperation::CompleteUploadFile { .. }
-    );
+    ) || is_upload_commit;
+    let blocked_in_read_only = is_upload_commit
+        || !matches!(
+            policy.evaluate_with_mode(PermissionMode::ReadOnly, request.source, &request.operation),
+            PolicyDecision::Allow
+        );
+    if local_permission_policy.permission_control.permission_mode() == PermissionMode::ReadOnly
+        && (modifying || blocked_in_read_only)
+    {
+        bail!(if english {
+            "Agent is in local read-only mode; modifying operation rejected"
+        } else {
+            "Agent 本地处于只读模式，已拒绝修改操作"
+        });
+    }
+    if authorized.authorization.permission_mode == PermissionMode::ReadOnly && is_upload_commit {
+        bail!(if english {
+            "Session is in read-only mode; file upload write operation rejected"
+        } else {
+            "当前会话处于只读模式，已拒绝文件上传写入操作"
+        });
+    }
     if binding.controller_kind == remoteops_protocol::ControllerKind::Ai && modifying {
         verify_control_proof(local_permission_policy, binding, &request)?;
     }
     if !local_permission_policy.allows(binding.owner_id, binding.permission_mode) {
+        if english {
+            bail!(
+                "Owner {} is not authorized for FullAccess locally; use ApprovalRequired or grant session/persistent FullAccess on the Agent",
+                binding.owner_id
+            );
+        }
         bail!(
             "Owner {} 尚未由 Agent 本地用户授权 FullAccess；请改用 ApprovalRequired，或在 Agent 本地配置会话级/持久授权",
             binding.owner_id
         );
     }
     if normalize_operation(policy, request.operation.clone()) != request.operation {
-        bail!("请求中的只读声明不是 Relay 策略计算结果");
+        bail!(if english {
+            "Read-only declaration in request does not match Relay policy evaluation"
+        } else {
+            "请求中的只读声明不是 Relay 策略计算结果"
+        });
     }
     match policy.evaluate_with_mode(
         authorized.authorization.permission_mode,
@@ -3076,17 +3337,30 @@ fn verify_authorized_request(
             if authorized.authorization.approval != ApprovalState::NotRequired
                 || request.approval_id.is_some()
             {
-                bail!("无需审批的请求携带了不可信审批声明");
+                bail!(if english {
+                    "Unapproved request carries an untrusted approval claim"
+                } else {
+                    "无需审批的请求携带了不可信审批声明"
+                });
             }
         }
         PolicyDecision::RequireApproval { .. } => {
             if authorized.authorization.approval != ApprovalState::Approved
                 || request.approval_id.is_none()
             {
-                bail!("需要审批的请求没有 Relay 已批准授权");
+                bail!(if english {
+                    "Operation requires Relay-approved authorization"
+                } else {
+                    "需要审批的请求没有 Relay 已批准授权"
+                });
             }
         }
-        PolicyDecision::Deny { reason } => bail!("Agent 策略拒绝请求：{reason}"),
+        PolicyDecision::Deny { reason } => {
+            if english {
+                bail!("Agent policy denied request: {reason}");
+            }
+            bail!("Agent 策略拒绝请求：{reason}");
+        }
     }
     Ok(request)
 }
@@ -3095,8 +3369,18 @@ fn verify_authorized_request(
 fn record_resource_cleanup_error(
     event_sender: Option<&AgentEventSink>,
     error: &remoteops_resources::ResourceError,
+    english: bool,
 ) {
+    let redacted = redact_diagnostic(&error.message);
     warn!(code = %error.code, "资源工具临时状态清理未完成");
+    let message = if english {
+        format!(
+            "Resource tool cleanup incomplete [{}]: {redacted}",
+            error.code
+        )
+    } else {
+        format!("资源工具清理未完成 [{}]：{redacted}", error.code)
+    };
     emit_agent_event(
         event_sender,
         AgentEvent::OperationLog(AgentOperationLog {
@@ -3104,9 +3388,22 @@ fn record_resource_cleanup_error(
             request_id: None,
             occurred_at: Utc::now(),
             level: AgentLogLevel::Error,
-            message: format!("资源工具清理未完成 [{}]：{}", error.code, error.message),
+            message,
         }),
     );
+}
+
+async fn stop_visual_sessions(
+    visual_provider: &Arc<dyn VisualProvider>,
+    sessions: BTreeSet<SessionId>,
+) {
+    if sessions.is_empty() {
+        let _ = visual_provider.stop(SessionId::new()).await;
+        return;
+    }
+    for session_id in sessions {
+        let _ = visual_provider.stop(session_id).await;
+    }
 }
 
 fn emit_controller_bindings(
@@ -4562,6 +4859,7 @@ async fn execute_operation(
         }
         RemoteOperation::CloseConnection => {
             close_session_resources(shell_sessions, serial_sessions, request.session_id).await;
+            let _ = runtime_state.visual_provider.stop(request.session_id).await;
             if let Some(resources) = &runtime_state.boundary.resources {
                 resources
                     .stop_session(&request.session_id.to_string())
@@ -4968,19 +5266,37 @@ async fn abort_pending_tasks_for_session(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn cancel_pending_task(
     tasks: &Arc<Mutex<BTreeMap<RequestId, PendingTask>>>,
-    recent_task_terminals: &Arc<Mutex<BTreeMap<RequestId, TaskTerminal>>>,
+    recent_task_terminals: &Arc<Mutex<BTreeMap<RequestId, RecentTaskTerminal>>>,
+    session_id: SessionId,
     request_id: RequestId,
 ) -> CancelTaskOutcome {
-    let pending = tasks.lock().await.remove(&request_id);
+    let pending = {
+        let mut tasks = tasks.lock().await;
+        match tasks.get(&request_id) {
+            Some(task) if task.session_id == session_id => tasks.remove(&request_id),
+            Some(_) => return CancelTaskOutcome::NotFound,
+            None => None,
+        }
+    };
     let Some(pending) = pending else {
         return match recent_task_terminals.lock().await.get(&request_id).copied() {
-            Some(TaskTerminal::Completed | TaskTerminal::Failed) => CancelTaskOutcome::Completed,
-            Some(TaskTerminal::Cancelled) => CancelTaskOutcome::AlreadyCancelled,
-            Some(TaskTerminal::Running | TaskTerminal::Aborted) | None => {
-                CancelTaskOutcome::NotFound
-            }
+            Some(recent) if recent.session_id != session_id => CancelTaskOutcome::NotFound,
+            Some(RecentTaskTerminal {
+                terminal: TaskTerminal::Completed | TaskTerminal::Failed,
+                ..
+            }) => CancelTaskOutcome::Completed,
+            Some(RecentTaskTerminal {
+                terminal: TaskTerminal::Cancelled,
+                ..
+            }) => CancelTaskOutcome::AlreadyCancelled,
+            Some(RecentTaskTerminal {
+                terminal: TaskTerminal::Running | TaskTerminal::Aborted,
+                ..
+            })
+            | None => CancelTaskOutcome::NotFound,
         };
     };
     let PendingTask {
@@ -4988,7 +5304,7 @@ async fn cancel_pending_task(
         resource_call: _,
         file_transfer_id: _,
         file_commit,
-        session_id: _,
+        session_id: pending_session_id,
         task,
         terminal,
         interactive_shell,
@@ -5002,7 +5318,13 @@ async fn cancel_pending_task(
         }
         let final_terminal = terminal.load();
         if final_terminal.is_reported() {
-            remember_task_terminal(recent_task_terminals, request_id, final_terminal).await;
+            remember_task_terminal(
+                recent_task_terminals,
+                pending_session_id,
+                request_id,
+                final_terminal,
+            )
+            .await;
         }
         return CancelTaskOutcome::Completed;
     }
@@ -5016,8 +5338,13 @@ async fn cancel_pending_task(
             if let Some(control) = &file_commit {
                 control.wait_idle().await;
             }
-            remember_task_terminal(recent_task_terminals, request_id, TaskTerminal::Cancelled)
-                .await;
+            remember_task_terminal(
+                recent_task_terminals,
+                pending_session_id,
+                request_id,
+                TaskTerminal::Cancelled,
+            )
+            .await;
             CancelTaskOutcome::Cancelled
         }
         Err(TaskTerminal::Completed | TaskTerminal::Failed) => {
@@ -5026,7 +5353,13 @@ async fn cancel_pending_task(
             if let Some(control) = &file_commit {
                 control.wait_idle().await;
             }
-            remember_task_terminal(recent_task_terminals, request_id, final_terminal).await;
+            remember_task_terminal(
+                recent_task_terminals,
+                pending_session_id,
+                request_id,
+                final_terminal,
+            )
+            .await;
             CancelTaskOutcome::Completed
         }
         Err(TaskTerminal::Cancelled) => {
@@ -5035,8 +5368,13 @@ async fn cancel_pending_task(
             if let Some(control) = &file_commit {
                 control.wait_idle().await;
             }
-            remember_task_terminal(recent_task_terminals, request_id, TaskTerminal::Cancelled)
-                .await;
+            remember_task_terminal(
+                recent_task_terminals,
+                pending_session_id,
+                request_id,
+                TaskTerminal::Cancelled,
+            )
+            .await;
             CancelTaskOutcome::AlreadyCancelled
         }
         Err(TaskTerminal::Running | TaskTerminal::Aborted) => {
@@ -5051,7 +5389,8 @@ async fn cancel_pending_task(
 }
 
 async fn remember_task_terminal(
-    recent_task_terminals: &Arc<Mutex<BTreeMap<RequestId, TaskTerminal>>>,
+    recent_task_terminals: &Arc<Mutex<BTreeMap<RequestId, RecentTaskTerminal>>>,
+    session_id: SessionId,
     request_id: RequestId,
     terminal: TaskTerminal,
 ) {
@@ -5063,7 +5402,13 @@ async fn remember_task_terminal(
     {
         recent.remove(&evicted);
     }
-    recent.insert(request_id, terminal);
+    recent.insert(
+        request_id,
+        RecentTaskTerminal {
+            session_id,
+            terminal,
+        },
+    );
 }
 
 fn ensure_task_capacity(total: usize, session: usize, duplicate: bool) -> anyhow::Result<()> {
@@ -5616,7 +5961,6 @@ fn command_summary_line_utf16_le(
         return None;
     }
     let units = bytes
-        .as_slice()
         .as_chunks::<2>()
         .0
         .iter()
@@ -5928,8 +6272,13 @@ where
             .await?;
             Ok(())
         }
-        WireMessage::Error { code, message, .. } => bail!("{code}: {message}"),
-        other => bail!("Relay 返回了意外的恢复令牌确认消息：{other:?}"),
+        WireMessage::Error { code, message, .. } => {
+            bail!("{code}: {}", redact_diagnostic(&message))
+        }
+        other => bail!(
+            "Relay 返回了意外的恢复令牌确认消息：{}",
+            redact_diagnostic(&format!("{other:?}"))
+        ),
     }
 }
 
@@ -6157,9 +6506,14 @@ fn print_agent_event(event: &AgentEvent) {
         AgentEvent::Reconnecting {
             message,
             retry_seconds,
-        } => println!("{message}，将在 {retry_seconds} 秒后重试"),
+        } => println!(
+            "{}，将在 {retry_seconds} 秒后重试",
+            redact_diagnostic(message)
+        ),
         AgentEvent::Stopped => println!("RemoteOps Agent 已停止"),
-        AgentEvent::Failed { message } => eprintln!("RemoteOps Agent 启动失败：{message}"),
+        AgentEvent::Failed { message } => {
+            eprintln!("RemoteOps Agent 启动失败：{}", redact_diagnostic(message));
+        }
     }
     let _ = std::io::stdout().flush();
 }
@@ -7272,6 +7626,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancel_after_completed_task_reports_completed_without_overwrite() {
+        let session_id = SessionId::new();
         let request_id = RequestId::new();
         let terminal = Arc::new(AtomicTaskTerminal::running());
         terminal
@@ -7285,7 +7640,7 @@ mod tests {
                 resource_call: false,
                 file_transfer_id: None,
                 file_commit: None,
-                session_id: SessionId::new(),
+                session_id,
                 task: tokio::spawn(async {}),
                 terminal: terminal.clone(),
                 interactive_shell: None,
@@ -7293,13 +7648,16 @@ mod tests {
         );
         let recent = Arc::new(Mutex::new(BTreeMap::new()));
 
-        let outcome = cancel_pending_task(&tasks, &recent, request_id).await;
+        let outcome = cancel_pending_task(&tasks, &recent, session_id, request_id).await;
 
         assert_eq!(outcome, CancelTaskOutcome::Completed);
         assert_eq!(terminal.load(), TaskTerminal::Completed);
         assert_eq!(
             recent.lock().await.get(&request_id),
-            Some(&TaskTerminal::Completed)
+            Some(&RecentTaskTerminal {
+                session_id,
+                terminal: TaskTerminal::Completed,
+            })
         );
         assert!(tasks.lock().await.is_empty());
     }
@@ -7313,6 +7671,7 @@ mod tests {
             .write_file_with_control("result.bin", b"safe fixture", false, &control)
             .await
             .unwrap();
+        let session_id = SessionId::new();
         let request_id = RequestId::new();
         let terminal = Arc::new(AtomicTaskTerminal::running());
         let worker_terminal = terminal.clone();
@@ -7328,14 +7687,14 @@ mod tests {
                 resource_call: false,
                 file_transfer_id: None,
                 file_commit: Some(control),
-                session_id: SessionId::new(),
+                session_id,
                 task,
                 terminal: terminal.clone(),
                 interactive_shell: None,
             },
         )])));
         let recent = Arc::new(Mutex::new(BTreeMap::new()));
-        let mut cancelling = Box::pin(cancel_pending_task(&tasks, &recent, request_id));
+        let mut cancelling = Box::pin(cancel_pending_task(&tasks, &recent, session_id, request_id));
         assert!(
             timeout(Duration::from_millis(10), &mut cancelling)
                 .await
@@ -7357,6 +7716,7 @@ mod tests {
         let root = test_state_file("file-preparation-cancel").with_extension("dir");
         let device = SystemDevice::with_transfer_root(&root).unwrap();
         let control = FileCommitControl::default();
+        let session_id = SessionId::new();
         let request_id = RequestId::new();
         let terminal = Arc::new(AtomicTaskTerminal::running());
         let tasks = Arc::new(Mutex::new(BTreeMap::from([(
@@ -7366,7 +7726,7 @@ mod tests {
                 resource_call: false,
                 file_transfer_id: None,
                 file_commit: Some(control.clone()),
-                session_id: SessionId::new(),
+                session_id,
                 task: tokio::spawn(std::future::pending()),
                 terminal: terminal.clone(),
                 interactive_shell: None,
@@ -7374,7 +7734,7 @@ mod tests {
         )])));
         let recent = Arc::new(Mutex::new(BTreeMap::new()));
         assert_eq!(
-            cancel_pending_task(&tasks, &recent, request_id).await,
+            cancel_pending_task(&tasks, &recent, session_id, request_id).await,
             CancelTaskOutcome::Cancelled
         );
         assert!(
@@ -7390,6 +7750,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancellation_claims_running_task_and_blocks_late_completion() {
+        let session_id = SessionId::new();
         let request_id = RequestId::new();
         let terminal = Arc::new(AtomicTaskTerminal::running());
         let tasks = Arc::new(Mutex::new(BTreeMap::new()));
@@ -7400,7 +7761,7 @@ mod tests {
                 resource_call: false,
                 file_transfer_id: None,
                 file_commit: None,
-                session_id: SessionId::new(),
+                session_id,
                 task: tokio::spawn(std::future::pending()),
                 terminal: terminal.clone(),
                 interactive_shell: None,
@@ -7408,7 +7769,7 @@ mod tests {
         );
         let recent = Arc::new(Mutex::new(BTreeMap::new()));
 
-        let outcome = cancel_pending_task(&tasks, &recent, request_id).await;
+        let outcome = cancel_pending_task(&tasks, &recent, session_id, request_id).await;
 
         assert_eq!(outcome, CancelTaskOutcome::Cancelled);
         assert_eq!(terminal.load(), TaskTerminal::Cancelled);
@@ -7418,7 +7779,10 @@ mod tests {
         );
         assert_eq!(
             recent.lock().await.get(&request_id),
-            Some(&TaskTerminal::Cancelled)
+            Some(&RecentTaskTerminal {
+                session_id,
+                terminal: TaskTerminal::Cancelled,
+            })
         );
     }
 
@@ -8201,6 +8565,7 @@ mod tests {
             active_owner: Arc::new(RwLock::new(None)),
             persistent_full_access_owners: BTreeSet::new(),
             session_full_access_owners: BTreeSet::from([owner_id]),
+            ui_language: AgentUiLanguage::default(),
         };
         assert!(
             verify_authorized_request(&policy, &local_permission_policy, &bindings, authorized)
@@ -9832,6 +10197,802 @@ mod tests {
         assert!(context.ssh_trust_cli.is_none());
         assert!(context.validate().is_ok());
         assert!(upload_receipt(&device, "../outside.exe", 1, &hash).is_err());
+    }
+
+    struct RecordingVisualProvider {
+        stopped_sessions: Arc<std::sync::Mutex<Vec<SessionId>>>,
+    }
+
+    impl RecordingVisualProvider {
+        fn new() -> (Self, Arc<std::sync::Mutex<Vec<SessionId>>>) {
+            let stopped = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    stopped_sessions: stopped.clone(),
+                },
+                stopped,
+            )
+        }
+    }
+
+    #[async_trait]
+    impl VisualProvider for RecordingVisualProvider {
+        async fn observe(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            include_screenshot: bool,
+            include_ui_tree: bool,
+        ) -> Result<remoteops_domain::VisualObservation, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .observe(request_id, session_id, include_screenshot, include_ui_tree)
+                .await
+        }
+        async fn wait_for(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            condition: &str,
+            timeout_millis: u64,
+        ) -> Result<remoteops_domain::VisualObservation, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .wait_for(request_id, session_id, condition, timeout_millis)
+                .await
+        }
+        async fn invoke(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            target: &remoteops_domain::VisualTarget,
+            action: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .invoke(request_id, session_id, target, action)
+                .await
+        }
+        async fn type_text(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            target: &remoteops_domain::VisualTarget,
+            text: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .type_text(request_id, session_id, target, text)
+                .await
+        }
+        async fn send_input(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            target: &remoteops_domain::VisualTarget,
+            input: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .send_input(request_id, session_id, target, input)
+                .await
+        }
+        async fn stop(
+            &self,
+            session_id: SessionId,
+        ) -> Result<(), remoteops_visual::VisualProviderError> {
+            self.stopped_sessions.lock().unwrap().push(session_id);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn agent_state_debug_redacts_resume_token() {
+        let state = AgentState {
+            agent_instance_id: AgentInstanceId::new(),
+            resume_token: Some("super-secret-resume-token-value".to_owned()),
+            registration_completed: Some(true),
+        };
+        let debug = format!("{state:?}");
+        assert!(debug.contains("[REDACTED]"));
+        assert!(!debug.contains("super-secret-resume-token-value"));
+    }
+
+    #[test]
+    fn emit_agent_event_redacts_reconnecting_and_failed_messages() {
+        let (sender, receiver) = std_mpsc::channel();
+        let sink = AgentEventSink::Legacy(sender);
+        emit_agent_event(
+            Some(&sink),
+            AgentEvent::Reconnecting {
+                message: "Relay error token=secret_reconnect_tok password=my_pw".into(),
+                retry_seconds: 3,
+            },
+        );
+        emit_agent_event(
+            Some(&sink),
+            AgentEvent::Failed {
+                message: "Failed with authorization: bearer topsecret_bearer_token".into(),
+            },
+        );
+        let events: Vec<_> = receiver.try_iter().collect();
+        assert_eq!(events.len(), 2);
+        match &events[0] {
+            AgentEvent::Reconnecting { message, .. } => {
+                assert!(!message.contains("secret_reconnect_tok"));
+                assert!(!message.contains("my_pw"));
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+        match &events[1] {
+            AgentEvent::Failed { message } => {
+                assert!(!message.contains("topsecret_bearer_token"));
+                assert!(message.contains("[REDACTED]"));
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn cancel_pending_task_rejects_cross_session_running_and_recent_requests() {
+        let owner_session = SessionId::new();
+        let attacker_session = SessionId::new();
+        let request_id = RequestId::new();
+        let terminal = Arc::new(AtomicTaskTerminal::running());
+        let tasks = Arc::new(Mutex::new(BTreeMap::from([(
+            request_id,
+            PendingTask {
+                binding_token: "owner-token".into(),
+                resource_call: false,
+                file_transfer_id: None,
+                file_commit: None,
+                session_id: owner_session,
+                task: tokio::spawn(std::future::pending()),
+                terminal: terminal.clone(),
+                interactive_shell: None,
+            },
+        )])));
+        let recent = Arc::new(Mutex::new(BTreeMap::new()));
+
+        // 跨会话取消在途任务必须被拒绝，且绝不能移除或中止原任务。
+        let cross_outcome =
+            cancel_pending_task(&tasks, &recent, attacker_session, request_id).await;
+        assert_eq!(cross_outcome, CancelTaskOutcome::NotFound);
+        assert_eq!(terminal.load(), TaskTerminal::Running);
+        assert!(tasks.lock().await.contains_key(&request_id));
+
+        // 归属会话正常取消。
+        let owner_outcome = cancel_pending_task(&tasks, &recent, owner_session, request_id).await;
+        assert_eq!(owner_outcome, CancelTaskOutcome::Cancelled);
+
+        // 跨会话探测 recent_task_terminals 同样返回 NotFound，不泄露他会话状态。
+        assert_eq!(
+            cancel_pending_task(&tasks, &recent, attacker_session, request_id).await,
+            CancelTaskOutcome::NotFound
+        );
+        assert_eq!(
+            cancel_pending_task(&tasks, &recent, owner_session, request_id).await,
+            CancelTaskOutcome::AlreadyCancelled
+        );
+    }
+
+    #[test]
+    fn local_read_only_rejects_modifying_operations_for_both_ai_and_human() {
+        let policy = DefaultPolicy::default();
+        let session_id = SessionId::new();
+        let ai_id = ControllerInstanceId::new();
+        let human_id = ControllerInstanceId::new();
+
+        let mut ai_binding = binding(session_id, ai_id);
+        ai_binding.permission_mode = PermissionMode::FullAccess;
+        let mut human_binding = binding(session_id, human_id);
+        human_binding.controller_kind = ControllerKind::Human;
+        human_binding.permission_mode = PermissionMode::FullAccess;
+        human_binding.binding_token = "human-token".into();
+        let bindings = BTreeMap::from([(ai_id, ai_binding), (human_id, human_binding)]);
+
+        let local = LocalPermissionPolicy {
+            permission_control: AgentPermissionControl::new(PermissionMode::ReadOnly),
+            session_full_access_owners: BTreeSet::from([test_owner_id()]),
+            ..LocalPermissionPolicy::default()
+        };
+
+        // 1) AI 写命令与分块上传提交均被本地 ReadOnly 拒绝
+        for operation in [
+            RemoteOperation::RunCommand {
+                shell: ShellKind::WindowsPowerShell,
+                command: "Set-Content a.txt hi".into(),
+                readonly: false,
+            },
+            RemoteOperation::UploadFileChunk {
+                transfer_id: FileTransferId::new(),
+                offset: 0,
+                size: 4,
+                sha256: "0".repeat(64),
+            },
+            RemoteOperation::CompleteUploadFile {
+                transfer_id: FileTransferId::new(),
+            },
+        ] {
+            let mut req = authorized_request(
+                session_id,
+                ai_id,
+                operation,
+                None,
+                ApprovalState::NotRequired,
+            );
+            req.authorization.permission_mode = PermissionMode::FullAccess;
+            assert!(verify_authorized_request(&policy, &local, &bindings, req).is_err());
+        }
+
+        // 2) Human 写操作与分块上传提交同样被本地 ReadOnly 拒绝
+        for operation in [
+            RemoteOperation::MoveFile {
+                source_path: "a.txt".into(),
+                destination_path: "b.txt".into(),
+                overwrite: false,
+            },
+            RemoteOperation::UploadFileChunk {
+                transfer_id: FileTransferId::new(),
+                offset: 0,
+                size: 4,
+                sha256: "0".repeat(64),
+            },
+            RemoteOperation::CompleteUploadFile {
+                transfer_id: FileTransferId::new(),
+            },
+        ] {
+            let mut req = authorized_request(
+                session_id,
+                human_id,
+                operation,
+                None,
+                ApprovalState::NotRequired,
+            );
+            req.request.source = EventSource::Human;
+            req.authorization.controller_kind = ControllerKind::Human;
+            req.authorization.permission_mode = PermissionMode::FullAccess;
+            req.authorization.binding_token = "human-token".into();
+            assert!(verify_authorized_request(&policy, &local, &bindings, req).is_err());
+        }
+
+        // 3) 只读查询在本地 ReadOnly 下仍允许
+        let mut readonly_req = authorized_request(
+            session_id,
+            ai_id,
+            RemoteOperation::ListProcesses,
+            None,
+            ApprovalState::NotRequired,
+        );
+        readonly_req.authorization.permission_mode = PermissionMode::FullAccess;
+        assert!(verify_authorized_request(&policy, &local, &bindings, readonly_req).is_ok());
+    }
+
+    #[test]
+    fn session_read_only_rejects_upload_chunk_and_complete_upload() {
+        let policy = DefaultPolicy::default();
+        let session_id = SessionId::new();
+        let human_id = ControllerInstanceId::new();
+        let mut human_binding = binding(session_id, human_id);
+        human_binding.controller_kind = ControllerKind::Human;
+        human_binding.permission_mode = PermissionMode::ReadOnly;
+        human_binding.binding_token = "human-ro-token".into();
+        let bindings = BTreeMap::from([(human_id, human_binding)]);
+        let local = LocalPermissionPolicy::default();
+
+        for operation in [
+            RemoteOperation::UploadFileChunk {
+                transfer_id: FileTransferId::new(),
+                offset: 0,
+                size: 4,
+                sha256: "0".repeat(64),
+            },
+            RemoteOperation::CompleteUploadFile {
+                transfer_id: FileTransferId::new(),
+            },
+        ] {
+            let mut req = authorized_request(
+                session_id,
+                human_id,
+                operation,
+                None,
+                ApprovalState::NotRequired,
+            );
+            req.request.source = EventSource::Human;
+            req.authorization.controller_kind = ControllerKind::Human;
+            req.authorization.permission_mode = PermissionMode::ReadOnly;
+            req.authorization.binding_token = "human-ro-token".into();
+            assert!(verify_authorized_request(&policy, &local, &bindings, req).is_err());
+        }
+    }
+
+    #[test]
+    fn external_approval_requires_approval_id_and_rejects_controller_approved_mode() {
+        let policy = DefaultPolicy::default();
+        let session_id = SessionId::new();
+        let ai_id = ControllerInstanceId::new();
+        let local = LocalPermissionPolicy::default();
+
+        let make_state = |mode: ControllerControlMode| {
+            let mut state = test_control_state(session_id, ai_id);
+            state.mode = mode;
+            state
+        };
+
+        // 1) ExternalApproval 缺少 approval_id 被拒绝
+        let mut ext_binding = binding(session_id, ai_id);
+        ext_binding.permission_mode = PermissionMode::ApprovalRequired;
+        ext_binding.control_state = Some(make_state(ControllerControlMode::ExternalApproval));
+        let bindings = BTreeMap::from([(ai_id, ext_binding)]);
+        let mut missing_id = authorized_request(
+            session_id,
+            ai_id,
+            RemoteOperation::RunCommand {
+                shell: ShellKind::WindowsPowerShell,
+                command: "Set-Content x.txt 1".into(),
+                readonly: false,
+            },
+            None,
+            ApprovalState::Approved,
+        );
+        missing_id.request.control_proof = Some(remoteops_protocol::ControlProof {
+            state: make_state(ControllerControlMode::ExternalApproval),
+            basis: ControlBasis::ExternalApproval,
+        });
+        assert!(verify_authorized_request(&policy, &local, &bindings, missing_id.clone()).is_err());
+
+        // 2) ExternalApproval 携带有效 approval_id 在 ApprovalRequired 模式下允许
+        let mut valid_ext = missing_id;
+        valid_ext.request.approval_id = Some(ApprovalId::new());
+        assert!(verify_authorized_request(&policy, &local, &bindings, valid_ext).is_ok());
+
+        // 3) ExternalApproval 在 ControllerApproved 模式下被拒绝（即使带了 approval_id）
+        let mut bypass_binding = binding(session_id, ai_id);
+        bypass_binding.permission_mode = PermissionMode::ControllerApproved;
+        bypass_binding.control_state = Some(make_state(ControllerControlMode::ExternalApproval));
+        let bypass_bindings = BTreeMap::from([(ai_id, bypass_binding)]);
+        let mut bypass_req = authorized_request(
+            session_id,
+            ai_id,
+            RemoteOperation::RunCommand {
+                shell: ShellKind::WindowsPowerShell,
+                command: "Set-Content x.txt 1".into(),
+                readonly: false,
+            },
+            Some(ApprovalId::new()),
+            ApprovalState::Approved,
+        );
+        bypass_req.authorization.permission_mode = PermissionMode::ControllerApproved;
+        bypass_req.request.control_proof = Some(remoteops_protocol::ControlProof {
+            state: make_state(ControllerControlMode::ExternalApproval),
+            basis: ControlBasis::ExternalApproval,
+        });
+        assert!(verify_authorized_request(&policy, &local, &bypass_bindings, bypass_req).is_err());
+    }
+
+    #[test]
+    fn english_permission_errors_contain_no_chinese_characters() {
+        let language = AgentUiLanguage::default();
+        language.set(remoteops_domain::TargetUiLanguage::EnUs);
+        let local = LocalPermissionPolicy {
+            permission_control: AgentPermissionControl::new(PermissionMode::ReadOnly),
+            ui_language: language,
+            ..LocalPermissionPolicy::default()
+        };
+        let policy = DefaultPolicy::default();
+        let session_id = SessionId::new();
+        let ai_id = ControllerInstanceId::new();
+        let current = binding(session_id, ai_id);
+        let bindings = BTreeMap::from([(ai_id, current)]);
+        let req = authorized_request(
+            session_id,
+            ai_id,
+            RemoteOperation::DeleteFile {
+                remote_path: "x.txt".into(),
+            },
+            None,
+            ApprovalState::NotRequired,
+        );
+        let err = verify_authorized_request(&policy, &local, &bindings, req)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("local read-only mode"), "err={err}");
+        assert!(
+            !err.chars().any(|ch| matches!(ch, '\u{4E00}'..='\u{9FFF}')),
+            "err={err}"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn emergency_stop_and_ai_revocation_cleanup_tcp_visual_and_ai_tasks() {
+        struct BlockingHostProvider {
+            ai_started: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+            human_started: Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
+            ai_dropped: Arc<AtomicBool>,
+            human_dropped: Arc<AtomicBool>,
+        }
+        struct DropSignal(Arc<AtomicBool>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        #[async_trait]
+        impl HostBusinessProvider for BlockingHostProvider {
+            fn describe(&self) -> HostServiceDescription {
+                HostServiceDescription {
+                    service_id: "test-host-service".into(),
+                    service_version: "1.0.0".into(),
+                    instance_id: "inst-1".into(),
+                    protocol_version: 1,
+                    capabilities: vec![HostCapability {
+                        id: "wait_forever".into(),
+                        version: "1.0.0".into(),
+                        description: "block until cancelled".into(),
+                        read_only: true,
+                        input_schema: serde_json::json!({"type": "object"}),
+                        output_schema: serde_json::json!({"type": "object"}),
+                    }],
+                }
+            }
+            async fn query(&self, request: HostQuery) -> anyhow::Result<serde_json::Value> {
+                let is_ai = request.arguments.get("role").and_then(|v| v.as_str()) == Some("ai");
+                let _drop = DropSignal(if is_ai {
+                    self.ai_dropped.clone()
+                } else {
+                    self.human_dropped.clone()
+                });
+                if is_ai {
+                    if let Some(tx) = self.ai_started.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                } else if let Some(tx) = self.human_started.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                std::future::pending::<()>().await;
+                Ok(serde_json::json!({}))
+            }
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let state_file = directory.path().join("agent-state.json");
+        let agent_id = AgentInstanceId::new();
+        let boot_id = AgentBootId::new();
+        let (visual, stopped_visual) = RecordingVisualProvider::new();
+        let visual: Arc<dyn VisualProvider> = Arc::new(visual);
+        let (ai_started_tx, ai_started_rx) = tokio::sync::oneshot::channel();
+        let (human_started_tx, human_started_rx) = tokio::sync::oneshot::channel();
+        let ai_dropped = Arc::new(AtomicBool::new(false));
+        let human_dropped = Arc::new(AtomicBool::new(false));
+        let host_business: Arc<dyn HostBusinessProvider> = Arc::new(BlockingHostProvider {
+            ai_started: Arc::new(std::sync::Mutex::new(Some(ai_started_tx))),
+            human_started: Arc::new(std::sync::Mutex::new(Some(human_started_tx))),
+            ai_dropped: ai_dropped.clone(),
+            human_dropped: human_dropped.clone(),
+        });
+        let (mut relay, agent_stream) = tokio::io::duplex(65_536);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (event_tx, event_rx) = std_mpsc::channel();
+        let shells = Arc::new(Mutex::new(BTreeMap::new()));
+        let serials = Arc::new(Mutex::new(BTreeMap::new()));
+        let capabilities = CapabilitySet::new([Capability::TcpForward, Capability::Visual]);
+        let mut boundary = runtime::RuntimeBoundary::default();
+        boundary.host_business = Some(host_business);
+        let boundary = Arc::new(boundary);
+
+        let agent_task = tokio::spawn({
+            let state_file = state_file.clone();
+            let visual = visual.clone();
+            let shells = shells.clone();
+            let serials = serials.clone();
+            async move {
+                let mut ready_at = None;
+                run_connection(
+                    agent_stream,
+                    agent_id,
+                    boot_id,
+                    boundary,
+                    remoteops_protocol::PairingMode::AutoPerBoot,
+                    None,
+                    None,
+                    None,
+                    Arc::new(Mutex::new(None)),
+                    state_file,
+                    "test-host".into(),
+                    None,
+                    "windows x86_64".into(),
+                    capabilities,
+                    EnvironmentProfile::empty(),
+                    #[cfg(all(windows, feature = "desktop-pilot"))]
+                    None,
+                    visual,
+                    Arc::new(SystemDevice::new()),
+                    Arc::new(AtomicU64::new(1)),
+                    shells,
+                    serials,
+                    Arc::new(LocalPermissionPolicy {
+                        session_full_access_owners: BTreeSet::from([test_owner_id()]),
+                        ..LocalPermissionPolicy::default()
+                    }),
+                    Arc::new(CredentialEncryptionKeyPair::generate()),
+                    watch::channel(PermissionMode::FullAccess).1,
+                    Some(&AgentEventSink::Legacy(event_tx)),
+                    &mut ready_at,
+                    shutdown_rx,
+                )
+                .await
+            }
+        });
+
+        // 握手完成
+        assert!(matches!(
+            read_frame::<WireMessage, _>(&mut relay).await.unwrap(),
+            WireMessage::Hello(_)
+        ));
+        write_frame(
+            &mut relay,
+            &WireMessage::AgentWelcome(AgentWelcome {
+                allow_agent_ai_disconnect: true,
+                allow_agent_human_disconnect: true,
+                release_catalog: None,
+                test_key_accepted: false,
+                pairing_code: Some(AccessCode::parse("123456789").unwrap()),
+                pairing_mode: remoteops_protocol::PairingMode::AutoPerBoot,
+                managed_target_id: None,
+                lease_expires_at: Utc::now() + chrono::Duration::minutes(5),
+                resume_token: "test-resume-token".into(),
+                connection_generation: 1,
+                heartbeat_interval_seconds: 30,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame::<WireMessage, _>(&mut relay).await.unwrap(),
+            WireMessage::AgentWelcomeAck(_)
+        ));
+        write_frame(
+            &mut relay,
+            &WireMessage::AgentResumeCommitted(AgentResumeCommitted {
+                connection_generation: 1,
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            read_frame::<WireMessage, _>(&mut relay).await.unwrap(),
+            WireMessage::AgentResumeCommitAck(_)
+        ));
+
+        // 绑定同一 session 下的 AI 与 Human
+        let session = SessionId::new();
+        let ai_id = ControllerInstanceId::new();
+        let human_id = ControllerInstanceId::new();
+        let mut ai_binding = binding(session, ai_id);
+        ai_binding.permission_mode = PermissionMode::FullAccess;
+        ai_binding.binding_token = "ai-binding-token".into();
+        let mut human_binding = binding(session, human_id);
+        human_binding.controller_kind = ControllerKind::Human;
+        human_binding.permission_mode = PermissionMode::FullAccess;
+        human_binding.binding_token = "human-binding-token".into();
+        write_frame(
+            &mut relay,
+            &WireMessage::ControllerBinding(ai_binding.clone()),
+        )
+        .await
+        .unwrap();
+        write_frame(
+            &mut relay,
+            &WireMessage::ControllerBinding(human_binding.clone()),
+        )
+        .await
+        .unwrap();
+
+        // 1) 注册一条 TCP 转发，然后触发 EmergencyStop，验证收到 TcpForwardV2(Stop) 且 visual.stop 被调用
+        let forward_id = RequestId::new();
+        let mut fwd_req = authorized_request(
+            session,
+            human_id,
+            RemoteOperation::CreateTcpForward {
+                host: "127.0.0.1".into(),
+                port: 19_001,
+                local_address: "127.0.0.1:0".into(),
+            },
+            None,
+            ApprovalState::NotRequired,
+        );
+        fwd_req.request.request_id = forward_id;
+        fwd_req.request.source = EventSource::Human;
+        fwd_req.authorization.controller_kind = ControllerKind::Human;
+        fwd_req.authorization.permission_mode = PermissionMode::FullAccess;
+        fwd_req.authorization.binding_token = "human-binding-token".into();
+        write_frame(
+            &mut relay,
+            &WireMessage::TcpForwardAuthorized {
+                authorized: fwd_req,
+                rules: vec![remoteops_protocol::tcp_forward::TcpForwardRule {
+                    id: "r1".into(),
+                    host: "127.0.0.1".into(),
+                    port: 19_001,
+                    agent_id: Some(agent_id),
+                    installation_id: None,
+                    purpose: "emergency-test".into(),
+                    expires_at: None,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut stop_req = authorized_request(
+            session,
+            human_id,
+            RemoteOperation::EmergencyStop,
+            None,
+            ApprovalState::NotRequired,
+        );
+        stop_req.request.source = EventSource::Human;
+        stop_req.authorization.controller_kind = ControllerKind::Human;
+        stop_req.authorization.permission_mode = PermissionMode::FullAccess;
+        stop_req.authorization.binding_token = "human-binding-token".into();
+        let stop_req_id = stop_req.request.request_id;
+        write_frame(&mut relay, &WireMessage::AuthorizedRemoteRequest(stop_req))
+            .await
+            .unwrap();
+
+        let mut saw_tcp_stop = false;
+        let mut saw_emergency_response = false;
+        for _ in 0..20 {
+            let msg = timeout(
+                Duration::from_secs(3),
+                read_frame::<WireMessage, _>(&mut relay),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            match msg {
+                WireMessage::TcpForwardV2(
+                    remoteops_protocol::tcp_forward::TcpForwardFrame::Stop {
+                        forward_id: id, ..
+                    },
+                ) if id == forward_id => {
+                    saw_tcp_stop = true;
+                }
+                WireMessage::RemoteResponse(resp) if resp.request_id == stop_req_id => {
+                    saw_emergency_response = true;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_tcp_stop, "急停必须停止所有 TCP 转发并发送 Frame::Stop");
+        assert!(saw_emergency_response);
+        assert!(stopped_visual.lock().unwrap().contains(&session));
+        stopped_visual.lock().unwrap().clear();
+
+        // 2) 同会话下 AI 与 Human 各发起一个长耗时在途任务，随后仅撤销 AI 绑定（Human 绑定仍存活）：
+        // 验证 AI 在途任务立即被中止，Human 任务不受影响；再撤销 Human 绑定后 visual_provider.stop 被调用。
+        let mut ai_task_req = authorized_request(
+            session,
+            ai_id,
+            RemoteOperation::QueryHostCapability {
+                instance_id: "inst-1".into(),
+                capability_id: "wait_forever".into(),
+                version: "1.0.0".into(),
+                arguments: serde_json::json!({"role": "ai"}),
+            },
+            None,
+            ApprovalState::NotRequired,
+        );
+        ai_task_req.authorization.permission_mode = PermissionMode::FullAccess;
+        ai_task_req.authorization.binding_token = ai_binding.binding_token.clone();
+        let ai_req_id = ai_task_req.request.request_id;
+        write_frame(
+            &mut relay,
+            &WireMessage::AuthorizedRemoteRequest(ai_task_req),
+        )
+        .await
+        .unwrap();
+
+        let mut human_task_req = authorized_request(
+            session,
+            human_id,
+            RemoteOperation::QueryHostCapability {
+                instance_id: "inst-1".into(),
+                capability_id: "wait_forever".into(),
+                version: "1.0.0".into(),
+                arguments: serde_json::json!({"role": "human"}),
+            },
+            None,
+            ApprovalState::NotRequired,
+        );
+        human_task_req.request.source = EventSource::Human;
+        human_task_req.authorization.controller_kind = ControllerKind::Human;
+        human_task_req.authorization.permission_mode = PermissionMode::FullAccess;
+        human_task_req.authorization.binding_token = human_binding.binding_token.clone();
+        write_frame(
+            &mut relay,
+            &WireMessage::AuthorizedRemoteRequest(human_task_req),
+        )
+        .await
+        .unwrap();
+
+        timeout(Duration::from_secs(3), ai_started_rx)
+            .await
+            .expect("AI 任务应进入运行态")
+            .unwrap();
+        timeout(Duration::from_secs(3), human_started_rx)
+            .await
+            .expect("Human 任务应进入运行态")
+            .unwrap();
+
+        // 仅撤销 AI 绑定
+        write_frame(
+            &mut relay,
+            &WireMessage::ControllerBindingRevoked {
+                session_id: session,
+                binding_token: ai_binding.binding_token.clone(),
+            },
+        )
+        .await
+        .unwrap();
+
+        let mut ai_interrupted = false;
+        for _ in 0..40 {
+            for ev in event_rx.try_iter() {
+                if matches!(
+                    ev,
+                    AgentEvent::OperationStateChanged {
+                        request_id,
+                        state: AgentOperationState::Interrupted
+                    } if request_id == ai_req_id
+                ) {
+                    ai_interrupted = true;
+                }
+            }
+            if ai_interrupted && ai_dropped.load(Ordering::SeqCst) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            ai_interrupted && ai_dropped.load(Ordering::SeqCst),
+            "AI 绑定被撤销时（即使同会话尚存 Human 绑定）必须立即中止该 AI 的在途任务"
+        );
+        assert!(
+            !human_dropped.load(Ordering::SeqCst),
+            "撤销 AI 绑定不得误杀同会话尚存的 Human 在途任务"
+        );
+        assert!(stopped_visual.lock().unwrap().is_empty());
+
+        // 再撤销最后一个（Human）绑定，会话无剩余绑定，应中止 Human 任务并调用 visual_provider.stop(session)
+        write_frame(
+            &mut relay,
+            &WireMessage::ControllerBindingRevoked {
+                session_id: session,
+                binding_token: human_binding.binding_token.clone(),
+            },
+        )
+        .await
+        .unwrap();
+        for _ in 0..40 {
+            if human_dropped.load(Ordering::SeqCst)
+                && stopped_visual.lock().unwrap().contains(&session)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(human_dropped.load(Ordering::SeqCst));
+        assert!(
+            stopped_visual.lock().unwrap().contains(&session),
+            "会话无剩余绑定时必须停止 visual_provider"
+        );
+
+        let _ = shutdown_tx.send(true);
+        let _ = timeout(Duration::from_secs(3), agent_task).await;
     }
 }
 

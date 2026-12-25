@@ -181,7 +181,7 @@ impl Relay {
                 .get(&session)
                 .and_then(|b| b.human.as_ref())
                 .is_some_and(|b| {
-                    b.binding_token == s.binding_token
+                    super::constant_time_eq(b.binding_token.as_bytes(), s.binding_token.as_bytes())
                         && b.owner_id == s.owner
                         && b.controller_id == s.controller
                         && b.controller_generation == s.controller_generation

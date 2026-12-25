@@ -32,7 +32,7 @@ CfT 官方 ZIP 没有独立 LICENSE 文件。发布脚本直接读取固定归�
 
 ## 最终候选产物
 
-最终静态站根目录为 `D:/Projects/Other/RemoteOps/artifacts/resource-candidates/final-site`，清单为该目录的 `remoteops/v1/index.json`。目录只包含 README、清单、Schema、协议和清单引用的两个包；没有复制历史候选。源码样例清单与最终清单一致。
+最终静态站根目录为 `artifacts/resource-candidates/final-site`，清单为该目录的 `remoteops/v1/index.json`。目录只包含 README、清单、Schema、协议和清单引用的两个包；没有复制历史候选。源码样例清单与最终清单一致。
 
 | 后端 | 最终 ZIP 字节数 | SHA-256 |
 | --- | ---: | --- |

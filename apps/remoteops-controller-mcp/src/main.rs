@@ -2504,7 +2504,7 @@ impl RemoteOpsMcp {
     /// 更改指定 Agent 在本 MCP 进程中的控制模式。
     #[tool(
         name = "set_control_mode",
-        description = "按精确 session_id 切换控制模式。默认保持 step_by_step；不得因为逐项确认界面不可用、超时或写操作被拒绝而调用 full_access。只有用户明确要求完全控制时才调用。调用 full_access 时需要操作者授权；定制端会确认本次连接的设备；配套 Agent 支持现场授权；已生效时不要重复授权。切回逐项确认立即生效。",
+        description = "按精确 session_id 切换控制模式。默认保持 step_by_step；不得因为逐项确认界面不可用、超时或写操作被拒绝而调用 full_access。只有用户明确要求完全控制时才调用。调用 full_access 时需要操作者授权并会确认本次连接的设备；配套 Agent 支持现场授权；已生效时不要重复授权。切回逐项确认立即生效。",
         annotations(
             title = "切换控制模式",
             read_only_hint = false,
@@ -2534,17 +2534,14 @@ impl RemoteOpsMcp {
             McpControlMode::StepByStep => ControllerControlMode::StepByStep,
             McpControlMode::FullAccess => ControllerControlMode::FullAccess,
         };
+        let now = chrono::Utc::now();
         if mode == ControllerControlMode::FullAccess
             && expected.mode == ControllerControlMode::FullAccess
-            && expected
-                .expires_at
-                .is_none_or(|expires| expires > chrono::Utc::now())
+            && expected.expires_at.is_none_or(|expires| expires > now)
         {
             return Ok(Json(control_output(&expected)));
         }
-        if mode == ControllerControlMode::FullAccess
-            && option_env!("REMOTEOPS_PRODUCT_RELAY").is_some()
-        {
+        if set_control_mode_requires_confirmation(mode, &expected, now) {
             let connection = self
                 .client
                 .list_connections()
@@ -5353,6 +5350,18 @@ fn elicitation_accepted(action: &ElicitationAction) -> bool {
     matches!(action, ElicitationAction::Accept)
 }
 
+fn set_control_mode_requires_confirmation(
+    target_mode: ControllerControlMode,
+    expected: &SessionControlState,
+    now: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    if target_mode != ControllerControlMode::FullAccess {
+        return false;
+    }
+    !(expected.mode == ControllerControlMode::FullAccess
+        && expected.expires_at.is_none_or(|expires| expires > now))
+}
+
 fn elicitation_confirmed(
     action: &ElicitationAction,
     content: Option<&serde_json::Value>,
@@ -6593,6 +6602,68 @@ mod tests {
         assert!(error.contains("不得自动切换控制模式"));
         assert!(error.contains("只有用户明确要求启用完全控制时"));
         assert!(error.contains("client_not_supported"));
+    }
+
+    #[test]
+    fn open_source_set_control_mode_full_access_always_requires_confirmation() {
+        let now = chrono::Utc::now();
+        let make_state =
+            |mode: ControllerControlMode, expires_at: Option<chrono::DateTime<chrono::Utc>>| {
+                SessionControlState {
+                    initialization_pending: false,
+                    session_id: SessionId::new(),
+                    agent_generation: 1,
+                    controller_id: ControllerInstanceId::new(),
+                    controller_generation: 1,
+                    revision: 1,
+                    mode,
+                    source: None,
+                    expires_at,
+                }
+            };
+
+        // 无论是否为定制构建，从非完全控制或已过期完全控制升级到 full_access 都必须人工确认。
+        for current in [
+            make_state(ControllerControlMode::StepByStep, None),
+            make_state(ControllerControlMode::ReadOnly, None),
+            make_state(ControllerControlMode::ExternalApproval, None),
+            make_state(ControllerControlMode::Expired, None),
+            make_state(
+                ControllerControlMode::FullAccess,
+                Some(now - chrono::Duration::seconds(1)),
+            ),
+        ] {
+            assert!(set_control_mode_requires_confirmation(
+                ControllerControlMode::FullAccess,
+                &current,
+                now,
+            ));
+            assert!(!set_control_mode_requires_confirmation(
+                ControllerControlMode::StepByStep,
+                &current,
+                now,
+            ));
+        }
+
+        // 已处于有效期的完全控制（永久或未到期）无需重复弹窗，降回 step_by_step 也无需确认。
+        for active_full in [
+            make_state(ControllerControlMode::FullAccess, None),
+            make_state(
+                ControllerControlMode::FullAccess,
+                Some(now + chrono::Duration::minutes(30)),
+            ),
+        ] {
+            assert!(!set_control_mode_requires_confirmation(
+                ControllerControlMode::FullAccess,
+                &active_full,
+                now,
+            ));
+            assert!(!set_control_mode_requires_confirmation(
+                ControllerControlMode::StepByStep,
+                &active_full,
+                now,
+            ));
+        }
     }
 
     #[test]

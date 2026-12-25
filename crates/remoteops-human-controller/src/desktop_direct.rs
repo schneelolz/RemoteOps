@@ -70,7 +70,6 @@ impl Pictures {
     pub(super) async fn put(&mut self, packet: Vec<u8>) -> Result<()> {
         let capture = remoteops_protocol::desktop::fps::capture_fps(&packet);
         let mut counted = false;
-        let mut pending = Some(packet);
         loop {
             {
                 let mut buffer = self.video.lock().map_err(|_| anyhow!("媒体队列不可用"))?;
@@ -97,13 +96,13 @@ impl Pictures {
                     }
                 }
                 if self.need_idr {
-                    if !is_idr(pending.as_ref().unwrap()) {
+                    if !is_idr(&packet) {
                         return Ok(());
                     }
                     self.need_idr = false;
                 }
                 if buffer.packets.len() < 4 {
-                    buffer.packets.extend(pending.take());
+                    buffer.packets.extend(std::iter::once(packet));
                     return Ok(());
                 }
             }

@@ -2,6 +2,7 @@
 import { ref } from "vue";
 import { Eye, EyeOff, Lock, ShieldCheck } from "@lucide/vue";
 import { login, state, setTheme } from "../services/operations";
+import { LOCALE_OPTIONS, locale, setLocale, t } from "../i18n";
 import RemoteOpsMark from "../components/RemoteOpsMark.vue";
 
 const username = ref(""),
@@ -18,7 +19,7 @@ async function submit() {
     await login(username.value, password.value);
     password.value = "";
   } catch {
-    error.value = "登录失败，请检查管理员账号、密码及服务连接。";
+    error.value = t("login.errorFailed");
   } finally {
     busy.value = false;
   }
@@ -27,15 +28,33 @@ async function submit() {
 <template>
   <div class="login-screen">
     <div class="login-topbar">
+      <div
+        class="locale-switch"
+        role="group"
+        :aria-label="t('locale.switchAriaLabel')"
+      >
+        <button
+          v-for="opt in LOCALE_OPTIONS"
+          :key="opt.code"
+          type="button"
+          class="locale-switch-btn"
+          :class="{ active: locale === opt.code }"
+          :aria-pressed="locale === opt.code"
+          :lang="opt.code"
+          @click="setLocale(opt.code)"
+        >
+          {{ opt.label }}
+        </button>
+      </div>
       <select
         class="select theme-select"
-        aria-label="界面主题"
+        :aria-label="t('app.themeAriaLabel')"
         :value="state.theme"
         @change="setTheme(($event.target as HTMLSelectElement).value)"
       >
-        <option value="system">跟随系统</option>
-        <option value="light">亮色主题</option>
-        <option value="dark">暗色主题</option>
+        <option value="system">{{ t("app.themeSystem") }}</option>
+        <option value="light">{{ t("app.themeLight") }}</option>
+        <option value="dark">{{ t("app.themeDark") }}</option>
       </select>
     </div>
     <section class="login-card">
@@ -47,45 +66,49 @@ async function submit() {
           <div class="login-kicker">
             REMOTE<span class="brand-title-accent">OPS</span> RELAY
           </div>
-          <h1>管理控制台</h1>
-          <p>受控远程运维中继 · 会话、节点与凭据管理</p>
+          <h1>{{ t("login.heading") }}</h1>
+          <p>{{ t("login.subtitle") }}</p>
         </div>
       </div>
 
       <form class="login-form" @submit.prevent="submit">
         <div class="input-group">
-          <label for="login-username" class="input-label"
-            >管理员账号 (Username)</label
-          >
+          <label for="login-username" class="input-label">{{
+            t("login.usernameLabel")
+          }}</label>
           <input
             id="login-username"
             v-model="username"
             class="input"
-            placeholder="请输入管理员账号"
+            :placeholder="t('login.usernamePlaceholder')"
             autocomplete="username"
             required
           />
         </div>
         <div class="input-group">
-          <label for="login-password" class="input-label"
-            >管理密码 (Password)</label
-          >
+          <label for="login-password" class="input-label">{{
+            t("login.passwordLabel")
+          }}</label>
           <div class="password-input">
             <input
               id="login-password"
               v-model="password"
               class="input"
               :type="visible ? 'text' : 'password'"
-              placeholder="请输入管理密码"
+              :placeholder="t('login.passwordPlaceholder')"
               autocomplete="current-password"
               required
             />
             <button
               type="button"
               class="password-toggle-icon"
-              :aria-label="visible ? '隐藏密码' : '显示密码'"
+              :aria-label="
+                visible ? t('common.hidePassword') : t('common.showPassword')
+              "
               :aria-pressed="visible"
-              :title="visible ? '隐藏密码' : '显示密码'"
+              :title="
+                visible ? t('common.hidePassword') : t('common.showPassword')
+              "
               @click="visible = !visible"
             >
               <EyeOff v-if="visible" :size="18" aria-hidden="true" />
@@ -100,14 +123,14 @@ async function submit() {
           :disabled="busy"
         >
           <Lock :size="16" aria-hidden="true" />
-          <span>{{ busy ? "正在验证…" : "登录管理控制台" }}</span>
+          <span>{{ busy ? t("login.verifying") : t("login.submit") }}</span>
         </button>
       </form>
 
       <div class="login-footer">
         <span class="login-footer-item">
           <ShieldCheck :size="15" aria-hidden="true" />
-          <span>会话 Cookie 鉴权，凭据不写入浏览器本地存储</span>
+          <span>{{ t("login.footerNote") }}</span>
         </span>
       </div>
     </section>

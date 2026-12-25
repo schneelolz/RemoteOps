@@ -11,41 +11,46 @@ import {
   Server,
 } from "@lucide/vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
 import SessionsTable from "../components/SessionsTable.vue";
 import EmptyState from "../components/EmptyState.vue";
 
 const metrics = computed(() => [
   {
-    label: "在线 Agent",
+    key: "agents",
+    label: t("overview.metricOnlineAgents"),
     value: c.relayInfo.onlineAgents,
-    sub: `共 ${c.agents.length} 台已登记节点`,
+    sub: t("overview.metricOnlineAgentsSub", { count: c.agents.length }),
     tone: "online",
     icon: Monitor,
     to: "/agents",
   },
   {
-    label: "活跃会话",
+    key: "sessions",
+    label: t("overview.metricActiveSessions"),
     value: c.relayInfo.activeSessions,
-    sub: `总计 ${c.sessions.length} 条会话记录`,
+    sub: t("overview.metricActiveSessionsSub", { count: c.sessions.length }),
     tone: "info",
     icon: Radio,
     to: "/sessions",
   },
   {
-    label: "已连接 Controller",
+    key: "controllers",
+    label: t("overview.metricControllers"),
     value: c.relayInfo.connectedControllers,
-    sub: "人工控制端与 MCP 客户端",
+    sub: t("overview.metricControllersSub"),
     tone: "purple",
     icon: Plug,
     to: "/sessions",
   },
   {
-    label: "待审批请求",
+    key: "approvals",
+    label: t("overview.metricPendingApprovals"),
     value: c.relayInfo.pendingApprovals,
     sub:
       c.relayInfo.pendingApprovals > 0
-        ? "存在等待人工确认的操作"
-        : "当前无挂起审批",
+        ? t("overview.metricPendingApprovalsHas")
+        : t("overview.metricPendingApprovalsNone"),
     tone: c.relayInfo.pendingApprovals > 0 ? "degraded" : "neutral",
     icon: Clock,
     to: "/sessions",
@@ -67,25 +72,23 @@ function onMetricClick(to: string) {
   <div class="content-container">
     <header class="page-header">
       <div>
-        <h1 class="page-title" tabindex="-1">系统概览</h1>
-        <p class="page-desc">
-          实时监控 Relay 运行状态、在线节点、活跃运维会话及最近安全事件。
-        </p>
+        <h1 class="page-title" tabindex="-1">{{ t("overview.title") }}</h1>
+        <p class="page-desc">{{ t("overview.desc") }}</p>
       </div>
       <div class="page-header-actions">
-        <RouterLink to="/agents" class="btn btn-secondary btn-sm"
-          >管理节点</RouterLink
-        >
-        <RouterLink to="/mcp" class="btn btn-primary btn-sm"
-          >MCP 接入管理</RouterLink
-        >
+        <RouterLink to="/agents" class="btn btn-secondary btn-sm">{{
+          t("overview.manageAgents")
+        }}</RouterLink>
+        <RouterLink to="/mcp" class="btn btn-primary btn-sm">{{
+          t("overview.mcpAccess")
+        }}</RouterLink>
       </div>
     </header>
 
     <div class="metrics-grid">
       <RouterLink
         v-for="metric in metrics"
-        :key="metric.label"
+        :key="metric.key"
         :to="metric.to"
         class="card stat-card stat-card-link"
         @click="onMetricClick(metric.to)"
@@ -113,38 +116,42 @@ function onMetricClick(to: string) {
         <div class="card-header-row">
           <h2 class="section-title">
             <Server :size="18" aria-hidden="true" />
-            <span>Relay 运行状态</span>
+            <span>{{ t("overview.relayStatusTitle") }}</span>
           </h2>
           <span
             class="badge"
             :class="c.state.api.connected ? 'badge-online' : 'badge-danger'"
           >
             <span class="badge-dot" aria-hidden="true"></span>
-            {{ c.state.api.connected ? "在线" : "异常" }}
+            {{
+              c.state.api.connected
+                ? t("common.status.online")
+                : t("common.status.abnormal")
+            }}
           </span>
         </div>
         <div class="key-value-list">
           <div class="kv-item">
-            <span class="kv-label">运行版本</span>
+            <span class="kv-label">{{ t("overview.versionLabel") }}</span>
             <span class="kv-value font-mono">{{ c.relayInfo.version }}</span>
           </div>
           <div class="kv-item">
-            <span class="kv-label">持续运行时间</span>
+            <span class="kv-label">{{ t("overview.uptimeLabel") }}</span>
             <span class="kv-value">{{ c.relayInfo.uptime }}</span>
           </div>
           <div class="kv-item">
-            <span class="kv-label">进行中请求</span>
+            <span class="kv-label">{{ t("overview.inFlightLabel") }}</span>
             <span class="kv-value font-mono">{{
               c.relayInfo.inFlightRequests
             }}</span>
           </div>
           <div class="kv-item">
-            <span class="kv-label">Owner 身份</span>
+            <span class="kv-label">{{ t("overview.ownerLabel") }}</span>
             <button
               v-if="c.relayInfo.ownerUuid"
               type="button"
               class="copyable-text"
-              title="点击复制完整 Owner UUID"
+              :title="t('overview.copyOwnerTitle')"
               @click="c.copyToClipboard(c.relayInfo.ownerUuid, 'Owner UUID')"
             >
               <span>{{ c.formatMaskedUuid(c.relayInfo.ownerUuid) }}</span>
@@ -159,11 +166,11 @@ function onMetricClick(to: string) {
         <div class="card-header-row">
           <h2 class="section-title">
             <Activity :size="18" aria-hidden="true" />
-            <span>最近事件</span>
+            <span>{{ t("overview.recentEventsTitle") }}</span>
           </h2>
-          <RouterLink to="/audit" class="btn btn-ghost btn-sm"
-            >全部审计</RouterLink
-          >
+          <RouterLink to="/audit" class="btn btn-ghost btn-sm">{{
+            t("overview.allAudit")
+          }}</RouterLink>
         </div>
         <ul v-if="c.recentEvents.length" class="event-list">
           <li v-for="(event, i) in c.recentEvents" :key="i" class="event-row">
@@ -181,8 +188,8 @@ function onMetricClick(to: string) {
         </ul>
         <EmptyState
           v-else
-          title="暂无最近事件"
-          description="系统产生连接、审批或配置变更后将显示在此处。"
+          :title="t('overview.noEventsTitle')"
+          :description="t('overview.noEventsDesc')"
         />
       </section>
     </div>
@@ -190,14 +197,14 @@ function onMetricClick(to: string) {
     <section class="table-container">
       <div class="table-header-bar">
         <div>
-          <h2 class="section-title">活跃会话</h2>
+          <h2 class="section-title">{{ t("overview.activeSessionsTitle") }}</h2>
           <p class="table-helper-text">
-            当前正在进行中的远程运维连接（最多显示 5 条）
+            {{ t("overview.activeSessionsHint") }}
           </p>
         </div>
-        <RouterLink to="/sessions" class="btn btn-secondary btn-sm"
-          >查看全部</RouterLink
-        >
+        <RouterLink to="/sessions" class="btn btn-secondary btn-sm">{{
+          t("overview.viewAll")
+        }}</RouterLink>
       </div>
       <SessionsTable
         :rows="activeSessions"

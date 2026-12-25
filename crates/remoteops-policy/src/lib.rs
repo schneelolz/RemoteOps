@@ -250,6 +250,16 @@ impl DefaultPolicy {
 
         if matches!(
             operation,
+            RemoteOperation::UploadFileChunk { .. } | RemoteOperation::CompleteUploadFile { .. }
+        ) && permission_mode == PermissionMode::ReadOnly
+        {
+            return PolicyDecision::Deny {
+                reason: "当前会话处于只读模式，已拒绝分块文件上传操作".to_owned(),
+            };
+        }
+
+        if matches!(
+            operation,
             RemoteOperation::OpenSerial { writable: true, .. }
                 | RemoteOperation::WriteSerial { .. }
         ) {
@@ -2599,5 +2609,45 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn readonly_mode_denies_chunked_upload_write_and_complete_for_human_and_ai() {
+        let policy = DefaultPolicy::default();
+        let transfer_id = remoteops_domain::FileTransferId::new();
+        let operations = [
+            RemoteOperation::UploadFileChunk {
+                transfer_id,
+                offset: 0,
+                size: 16,
+                sha256: "a".repeat(64),
+            },
+            RemoteOperation::CompleteUploadFile { transfer_id },
+        ];
+
+        for operation in &operations {
+            for source in [EventSource::Human, EventSource::Ai] {
+                assert!(
+                    matches!(
+                        policy.evaluate_with_mode(PermissionMode::ReadOnly, source, operation),
+                        PolicyDecision::Deny { .. }
+                    ),
+                    "只读模式必须拒绝 {source:?} 发起的 {operation:?}"
+                );
+            }
+            for mode in [
+                PermissionMode::ApprovalRequired,
+                PermissionMode::ControllerApproved,
+                PermissionMode::FullAccess,
+            ] {
+                for source in [EventSource::Human, EventSource::Ai] {
+                    assert_eq!(
+                        policy.evaluate_with_mode(mode, source, operation),
+                        PolicyDecision::Allow,
+                        "{mode:?} 模式下应保持既有分块上传放行行为"
+                    );
+                }
+            }
+        }
     }
 }

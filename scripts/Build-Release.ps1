@@ -3,7 +3,7 @@ param(
     [string]$OutputRoot,
     [switch]$SkipLinux,
     [switch]$CleanLegacyArtifacts,
-    [string]$PlinkSourcePath = 'D:\Tools\putty\PLINK.EXE',
+    [string]$PlinkSourcePath,
     [switch]$IncludeNativePreview
 )
 
@@ -79,6 +79,21 @@ if (-not $resolvedReleaseRoot.StartsWith(
 }
 
 Assert-NewReleaseDirectory -Path $resolvedReleaseRoot
+
+if ([string]::IsNullOrWhiteSpace($PlinkSourcePath)) {
+    if (-not [string]::IsNullOrWhiteSpace($env:REMOTEOPS_PLINK_PATH)) {
+        $PlinkSourcePath = $env:REMOTEOPS_PLINK_PATH
+    }
+    else {
+        $plinkCommand = Get-Command 'plink.exe' -ErrorAction SilentlyContinue
+        if ($null -ne $plinkCommand) {
+            $PlinkSourcePath = $plinkCommand.Source
+        }
+    }
+}
+if ([string]::IsNullOrWhiteSpace($PlinkSourcePath)) {
+    throw '未指定 -PlinkSourcePath，且未在环境变量 REMOTEOPS_PLINK_PATH 或 PATH 中找到 plink.exe；请显式指定已核验的官方 x64 Plink 0.83 路径。'
+}
 
 $windowsOutput = Join-Path $resolvedReleaseRoot 'windows-x64'
 $linuxOutput = Join-Path $resolvedReleaseRoot 'linux-x64'

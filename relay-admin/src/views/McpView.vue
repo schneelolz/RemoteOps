@@ -3,14 +3,17 @@ import { computed, ref, watch } from "vue";
 import McpDeviceGrants from "../components/McpDeviceGrants.vue";
 import { Plus, ShieldAlert, KeyRound, ChevronDown } from "@lucide/vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
 import EmptyState from "../components/EmptyState.vue";
 
-const setupStateMeta: Record<string, { label: string; cls: string }> = {
-  pending: { label: "待兑换", cls: "badge-info" },
-  redeemed: { label: "已兑换", cls: "badge-online" },
-  expired: { label: "已过期", cls: "badge-degraded" },
-  revoked: { label: "已撤销", cls: "badge-danger" },
-};
+const setupStateMeta = computed<Record<string, { label: string; cls: string }>>(
+  () => ({
+    pending: { label: t("mcp.setupStates.pending"), cls: "badge-info" },
+    redeemed: { label: t("mcp.setupStates.redeemed"), cls: "badge-online" },
+    expired: { label: t("mcp.setupStates.expired"), cls: "badge-degraded" },
+    revoked: { label: t("mcp.setupStates.revoked"), cls: "badge-danger" },
+  }),
+);
 
 const selectedInstallation = ref("");
 const configExpanded = ref(false);
@@ -28,11 +31,30 @@ const grantClient = computed(() =>
   ),
 );
 
-const fields = [
-  ["relay", "Relay 地址", "host:7443"],
-  ["server_name", "TLS 服务名", "证书对应域名"],
-  ["enrollment_url", "登记地址", "https://host/api/mcp/enroll"],
-] as const;
+const fields = computed(
+  () =>
+    [
+      ["relay", t("mcp.fieldRelayLabel"), t("mcp.fieldRelayPlaceholder")],
+      [
+        "server_name",
+        t("mcp.fieldServerNameLabel"),
+        t("mcp.fieldServerNamePlaceholder"),
+      ],
+      [
+        "enrollment_url",
+        t("mcp.fieldEnrollmentUrlLabel"),
+        t("mcp.fieldEnrollmentUrlPlaceholder"),
+      ],
+    ] as const,
+);
+
+const caFields = computed(
+  () =>
+    [
+      ["relay_ca_pem", t("mcp.relayCaLabel")],
+      ["enrollment_ca_pem", t("mcp.enrollmentCaLabel")],
+    ] as const,
+);
 
 const isSettingsIncomplete = computed(() => {
   const draft = c.state.mcp.settingsDraft;
@@ -168,10 +190,8 @@ const pagedSetups = computed(() =>
   >
     <header class="page-header">
       <div>
-        <h1 class="page-title" tabindex="-1">MCP 客户端接入</h1>
-        <p class="page-desc">
-          管理已登记独立凭据、签发一次性设置并维护客户端接入地址与证书。
-        </p>
+        <h1 class="page-title" tabindex="-1">{{ t("mcp.title") }}</h1>
+        <p class="page-desc">{{ t("mcp.desc") }}</p>
       </div>
       <div class="page-header-actions">
         <button
@@ -186,7 +206,7 @@ const pagedSetups = computed(() =>
           @click="c.openMcpSetup()"
         >
           <Plus :size="15" aria-hidden="true" />
-          <span>新建一次性设置</span>
+          <span>{{ t("mcp.newSetupBtn") }}</span>
         </button>
       </div>
     </header>
@@ -199,7 +219,7 @@ const pagedSetups = computed(() =>
       <div class="compact-policy-main">
         <h2 class="compact-policy-title">
           <ShieldAlert :size="16" aria-hidden="true" />
-          <span>旧 Token 客户端接入</span>
+          <span>{{ t("mcp.legacyPolicyTitle") }}</span>
         </h2>
         <span
           v-if="c.state.mcp.policyLoaded"
@@ -212,12 +232,12 @@ const pagedSetups = computed(() =>
         >
           {{
             c.state.mcp.accessPolicy?.allow_legacy_token
-              ? "兼容模式开启"
-              : "仅独立凭据"
+              ? t("mcp.legacyCompatOn")
+              : t("mcp.legacyIndependentOnly")
           }}
         </span>
         <span class="compact-policy-hint">
-          关闭后旧共享 Token 连接将断开，独立客户端凭据与人工运维端不受影响。
+          {{ t("mcp.legacyPolicyHint") }}
         </span>
       </div>
       <label class="tool-permission permission-pill">
@@ -232,7 +252,7 @@ const pagedSetups = computed(() =>
             )
           "
         />
-        <span>允许旧 Token 接入</span>
+        <span>{{ t("mcp.allowLegacySwitch") }}</span>
       </label>
       <p v-if="c.state.mcp.policyError" class="mcp-error compact-policy-error">
         {{ c.state.mcp.policyError }}
@@ -254,14 +274,14 @@ const pagedSetups = computed(() =>
         <div class="collapsible-header-main">
           <span class="compact-policy-title">
             <KeyRound :size="16" aria-hidden="true" />
-            <span>接入配置</span>
+            <span>{{ t("mcp.configTitle") }}</span>
           </span>
-          <span v-if="c.state.mcp.settingsDirty" class="badge badge-degraded"
-            >有未保存修改</span
-          >
-          <span v-else-if="isSettingsIncomplete" class="badge badge-danger"
-            >尚未配置</span
-          >
+          <span v-if="c.state.mcp.settingsDirty" class="badge badge-degraded">{{
+            t("common.unsavedChanges")
+          }}</span>
+          <span v-else-if="isSettingsIncomplete" class="badge badge-danger">{{
+            t("mcp.configUnconfigured")
+          }}</span>
           <div v-if="!isConfigOpen" class="collapsible-summary">
             <span class="summary-chip font-mono">
               Relay: <strong>{{ c.state.mcp.settingsDraft.relay }}</strong>
@@ -271,12 +291,16 @@ const pagedSetups = computed(() =>
             </span>
             <span class="summary-chip">
               CA:
-              <strong>{{ hasCustomCa ? "自定义 CA" : "系统信任根" }}</strong>
+              <strong>{{
+                hasCustomCa ? t("mcp.customCa") : t("mcp.systemCa")
+              }}</strong>
             </span>
           </div>
         </div>
         <span class="collapsible-toggle-label">
-          <span>{{ isConfigOpen ? "收起配置" : "展开配置" }}</span>
+          <span>{{
+            isConfigOpen ? t("mcp.collapseConfig") : t("mcp.expandConfig")
+          }}</span>
           <ChevronDown
             :size="16"
             class="collapsible-chevron"
@@ -318,13 +342,10 @@ const pagedSetups = computed(() =>
           </div>
 
           <details class="mcp-trust-details">
-            <summary>公开 CA 证书（自签名或私有 CA 场景可选）</summary>
+            <summary>{{ t("mcp.caDetailsSummary") }}</summary>
             <div class="mcp-ca-grid">
               <div
-                v-for="field in [
-                  ['relay_ca_pem', 'Relay CA 证书 (PEM)'],
-                  ['enrollment_ca_pem', '登记服务 CA 证书 (PEM)'],
-                ]"
+                v-for="field in caFields"
                 :key="field[0]"
                 class="input-group"
               >
@@ -335,7 +356,7 @@ const pagedSetups = computed(() =>
                   :id="'mcp-' + field[0]"
                   class="input font-mono mcp-pem"
                   rows="5"
-                  placeholder="-----BEGIN CERTIFICATE-----&#10;…&#10;-----END CERTIFICATE-----"
+                  :placeholder="t('mcp.caPlaceholder')"
                   :value="c.state.mcp.settingsDraft[field[0]]"
                   @input="
                     c.updateMcpSetting(
@@ -352,12 +373,14 @@ const pagedSetups = computed(() =>
             <p class="mcp-note">
               {{
                 c.state.mcp.settingsDirty
-                  ? "有未保存的修改，保存后才能生成一次性设置。"
-                  : "接入地址与公开证书保存到 Relay，不包含私钥。"
+                  ? t("mcp.dirtyNote")
+                  : t("mcp.savedNote")
               }}
             </p>
             <button type="submit" class="btn btn-primary btn-sm">
-              {{ c.state.mcp.saving ? "正在保存…" : "保存接入配置" }}
+              {{
+                c.state.mcp.saving ? t("common.saving") : t("mcp.saveConfigBtn")
+              }}
             </button>
           </div>
         </fieldset>
@@ -366,7 +389,11 @@ const pagedSetups = computed(() =>
 
     <section class="table-container" aria-labelledby="mcp-clients-title">
       <div class="console-tabs-bar">
-        <div class="console-tabs" role="tablist" aria-label="MCP 记录视图">
+        <div
+          class="console-tabs"
+          role="tablist"
+          :aria-label="t('mcp.tabsAriaLabel')"
+        >
           <button
             id="mcp-clients-title"
             type="button"
@@ -376,7 +403,7 @@ const pagedSetups = computed(() =>
             :aria-selected="activeTab === 'clients'"
             @click="activeTab = 'clients'"
           >
-            <span>已登记客户端</span>
+            <span>{{ t("mcp.tabClients") }}</span>
             <span class="console-tab-count">{{
               c.state.mcp.clients.length
             }}</span>
@@ -389,7 +416,7 @@ const pagedSetups = computed(() =>
             :aria-selected="activeTab === 'setups'"
             @click="activeTab = 'setups'"
           >
-            <span>一次性设置记录</span>
+            <span>{{ t("mcp.tabSetups") }}</span>
             <span class="console-tab-count">{{
               c.state.mcp.setups.length
             }}</span>
@@ -397,7 +424,9 @@ const pagedSetups = computed(() =>
         </div>
 
         <div class="console-tab-filters">
-          <label class="sr-only" for="mcp-table-search">搜索记录</label>
+          <label class="sr-only" for="mcp-table-search">{{
+            t("mcp.searchLabel")
+          }}</label>
           <input
             id="mcp-table-search"
             v-model="keyword"
@@ -405,21 +434,25 @@ const pagedSetups = computed(() =>
             type="search"
             :placeholder="
               activeTab === 'clients'
-                ? '搜索客户端名称或安装实例…'
-                : '搜索客户端名称、设置 ID 或安装实例…'
+                ? t('mcp.searchClientsPlaceholder')
+                : t('mcp.searchSetupsPlaceholder')
             "
           />
-          <label class="sr-only" for="mcp-table-status">状态筛选</label>
+          <label class="sr-only" for="mcp-table-status">{{
+            t("mcp.statusFilterLabel")
+          }}</label>
           <select
             v-if="activeTab === 'clients'"
             id="mcp-table-status"
             v-model="statusFilter"
             class="select"
           >
-            <option value="all">全部凭据</option>
-            <option value="active">凭据有效</option>
-            <option value="tool_admin">含工具管理权</option>
-            <option value="revoked">已撤销</option>
+            <option value="all">{{ t("mcp.clientFilterAll") }}</option>
+            <option value="active">{{ t("mcp.clientFilterActive") }}</option>
+            <option value="tool_admin">
+              {{ t("mcp.clientFilterToolAdmin") }}
+            </option>
+            <option value="revoked">{{ t("mcp.clientFilterRevoked") }}</option>
           </select>
           <select
             v-else
@@ -427,11 +460,13 @@ const pagedSetups = computed(() =>
             v-model="statusFilter"
             class="select"
           >
-            <option value="all">全部状态</option>
-            <option value="pending">待兑换</option>
-            <option value="redeemed">已兑换</option>
-            <option value="expired">已过期</option>
-            <option value="revoked">已撤销</option>
+            <option value="all">{{ t("common.allStatuses") }}</option>
+            <option value="pending">{{ t("mcp.setupStates.pending") }}</option>
+            <option value="redeemed">
+              {{ t("mcp.setupStates.redeemed") }}
+            </option>
+            <option value="expired">{{ t("mcp.setupStates.expired") }}</option>
+            <option value="revoked">{{ t("mcp.setupStates.revoked") }}</option>
           </select>
         </div>
       </div>
@@ -441,37 +476,43 @@ const pagedSetups = computed(() =>
           <table class="ops-table mcp-table mcp-clients-table">
             <thead>
               <tr>
-                <th>客户端／安装实例</th>
-                <th>凭据状态</th>
-                <th>使用与管理权限</th>
-                <th>注册时间</th>
-                <th>最后在线</th>
-                <th>操作</th>
+                <th>{{ t("mcp.clients.colClientInstance") }}</th>
+                <th>{{ t("mcp.clients.colCredentialStatus") }}</th>
+                <th>{{ t("mcp.clients.colPermissions") }}</th>
+                <th>{{ t("mcp.clients.colRegisteredAt") }}</th>
+                <th>{{ t("mcp.clients.colLastSeen") }}</th>
+                <th>{{ t("common.actions") }}</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="item in pagedClients" :key="item.installation_id">
                 <td>
                   <strong class="table-primary-text">{{
-                    item.client_name || "未命名客户端"
+                    item.client_name || t("mcp.clients.unnamed")
                   }}</strong>
                   <div class="font-mono table-secondary-text">
                     {{ item.installation_id }}
                   </div>
                 </td>
-                <td>
+                <td :data-label="t('mcp.clients.colCredentialStatus')">
                   <span
                     class="badge"
                     :class="item.revoked ? 'badge-danger' : 'badge-online'"
                   >
                     <span class="badge-dot" aria-hidden="true"></span>
-                    {{ item.revoked ? "已撤销" : "凭据有效" }}
+                    {{
+                      item.revoked
+                        ? t("common.status.revoked")
+                        : t("mcp.clients.credentialActive")
+                    }}
                   </span>
                 </td>
                 <td>
                   <div class="table-primary-text">
                     {{
-                      item.tool_management ? "普通使用＋工具管理" : "普通使用"
+                      item.tool_management
+                        ? t("mcp.clients.permStandardAndTool")
+                        : t("mcp.clients.permStandard")
                     }}
                   </div>
                   <label class="tool-permission">
@@ -479,7 +520,9 @@ const pagedSetups = computed(() =>
                       type="checkbox"
                       role="switch"
                       :aria-label="
-                        (item.client_name || '未命名客户端') + '的工具管理权限'
+                        t('mcp.clients.permAriaLabel', {
+                          name: item.client_name || t('mcp.clients.unnamed'),
+                        })
                       "
                       :checked="item.tool_management"
                       :disabled="
@@ -496,18 +539,26 @@ const pagedSetups = computed(() =>
                       "
                     />
                     <span>{{
-                      item.tool_management ? "已授予" : "未授予"
+                      item.tool_management
+                        ? t("mcp.clients.granted")
+                        : t("mcp.clients.notGranted")
                     }}</span>
                   </label>
                 </td>
-                <td class="font-mono">
+                <td
+                  class="font-mono"
+                  :data-label="t('mcp.clients.colRegisteredAt')"
+                >
                   {{ c.formatApiDate(item.created_at) }}
                 </td>
-                <td class="font-mono">
+                <td
+                  class="font-mono"
+                  :data-label="t('mcp.clients.colLastSeen')"
+                >
                   {{
                     item.last_seen
                       ? c.formatApiDate(item.last_seen)
-                      : "尚未连接"
+                      : t("mcp.clients.neverConnected")
                   }}
                 </td>
                 <td>
@@ -521,14 +572,14 @@ const pagedSetups = computed(() =>
                       "
                       @click="c.openMcpRename('clients', item.installation_id)"
                     >
-                      修改名称
+                      {{ t("mcp.clients.renameBtn") }}
                     </button>
                     <button
                       class="btn btn-secondary btn-sm"
                       :disabled="item.revoked || c.state.demoMode"
                       @click="selectedInstallation = item.installation_id"
                     >
-                      设备授权
+                      {{ t("mcp.clients.deviceGrantsBtn") }}
                     </button>
                     <button
                       class="btn btn-secondary btn-sm"
@@ -540,7 +591,7 @@ const pagedSetups = computed(() =>
                       "
                       @click="c.openMcpRevoke('clients', item.installation_id)"
                     >
-                      撤销客户端
+                      {{ t("mcp.clients.revokeBtn") }}
                     </button>
                   </div>
                 </td>
@@ -551,12 +602,14 @@ const pagedSetups = computed(() =>
         <EmptyState
           v-else
           :title="
-            c.state.mcp.clients.length ? '没有匹配的客户端' : '暂无已登记客户端'
+            c.state.mcp.clients.length
+              ? t('mcp.clients.emptyFilteredTitle')
+              : t('mcp.clients.emptyNoneTitle')
           "
           :description="
             c.state.mcp.clients.length
-              ? '尝试清空关键字或切换状态筛选。'
-              : '客户端通过一次性设置完成登记后将在此显示。'
+              ? t('mcp.clients.emptyFilteredDesc')
+              : t('mcp.clients.emptyNoneDesc')
           "
         />
       </template>
@@ -566,19 +619,19 @@ const pagedSetups = computed(() =>
           <table class="ops-table mcp-table">
             <thead>
               <tr>
-                <th>客户端／设置 ID</th>
-                <th>状态</th>
-                <th>创建时间</th>
-                <th>首次兑换截止</th>
-                <th>安装实例</th>
-                <th>操作</th>
+                <th>{{ t("mcp.setups.colClientGrantId") }}</th>
+                <th>{{ t("mcp.setups.colStatus") }}</th>
+                <th>{{ t("mcp.setups.colCreatedAt") }}</th>
+                <th>{{ t("mcp.setups.colExpiresAt") }}</th>
+                <th>{{ t("mcp.setups.colInstallationId") }}</th>
+                <th>{{ t("common.actions") }}</th>
               </tr>
             </thead>
             <tbody>
               <tr v-for="item in pagedSetups" :key="item.grant_id">
                 <td>
                   <strong class="table-primary-text">{{
-                    item.client_name || "未命名客户端"
+                    item.client_name || t("mcp.clients.unnamed")
                   }}</strong>
                   <div class="font-mono table-secondary-text">
                     {{ item.grant_id }}
@@ -590,7 +643,9 @@ const pagedSetups = computed(() =>
                     :class="setupStateMeta[item.state]?.cls || 'badge-offline'"
                   >
                     <span class="badge-dot" aria-hidden="true"></span>
-                    {{ setupStateMeta[item.state]?.label || "未知" }}
+                    {{
+                      setupStateMeta[item.state]?.label || t("common.unknown")
+                    }}
                   </span>
                 </td>
                 <td class="font-mono">
@@ -600,7 +655,7 @@ const pagedSetups = computed(() =>
                   {{ c.formatApiDate(item.expires_at) }}
                 </td>
                 <td class="font-mono">
-                  {{ item.installation_id || "尚未兑换" }}
+                  {{ item.installation_id || t("mcp.setups.notRedeemed") }}
                 </td>
                 <td>
                   <div class="action-row">
@@ -611,7 +666,7 @@ const pagedSetups = computed(() =>
                       "
                       @click="c.openMcpRename('setups', item.grant_id)"
                     >
-                      修改名称
+                      {{ t("mcp.clients.renameBtn") }}
                     </button>
                     <button
                       class="btn btn-secondary btn-sm"
@@ -621,7 +676,7 @@ const pagedSetups = computed(() =>
                       "
                       @click="c.openMcpRevoke('setups', item.grant_id)"
                     >
-                      撤销设置
+                      {{ t("mcp.setups.revokeBtn") }}
                     </button>
                   </div>
                 </td>
@@ -632,12 +687,14 @@ const pagedSetups = computed(() =>
         <EmptyState
           v-else
           :title="
-            c.state.mcp.setups.length ? '没有匹配的设置记录' : '暂无一次性设置'
+            c.state.mcp.setups.length
+              ? t('mcp.setups.emptyFilteredTitle')
+              : t('mcp.setups.emptyNoneTitle')
           "
           :description="
             c.state.mcp.setups.length
-              ? '尝试清空关键字或切换状态筛选。'
-              : '先保存接入配置，再点击右上角“新建一次性设置”生成。'
+              ? t('mcp.setups.emptyFilteredDesc')
+              : t('mcp.setups.emptyNoneDesc')
           "
         />
       </template>
@@ -645,23 +702,34 @@ const pagedSetups = computed(() =>
       <footer v-if="activeTotal > 0" class="table-pagination">
         <span role="status">
           {{
-            activeTab === "clients"
-              ? "工具管理权与现场完全控制独立 · "
-              : "有效期仅限制首次兑换，历史代码不再显示 · "
-          }}共 <strong>{{ activeTotal }}</strong> 条 · 第 {{ currentPage }} /
-          {{ totalPages }} 页
+            t("mcp.paginationStatus", {
+              prefix:
+                activeTab === "clients"
+                  ? t("mcp.clients.footerPrefix")
+                  : t("mcp.setups.footerPrefix"),
+              total: activeTotal,
+              page: currentPage,
+              pages: totalPages,
+            })
+          }}
         </span>
         <div class="table-pagination-controls">
           <label class="page-size-label">
-            <span>每页</span>
+            <span>{{ t("common.perPage") }}</span>
             <select
               v-model.number="pageSize"
               class="select"
-              aria-label="每页条数"
+              :aria-label="t('mcp.pageSizeAriaLabel')"
             >
-              <option :value="25">25 条</option>
-              <option :value="50">50 条</option>
-              <option :value="100">100 条</option>
+              <option :value="25">
+                {{ t("mcp.pageSizeUnit", { n: 25 }) }}
+              </option>
+              <option :value="50">
+                {{ t("mcp.pageSizeUnit", { n: 50 }) }}
+              </option>
+              <option :value="100">
+                {{ t("mcp.pageSizeUnit", { n: 100 }) }}
+              </option>
             </select>
           </label>
           <button
@@ -670,7 +738,7 @@ const pagedSetups = computed(() =>
             :disabled="currentPage <= 1"
             @click="page = Math.max(1, currentPage - 1)"
           >
-            上一页
+            {{ t("common.prevPage") }}
           </button>
           <button
             type="button"
@@ -678,7 +746,7 @@ const pagedSetups = computed(() =>
             :disabled="currentPage >= totalPages"
             @click="page = Math.min(totalPages, currentPage + 1)"
           >
-            下一页
+            {{ t("common.nextPage") }}
           </button>
         </div>
       </footer>
@@ -688,7 +756,7 @@ const pagedSetups = computed(() =>
       v-if="grantClient"
       :key="grantClient.installation_id"
       :installation="grantClient.installation_id"
-      :name="grantClient.client_name || '未命名客户端'"
+      :name="grantClient.client_name || t('mcp.clients.unnamed')"
       @close="selectedInstallation = ''"
     />
   </div>
