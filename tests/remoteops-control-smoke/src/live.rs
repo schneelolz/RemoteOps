@@ -12,9 +12,12 @@ use remoteops_agent::{
 use remoteops_domain::RequestId;
 use remoteops_protocol::{ControlSource, ControllerControlMode, SessionControlState};
 use rmcp::{
-    ServiceExt,
-    model::{CallToolRequestParams, CallToolResult},
-    service::RunningService,
+    ClientHandler, ErrorData as McpError, RoleClient, ServiceExt,
+    model::{
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig,
+        ElicitRequestParams, ElicitResult, ElicitationAction, Implementation,
+    },
+    service::{RequestContext, RunningService},
     transport::TokioChildProcess,
 };
 use serde_json::{Value, json};
@@ -31,7 +34,42 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-type Mcp = RunningService<rmcp::RoleClient, ()>;
+#[derive(Debug, Default, Clone)]
+struct ApproveElicitationClient;
+
+impl ClientHandler for ApproveElicitationClient {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_elicitation().build(),
+            Implementation::new("remoteops-control-live", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> impl std::future::Future<Output = std::result::Result<ElicitResult, McpError>> + Send + '_
+    {
+        // 仅自动批准显式调用 set_control_mode(full_access) 的连接级完全控制确认，
+        // 其余逐项写操作确认保持拒绝，确保 step_by_step 拦截测试真实生效。
+        let allow_full_session = matches!(
+            &request,
+            ElicitRequestParams::FormElicitationParams { message, .. }
+                if message.contains("完全控制")
+        );
+        let result = if allow_full_session {
+            let mut accepted = ElicitResult::new(ElicitationAction::Accept);
+            accepted.content = Some(json!({ "confirmed": true }));
+            accepted
+        } else {
+            ElicitResult::new(ElicitationAction::Decline)
+        };
+        std::future::ready(Ok(result))
+    }
+}
+
+type Mcp = RunningService<RoleClient, ApproveElicitationClient>;
 
 // 仅清理本测试创建的独立临时目录。
 struct Workspace(PathBuf);
@@ -104,7 +142,7 @@ async fn start_mcp(root: &Path, address: &str, cert: &Path) -> Result<Mcp> {
         .kill_on_drop(true);
     timeout(
         Duration::from_secs(15),
-        ().serve(TokioChildProcess::new(command)?),
+        ApproveElicitationClient.serve(TokioChildProcess::new(command)?),
     )
     .await
     .context("启动真实 MCP 超时")?

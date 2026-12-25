@@ -6,7 +6,15 @@ use std::{
 
 #[cfg(windows)]
 use std::ffi::OsString;
-use std::{fs, io::Write, sync::mpsc};
+use std::{
+    fs,
+    io::Write,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc,
+    },
+};
 
 use anyhow::Context;
 use chrono::{DateTime, Utc};
@@ -163,37 +171,226 @@ fn load_config(path: &Path, profile: &ProductProfile) -> anyhow::Result<AgentCon
     config.normalize_and_validate()
 }
 
-fn write_status(path: &Path, status: &RuntimeStatus) {
-    let result = (|| -> anyhow::Result<()> {
-        let contents = serde_json::to_vec_pretty(status)?;
-        let parent = path.parent().context("Status path has no parent")?;
-        fs::create_dir_all(parent)?;
-        let temporary = path.with_extension("json.tmp");
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
+static NEXT_STATUS_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn reject_reparse_or_symlink(path: &Path, allow_directory: bool) -> anyhow::Result<()> {
+    let absolute = std::path::absolute(path)
+        .with_context(|| format!("Cannot resolve path / 无法解析路径: {}", path.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(&absolute) {
+        if is_reparse_or_symlink(&meta) {
+            anyhow::bail!(
+                "Refusing symlink or reparse point / 拒绝符号链接或重解析点: {}",
+                absolute.display()
+            );
+        }
+        if !allow_directory && meta.is_dir() {
+            anyhow::bail!(
+                "Target path must be a file, not a directory / 目标路径不能是目录: {}",
+                absolute.display()
+            );
+        }
+    }
+    #[cfg(windows)]
+    {
+        for ancestor in absolute.ancestors().skip(1) {
+            if let Ok(meta) = fs::symlink_metadata(ancestor)
+                && is_reparse_or_symlink(&meta)
+            {
+                anyhow::bail!(
+                    "Refusing parent directory with reparse point or symlink / 拒绝包含符号链接或重解析点的父目录: {}",
+                    ancestor.display()
+                );
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(parent) = absolute.parent()
+            && let Ok(meta) = fs::symlink_metadata(parent)
+            && is_reparse_or_symlink(&meta)
         {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            anyhow::bail!(
+                "Refusing symlink parent directory / 拒绝符号链接父目录: {}",
+                parent.display()
+            );
         }
-        // The service owns its runtime directory. Recover a leftover temp file
-        // after a previous process was killed while publishing status.
-        if temporary.exists() {
-            fs::remove_file(&temporary)?;
+    }
+    Ok(())
+}
+
+fn replace_file_atomically(temporary: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        const ERROR_ACCESS_DENIED: i32 = 5;
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let mut delay_ms = 10_u64;
+        for attempt in 0..5 {
+            // Rust 标准库在 Windows 上调用 MoveFileExW(..., MOVEFILE_REPLACE_EXISTING) 原子覆盖，
+            // 避免先 remove_file 造成的目标文件消失窗口；仅对短暂共享冲突做有界重试。
+            match fs::rename(temporary, target) {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if attempt < 4
+                        && (error.kind() == std::io::ErrorKind::PermissionDenied
+                            || matches!(
+                                error.raw_os_error(),
+                                Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)
+                            )) =>
+                {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    delay_ms = delay_ms.saturating_mul(2);
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let mut file = options.open(&temporary)?;
-        file.write_all(&contents)?;
-        file.sync_all()?;
-        #[cfg(windows)]
-        if path.exists() {
-            fs::remove_file(path)?;
+        fs::rename(temporary, target)
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(temporary, target)
+    }
+}
+
+fn remove_status_file_safely(path: &Path) {
+    if reject_reparse_or_symlink(path, false).is_ok() {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn write_status_checked(path: &Path, status: &RuntimeStatus) -> anyhow::Result<()> {
+    reject_reparse_or_symlink(path, false)?;
+    let contents = serde_json::to_vec_pretty(status)?;
+    let parent = path.parent().context("Status path has no parent")?;
+    fs::create_dir_all(parent)?;
+    reject_reparse_or_symlink(path, false)?;
+    let file_name = path
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|name| !name.is_empty())
+        .unwrap_or("runtime-status.json");
+    let seq = NEXT_STATUS_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let unique = remoteops_domain::RequestId::new();
+    let temporary = parent.join(format!(
+        ".{file_name}.{}.{seq}.{unique}.tmp",
+        std::process::id()
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_and_replace = (|| -> anyhow::Result<()> {
+        {
+            let mut file = options.open(&temporary)?;
+            file.write_all(&contents)?;
+            file.sync_all()?;
         }
-        fs::rename(&temporary, path)?;
+        reject_reparse_or_symlink(path, false)?;
+        replace_file_atomically(&temporary, path)?;
         Ok(())
     })();
-    if let Err(error) = result {
+    if let Err(error) = write_and_replace {
+        let _ = fs::remove_file(&temporary);
+        return Err(error);
+    }
+    Ok(())
+}
+
+fn write_status(path: &Path, status: &RuntimeStatus) {
+    if let Err(error) = write_status_checked(path, status) {
         eprintln!("Cannot publish Agent runtime status: {error}");
     }
+}
+
+fn verify_directory_writable(directory: &Path, label: &str) -> anyhow::Result<()> {
+    reject_reparse_or_symlink(directory, true).with_context(|| {
+        format!(
+            "Invalid {label} directory ({}) / {label} 目录不可用：拒绝符号链接或重解析点",
+            directory.display()
+        )
+    })?;
+    if directory.exists() && !directory.is_dir() {
+        anyhow::bail!(
+            "{label} path is not a directory ({}) / {label} 路径不是目录，请检查配置",
+            directory.display()
+        );
+    }
+    fs::create_dir_all(directory).with_context(|| {
+        format!(
+            "Cannot create {label} directory '{}' (check service account write permissions / ACL) / 无法创建 {label} 目录，请检查服务运行账户的写入权限",
+            directory.display()
+        )
+    })?;
+    reject_reparse_or_symlink(directory, true)?;
+    let probe = directory.join(format!(
+        ".remoteops-write-probe-{}-{}.tmp",
+        std::process::id(),
+        remoteops_domain::RequestId::new()
+    ));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let probe_result = (|| -> std::io::Result<()> {
+        {
+            let mut file = options.open(&probe)?;
+            file.write_all(b"remoteops-check-config")?;
+            file.sync_all()?;
+        }
+        fs::remove_file(&probe)?;
+        Ok(())
+    })();
+    if let Err(error) = probe_result {
+        let _ = fs::remove_file(&probe);
+        anyhow::bail!(
+            "{label} directory '{}' is not writable by the current account ({error}). Ensure the service account has write/modify permission on this directory / {label} 目录不可写（{error}），请确认服务运行账户对该目录具备写入权限",
+            directory.display()
+        );
+    }
+    Ok(())
+}
+
+fn validate_service_config(
+    config: &AgentConfig,
+    pairing_mode: remoteops_protocol::PairingMode,
+) -> anyhow::Result<()> {
+    if let Some(ca) = config.ca_cert.as_deref() {
+        remoteops_protocol::load_client_config(ca).with_context(|| {
+            format!(
+                "Invalid or unreadable CA certificate '{}' (must contain valid PEM-encoded X.509 certificate) / CA 证书 '{}' 无法读取或 PEM 格式无效，请确认文件权限和证书内容",
+                ca.display(),
+                ca.display()
+            )
+        })?;
+    }
+    let state_parent = config
+        .state_file
+        .parent()
+        .context("State file path has no parent directory / state_file 缺少父目录")?;
+    verify_directory_writable(state_parent, "state_file parent")?;
+    verify_directory_writable(&config.transfer_root, "transfer_root")?;
+    remoteops_agent::validate_managed_enrollment(config, pairing_mode)?;
+    Ok(())
 }
 
 fn update_status_from_event(path: &Path, status: &mut RuntimeStatus, event: AgentEvent) {
@@ -304,6 +501,45 @@ mod windows_host {
         }
     }
 
+    fn finalize_service_stop(
+        status_handle: service_control_handler::ServiceStatusHandle,
+        status_stop: &Arc<AtomicBool>,
+        status_done: &mpsc::Receiver<()>,
+        status_thread: std::thread::JoinHandle<()>,
+        status_file: &Path,
+        checkpoint: &mut u32,
+        success: bool,
+    ) {
+        *checkpoint = checkpoint.saturating_add(1);
+        let _ = status_handle.set_service_status(stop_pending_status(*checkpoint));
+        let mut exited = false;
+        for _ in 0..5 {
+            match status_done.recv_timeout(Duration::from_secs(1)) {
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    exited = true;
+                    break;
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    *checkpoint = checkpoint.saturating_add(1);
+                    let _ = status_handle.set_service_status(stop_pending_status(*checkpoint));
+                }
+            }
+        }
+        if !exited {
+            status_stop.store(true, Ordering::Release);
+            exited = matches!(
+                status_done.recv_timeout(Duration::from_secs(1)),
+                Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected)
+            );
+        }
+        if exited {
+            let _ = status_thread.join();
+        }
+        remove_status_file_safely(status_file);
+        let _ = status_handle.set_service_status(stopped_status(success));
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn run(launch: &Launch) -> anyhow::Result<()> {
         let args = &launch.args;
         let (shutdown_sender, shutdown_receiver) = watch::channel(false);
@@ -323,25 +559,43 @@ mod windows_host {
 
         let status_file = args.status_file.clone();
         let (event_sender, event_receiver) = mpsc::channel();
+        let status_stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = status_stop.clone();
+        let (status_done_tx, status_done_rx) = mpsc::sync_channel::<()>(1);
         let status_thread = std::thread::spawn(move || {
             let mut status = RuntimeStatus {
                 status: "starting".to_owned(),
                 ..RuntimeStatus::default()
             };
             write_status(&status_file, &status);
-            while let Ok(event) = event_receiver.recv() {
-                update_status_from_event(&status_file, &mut status, event);
+            loop {
+                if thread_stop.load(Ordering::Acquire) {
+                    break;
+                }
+                match event_receiver.recv_timeout(Duration::from_millis(200)) {
+                    Ok(event) => update_status_from_event(&status_file, &mut status, event),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
             }
+            let _ = status_done_tx.try_send(());
         });
+        let mut stop_checkpoint: u32 = 1;
 
         let config = match load_config(&args.config, &launch.profile) {
             Ok(config) => config,
             Err(error) => {
                 eprintln!("RemoteOps Agent 配置加载失败：{error:#}");
                 drop(event_sender);
-                let _ = status_thread.join();
-                let _ = status_handle.set_service_status(stopped_status(false));
-                let _ = fs::remove_file(&args.status_file);
+                finalize_service_stop(
+                    status_handle,
+                    &status_stop,
+                    &status_done_rx,
+                    status_thread,
+                    &args.status_file,
+                    &mut stop_checkpoint,
+                    false,
+                );
                 return Err(error);
             }
         };
@@ -356,9 +610,15 @@ mod windows_host {
             Ok(runtime) => runtime,
             Err(error) => {
                 drop(event_sender);
-                let _ = status_thread.join();
-                let _ = status_handle.set_service_status(stopped_status(false));
-                let _ = fs::remove_file(&args.status_file);
+                finalize_service_stop(
+                    status_handle,
+                    &status_stop,
+                    &status_done_rx,
+                    status_thread,
+                    &args.status_file,
+                    &mut stop_checkpoint,
+                    false,
+                );
                 return Err(error);
             }
         };
@@ -388,9 +648,17 @@ mod windows_host {
             }
         });
         let _ = shutdown_sender.send(true);
-        let _ = status_handle.set_service_status(stopped_status(result.is_ok()));
-        let _ = status_thread.join();
-        let _ = fs::remove_file(&args.status_file);
+        // 先确保后台异步任务和状态发布线程结束、删除状态文件，最后再向 SCM 上报 Stopped。
+        drop(runtime);
+        finalize_service_stop(
+            status_handle,
+            &status_stop,
+            &status_done_rx,
+            status_thread,
+            &args.status_file,
+            &mut stop_checkpoint,
+            result.is_ok(),
+        );
         result
     }
 
@@ -465,7 +733,7 @@ async fn run_foreground(launch: &Launch) -> anyhow::Result<()> {
                 eprintln!("Agent state: {}", status.status);
             }
         }
-        let _ = fs::remove_file(status_file);
+        remove_status_file_safely(&status_file);
     });
     let (shutdown_sender, shutdown_receiver) = watch::channel(false);
     let permission = AgentPermissionControl::from_config(&config);
@@ -546,17 +814,7 @@ pub fn run(profile: ProductProfile, options: ServiceOptions) -> anyhow::Result<(
     remoteops_agent::initialize_tracing();
     if launch.args.check_config {
         let config = load_config(&launch.args.config, &launch.profile)?;
-        if let Some(ca) = config.ca_cert.as_deref() {
-            fs::File::open(ca).context("Cannot read configured CA certificate")?;
-        }
-        fs::create_dir_all(&config.transfer_root)?;
-        fs::create_dir_all(
-            config
-                .state_file
-                .parent()
-                .context("State path has no parent")?,
-        )?;
-        remoteops_agent::validate_managed_enrollment(&config, launch.options.runtime.pairing_mode)?;
+        validate_service_config(&config, launch.options.runtime.pairing_mode)?;
         println!("Agent configuration validated");
         return Ok(());
     }
@@ -730,5 +988,198 @@ mod product_tests {
                 remoteops_protocol::PairingMode::ManagedOnDemand
             );
         }
+    }
+
+    #[test]
+    fn write_status_replaces_atomically_and_leaves_no_temp_files() {
+        let dir = std::env::temp_dir().join(format!(
+            "remoteops-status-atomic-{}",
+            remoteops_domain::RequestId::new()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("runtime-status.json");
+
+        let first = RuntimeStatus {
+            status: "starting".into(),
+            ..RuntimeStatus::default()
+        };
+        write_status_checked(&path, &first).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&fs::read(&path).unwrap()).unwrap()["status"],
+            "starting"
+        );
+
+        let second = RuntimeStatus {
+            status: "waiting".into(),
+            pairing_code: Some("111-222-333".into()),
+            ..RuntimeStatus::default()
+        };
+        write_status_checked(&path, &second).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert_eq!(parsed["status"], "waiting");
+        assert_eq!(parsed["pairing_code"], "111-222-333");
+
+        let entries: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["runtime-status.json".to_owned()]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_status_rejects_directory_and_reparse_or_symlink_target() {
+        let dir = std::env::temp_dir().join(format!(
+            "remoteops-status-link-{}",
+            remoteops_domain::RequestId::new()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let status = RuntimeStatus {
+            status: "waiting".into(),
+            ..RuntimeStatus::default()
+        };
+
+        // 目标是目录时必须拒绝
+        let as_dir = dir.join("status-dir");
+        fs::create_dir_all(&as_dir).unwrap();
+        assert!(write_status_checked(&as_dir, &status).is_err());
+
+        // 目标父目录为重解析点 / 符号链接时必须拒绝
+        let real_target = dir.join("real");
+        fs::create_dir_all(&real_target).unwrap();
+        let link_dir = dir.join("link");
+        #[cfg(windows)]
+        {
+            let created = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_dir.to_string_lossy(),
+                    &real_target.to_string_lossy(),
+                ])
+                .output()
+                .is_ok_and(|out| out.status.success());
+            if created {
+                let err = write_status_checked(&link_dir.join("runtime-status.json"), &status)
+                    .unwrap_err();
+                assert!(
+                    err.to_string().contains("reparse") || err.to_string().contains("重解析点")
+                );
+                let _ = fs::remove_dir(&link_dir);
+            }
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&real_target, &link_dir).unwrap();
+            let err =
+                write_status_checked(&link_dir.join("runtime-status.json"), &status).unwrap_err();
+            assert!(err.to_string().contains("symlink"));
+            let _ = fs::remove_file(&link_dir);
+        }
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_config_validates_pem_and_rejects_unwritable_directories() {
+        let root = std::env::temp_dir().join(format!(
+            "remoteops-check-config-{}",
+            remoteops_domain::RequestId::new()
+        ));
+        let state_dir = root.join("state");
+        let transfer_dir = root.join("transfer");
+        fs::create_dir_all(&state_dir).unwrap();
+        fs::create_dir_all(&transfer_dir).unwrap();
+
+        let mut config = AgentConfig {
+            relay: "relay.example.invalid:7443".into(),
+            server_name: "relay.example.invalid".into(),
+            state_file: state_dir.join("agent-state.json"),
+            transfer_root: transfer_dir.clone(),
+            ..AgentConfig::default()
+        };
+
+        // 1) 正常可写目录通过且不遗留探针文件
+        validate_service_config(&config, remoteops_protocol::PairingMode::AutoPerBoot).unwrap();
+        assert_eq!(fs::read_dir(&state_dir).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&transfer_dir).unwrap().count(), 0);
+
+        // 2) 无效 PEM CA 证书必须被拒绝
+        let bad_ca = root.join("bad-ca.pem");
+        fs::write(&bad_ca, b"this is not a pem certificate").unwrap();
+        config.ca_cert = Some(bad_ca);
+        let ca_err = validate_service_config(&config, remoteops_protocol::PairingMode::AutoPerBoot)
+            .unwrap_err();
+        assert!(format!("{ca_err:#}").contains("CA certificate"));
+        config.ca_cert = None;
+
+        // 3) transfer_root 指向普通文件（非可写目录）必须被拒绝
+        let blocker_file = root.join("not-a-directory");
+        fs::write(&blocker_file, b"file").unwrap();
+        config.transfer_root = blocker_file;
+        assert!(
+            validate_service_config(&config, remoteops_protocol::PairingMode::AutoPerBoot).is_err()
+        );
+        config.transfer_root = transfer_dir;
+
+        // 4) 真正只读目录（无写入权限）必须被 --check-config 探针拒绝
+        let readonly_dir = root.join("readonly-dir");
+        fs::create_dir_all(&readonly_dir).unwrap();
+        #[cfg(windows)]
+        {
+            struct DenyWriteGuard {
+                dir: PathBuf,
+                user: String,
+            }
+            impl Drop for DenyWriteGuard {
+                fn drop(&mut self) {
+                    let _ = std::process::Command::new("icacls.exe")
+                        .arg(&self.dir)
+                        .arg("/remove:d")
+                        .arg(&self.user)
+                        .output();
+                }
+            }
+            let current_user = std::env::var("USERNAME").unwrap_or_default();
+            if !current_user.is_empty()
+                && std::process::Command::new("icacls.exe")
+                    .arg(&readonly_dir)
+                    .arg("/deny")
+                    .arg(format!("{current_user}:(WD,AD)"))
+                    .output()
+                    .is_ok_and(|out| out.status.success())
+            {
+                let _guard = DenyWriteGuard {
+                    dir: readonly_dir.clone(),
+                    user: current_user,
+                };
+                config.state_file = readonly_dir.join("agent-state.json");
+                let err =
+                    validate_service_config(&config, remoteops_protocol::PairingMode::AutoPerBoot)
+                        .unwrap_err();
+                assert!(
+                    err.to_string().contains("not writable"),
+                    "unexpected error: {err}"
+                );
+            }
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o555)).unwrap();
+            config.state_file = readonly_dir.join("agent-state.json");
+            let err =
+                validate_service_config(&config, remoteops_protocol::PairingMode::AutoPerBoot)
+                    .unwrap_err();
+            assert!(
+                err.to_string().contains("not writable"),
+                "unexpected error: {err}"
+            );
+            let _ = fs::set_permissions(&readonly_dir, fs::Permissions::from_mode(0o755));
+        }
+
+        fs::remove_dir_all(&root).unwrap();
     }
 }

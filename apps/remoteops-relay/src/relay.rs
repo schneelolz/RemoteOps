@@ -43,8 +43,8 @@ use remoteops_protocol::{
     ApprovalRequest, ApprovalResult, AuthorizedRemoteRequest, ClientHello, ControllerBinding,
     ControllerControlMode, ControllerControlModeUpdate, ControllerHello, ControllerKind,
     GlobalGuide, PROTOCOL_VERSION, PairRequest, PairResult, PairingErrorCode, PairingMode,
-    RelayAuthorization, ReleaseSessionRequest, ReleaseSessionResult, RemoteRequest, WireMessage,
-    read_frame, read_frame_with_limit, write_frame,
+    RelayAuthorization, ReleaseSessionRequest, ReleaseSessionResult, RemoteRequest, RemoteResponse,
+    WireMessage, read_frame, read_frame_with_limit, write_frame,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -1315,118 +1315,194 @@ impl Relay {
         session_id: SessionId,
         source: &str,
     ) -> AdminActionOutcome {
-        let (sender, authorized) = {
-            let mut state = self.state.lock().await;
-            let Some(agent) = state
-                .agents
-                .values()
-                .find(|agent| {
-                    agent.session_id == session_id && agent.ready && agent.sender.is_some()
-                })
-                .cloned()
-            else {
-                append_audit(
-                    &mut state,
-                    "emergency_stop",
-                    Some(session_id.to_string()),
-                    false,
-                    source,
-                    "Agent 不在线",
-                );
-                let _ = self.persist_state_locked(&state);
-                return AdminActionOutcome {
-                    success: false,
-                    changed: false,
-                    message: "Agent 不在线".to_owned(),
-                };
-            };
-            let Some(bindings) = state.session_bindings.get(&session_id) else {
-                append_audit(
-                    &mut state,
-                    "emergency_stop",
-                    Some(session_id.to_string()),
-                    false,
-                    source,
-                    "Session 没有活动 Controller 绑定",
-                );
-                let _ = self.persist_state_locked(&state);
-                return AdminActionOutcome {
-                    success: false,
-                    changed: false,
-                    message: "Session 没有活动 Controller 绑定".to_owned(),
-                };
-            };
-            let Some((slot, binding)) = bindings
-                .all_with_slots()
-                .next()
-                .map(|(slot, binding)| (slot, binding.clone()))
-            else {
-                return AdminActionOutcome {
-                    success: false,
-                    changed: false,
-                    message: "Session 没有活动 Controller 绑定".to_owned(),
-                };
-            };
-            let request_id = RequestId::new();
-            let request = RemoteRequest {
-                control_proof: None,
-                request_id,
-                session_id,
-                source: binding.controller_kind.event_source(),
-                operation: RemoteOperation::EmergencyStop,
-                approval_id: None,
-                payload_base64: None,
-            };
-            let authorized = AuthorizedRemoteRequest {
-                request,
-                authorization: RelayAuthorization {
-                    controller_instance_id: binding.controller_id,
-                    owner_id: binding.owner_id,
-                    controller_kind: binding.controller_kind,
-                    permission_mode: bindings.permission_mode_for_slot(slot),
-                    binding_token: binding.binding_token.clone(),
-                    approval: ApprovalState::NotRequired,
-                },
-            };
-            let sender = agent.sender.clone().expect("在线 Agent 必须有发送器");
-            let stopped = state
-                .in_flight
-                .iter()
-                .filter(|(_, request)| request.session_id == session_id)
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>();
-            for id in stopped {
-                state.in_flight.remove(&id);
-            }
-            state.in_flight.insert(
-                request_id,
-                InFlightRequest {
-                    context_query: None,
-                    binding_token: binding.binding_token.clone(),
-                    control_state: None,
-                    agent_id: agent.hello.agent_instance_id,
-                    session_id,
-                    controller_id: binding.controller_id,
-                    owner_id: binding.owner_id,
-                    controller_generation: binding.controller_generation,
-                    controller_kind: binding.controller_kind,
-                    source: binding.controller_kind.event_source(),
-                    approval: ApprovalState::NotRequired,
-                    previous_takeover: None,
-                },
-            );
+        let mut state = self.state.lock().await;
+        let Some(agent) = state
+            .agents
+            .values()
+            .find(|agent| agent.session_id == session_id && agent.ready && agent.sender.is_some())
+            .cloned()
+        else {
             append_audit(
                 &mut state,
                 "emergency_stop",
                 Some(session_id.to_string()),
-                true,
+                false,
                 source,
-                "已向 Agent 发送紧急停止请求",
+                "Agent 不在线",
             );
             let _ = self.persist_state_locked(&state);
-            (sender, authorized)
+            return AdminActionOutcome {
+                success: false,
+                changed: false,
+                message: "Agent 不在线".to_owned(),
+            };
         };
+        let Some(bindings) = state.session_bindings.get(&session_id) else {
+            append_audit(
+                &mut state,
+                "emergency_stop",
+                Some(session_id.to_string()),
+                false,
+                source,
+                "Session 没有活动 Controller 绑定",
+            );
+            let _ = self.persist_state_locked(&state);
+            return AdminActionOutcome {
+                success: false,
+                changed: false,
+                message: "Session 没有活动 Controller 绑定".to_owned(),
+            };
+        };
+        let Some((slot, binding)) = bindings
+            .all_with_slots()
+            .next()
+            .map(|(slot, binding)| (slot, binding.clone()))
+        else {
+            return AdminActionOutcome {
+                success: false,
+                changed: false,
+                message: "Session 没有活动 Controller 绑定".to_owned(),
+            };
+        };
+
+        // 1. 立即关闭该会话的实时桌面流与持续 TCP 转发，并清空待审批记录。
+        desktop::close(&mut state, session_id);
+        tcp::close_session(&mut state, session_id, "Relay 管理员已紧急停止会话");
+        state
+            .approvals
+            .retain(|_, approval| approval.session_id != session_id);
+
+        // 2. 中断并通知该会话全部在途请求的所属 Controller，避免干等至超时。
+        let stopped_ids = state
+            .in_flight
+            .iter()
+            .filter(|(_, request)| request.session_id == session_id)
+            .map(|(id, _)| *id)
+            .collect::<Vec<_>>();
+        for stopped_id in stopped_ids {
+            if let Some(in_flight) = state.in_flight.remove(&stopped_id)
+                && let Some(target_controller) = active_controller(
+                    &state,
+                    in_flight.controller_id,
+                    in_flight.controller_generation,
+                )
+            {
+                let _ =
+                    target_controller
+                        .sender
+                        .send(WireMessage::RemoteResponse(RemoteResponse {
+                            request_id: stopped_id,
+                            session_id,
+                            exit_code: None,
+                            summary: "该请求已被 Relay 管理员的紧急停止中断".to_owned(),
+                            error_code: Some("emergency_stopped".to_owned()),
+                            payload_base64: None,
+                            sha256: None,
+                            details: None,
+                        }));
+            }
+        }
+
+        // 3. 按与人工急停一致的状态机将全部槽位安全降级为 ReadOnly 并冻结挂起态。
+        if let Some(bindings) = state.session_bindings.get_mut(&session_id) {
+            for slot_binding in [
+                &mut bindings.human,
+                &mut bindings.ai,
+                &mut bindings.portal_ai,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                slot_binding.permission_mode = PermissionMode::ReadOnly;
+                if slot_binding.controller_kind == ControllerKind::Ai {
+                    slot_binding.control_state = None;
+                }
+            }
+            bindings.human_takeover = true;
+            bindings.suspended_ai_control_state = TakeoverSuspension::None;
+            bindings.suspended_portal_ai_control_state = TakeoverSuspension::None;
+        }
+        let updated_ai_controls = control::refresh_all_control_states(&mut state, session_id);
+        let binding_messages = state
+            .session_bindings
+            .get(&session_id)
+            .map(|bindings| {
+                bindings
+                    .all_with_slots()
+                    .map(|(binding_slot, slot_binding)| {
+                        WireMessage::ControllerBinding(controller_binding(
+                            session_id,
+                            slot_binding,
+                            bindings.permission_mode_for_slot(binding_slot),
+                        ))
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let refreshed_control_state = state
+            .session_bindings
+            .get(&session_id)
+            .and_then(|bindings| bindings.get_slot(slot))
+            .and_then(|slot_binding| slot_binding.control_state.clone());
+
+        let request_id = RequestId::new();
+        let request = RemoteRequest {
+            control_proof: None,
+            request_id,
+            session_id,
+            source: binding.controller_kind.event_source(),
+            operation: RemoteOperation::EmergencyStop,
+            approval_id: None,
+            payload_base64: None,
+        };
+        let authorized = AuthorizedRemoteRequest {
+            request,
+            authorization: RelayAuthorization {
+                controller_instance_id: binding.controller_id,
+                owner_id: binding.owner_id,
+                controller_kind: binding.controller_kind,
+                permission_mode: PermissionMode::ReadOnly,
+                binding_token: binding.binding_token.clone(),
+                approval: ApprovalState::NotRequired,
+            },
+        };
+        let sender = agent.sender.clone().expect("在线 Agent 必须有发送器");
+        state.in_flight.insert(
+            request_id,
+            InFlightRequest {
+                context_query: None,
+                binding_token: binding.binding_token.clone(),
+                control_state: refreshed_control_state,
+                agent_id: agent.hello.agent_instance_id,
+                session_id,
+                controller_id: binding.controller_id,
+                owner_id: binding.owner_id,
+                controller_generation: binding.controller_generation,
+                controller_kind: binding.controller_kind,
+                source: binding.controller_kind.event_source(),
+                approval: ApprovalState::NotRequired,
+                previous_takeover: None,
+            },
+        );
+
+        // 4. 在同一状态锁内按序下发降级后的绑定、急停指令以及最新连接/控制状态广播。
+        for message in binding_messages {
+            let _ = sender.send(message);
+        }
         let _ = sender.send(WireMessage::AuthorizedRemoteRequest(authorized));
+        send_session_connection_update(&state, session_id, None);
+        for (_, updated) in &updated_ai_controls {
+            control::broadcast_control_state(&state, updated);
+        }
+        append_audit(
+            &mut state,
+            "emergency_stop",
+            Some(session_id.to_string()),
+            true,
+            source,
+            "已向 Agent 发送紧急停止请求并完成会话清理与权限降级",
+        );
+        let _ = self.persist_state_locked(&state);
         AdminActionOutcome {
             success: true,
             changed: true,
@@ -3318,8 +3394,13 @@ impl Relay {
             let agent = state.agents.get_mut(&agent_id)?;
             if agent.connection_generation != connection_generation
                 || agent.pending_resume.is_none()
-                || agent.resume_token.as_ref()
-                    != agent.pending_resume.as_ref().map(|pending| &pending.token)
+                || !option_secret_eq(
+                    agent.resume_token.as_deref(),
+                    agent
+                        .pending_resume
+                        .as_ref()
+                        .map(|pending| pending.token.as_str()),
+                )
             {
                 return None;
             }
@@ -3865,14 +3946,14 @@ impl Relay {
         let binding = if bindings
             .ai
             .as_ref()
-            .is_some_and(|b| b.binding_token == token)
+            .is_some_and(|b| constant_time_eq(b.binding_token.as_bytes(), token.as_bytes()))
         {
             bindings.suspended_ai_control_state = TakeoverSuspension::None;
             bindings.ai.take()
         } else if bindings
             .human
             .as_ref()
-            .is_some_and(|b| b.binding_token == token)
+            .is_some_and(|b| constant_time_eq(b.binding_token.as_bytes(), token.as_bytes()))
         {
             bindings.human_takeover = false;
             bindings.human.take()
@@ -3907,9 +3988,10 @@ impl Relay {
                 || approval.controller_id != binding.controller_id
                 || approval.controller_generation != binding.controller_generation
         });
-        state
-            .in_flight
-            .retain(|_, request| request.session_id != session || request.binding_token != token);
+        state.in_flight.retain(|_, request| {
+            request.session_id != session
+                || !constant_time_eq(request.binding_token.as_bytes(), token.as_bytes())
+        });
         let _ = agent_sender.send(WireMessage::ControllerBindingRevoked {
             session_id: session,
             binding_token: binding.binding_token,
@@ -4076,7 +4158,7 @@ impl Relay {
                             if initializes_control {
                                 current.initialization_pending = true;
                             }
-                            current.revision = current.revision.saturating_add(1);
+                            current.revision = control::next_revision();
                         }
                     }
                 }
@@ -4441,6 +4523,10 @@ impl Relay {
 
         if matches!(request.operation, RemoteOperation::EmergencyStop) {
             desktop::close(&mut state, request.session_id);
+            tcp::close_session(&mut state, request.session_id, "会话已紧急停止");
+            state
+                .approvals
+                .retain(|_, approval| approval.session_id != request.session_id);
             let stopped_request_ids: Vec<_> = state
                 .in_flight
                 .iter()
@@ -5708,24 +5794,30 @@ fn save_persisted_state(path: &Path, state: &RelayState) -> anyhow::Result<()> {
         std::process::id(),
         Uuid::new_v4().simple()
     ));
-    {
-        let mut file = OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary_path)
-            .with_context(|| format!("无法创建 Relay 状态临时文件 {}", temporary_path.display()))?;
-        file.write_all(&contents)?;
-        file.write_all(b"\n")?;
-        file.sync_all()?;
-    }
+    let mut options = OpenOptions::new();
+    options.create_new(true).write(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temporary_path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    std::fs::rename(&temporary_path, path)
-        .with_context(|| format!("无法提交 Relay 状态文件 {}", path.display()))?;
+    let write_and_commit = || -> anyhow::Result<()> {
+        {
+            let mut file = options.open(&temporary_path).with_context(|| {
+                format!("无法创建 Relay 状态临时文件 {}", temporary_path.display())
+            })?;
+            file.write_all(&contents)?;
+            file.write_all(b"\n")?;
+            file.sync_all()?;
+        }
+        std::fs::rename(&temporary_path, path)
+            .with_context(|| format!("无法提交 Relay 状态文件 {}", path.display()))?;
+        Ok(())
+    };
+    if let Err(error) = write_and_commit() {
+        let _ = std::fs::remove_file(&temporary_path);
+        return Err(error);
+    }
     #[cfg(unix)]
     OpenOptions::new()
         .read(true)
@@ -5793,7 +5885,11 @@ fn in_flight_binding_is_active(state: &RelayState, request: &InFlightRequest) ->
             )
         })
         .is_some_and(|(_, binding)| {
-            binding.owner_id == request.owner_id && binding.binding_token == request.binding_token
+            binding.owner_id == request.owner_id
+                && constant_time_eq(
+                    binding.binding_token.as_bytes(),
+                    request.binding_token.as_bytes(),
+                )
         })
 }
 
@@ -5881,14 +5977,24 @@ fn end_session(state: &mut RelayState, session_id: SessionId, reason: &str) {
     }
 }
 
+fn option_secret_eq(expected: Option<&str>, supplied: Option<&str>) -> bool {
+    match (expected, supplied) {
+        (None, None) => true,
+        (Some(left), Some(right)) => constant_time_eq(left.as_bytes(), right.as_bytes()),
+        _ => false,
+    }
+}
+
 fn resume_token_matches(agent: &AgentRecord, supplied: Option<&String>) -> bool {
-    agent.resume_token.as_ref() == supplied
+    option_secret_eq(agent.resume_token.as_deref(), supplied.map(String::as_str))
         || agent
             .previous_resume_token
             .as_ref()
             .is_some_and(|previous| match previous {
                 PreviousResumeToken::Absent => supplied.is_none(),
-                PreviousResumeToken::Token(token) => Some(token) == supplied,
+                PreviousResumeToken::Token(token) => {
+                    option_secret_eq(Some(token.as_str()), supplied.map(String::as_str))
+                }
             })
 }
 
@@ -9628,5 +9734,679 @@ mod tests {
         assert_eq!(fallback.releases[0].version, "0.2.0-preview.99");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn admin_emergency_stop_cleans_desktop_tcp_approvals_in_flight_and_downgrades_bindings() {
+        use remoteops_protocol::{
+            desktop::{Action as DesktopAction, DesktopEvent},
+            tcp_forward::{TcpForwardFrame, TcpForwardPolicy, TcpForwardRule},
+        };
+
+        let relay = relay(Duration::minutes(10));
+        let agent_id = AgentInstanceId::new();
+        let (agent, mut agent_rx, session_id) = ready_agent(&relay, agent_id, None).await;
+        {
+            let mut state = relay.state.lock().await;
+            let record = state.agents.get_mut(&agent_id).expect("Agent 应存在");
+            record.hello.capabilities =
+                CapabilitySet::new([Capability::Cmd, Capability::TcpForward]);
+            record
+                .hello
+                .environment
+                .tools
+                .push(remoteops_domain::ToolProfile {
+                    name: "remoteops-desktop-v1".into(),
+                    available: true,
+                    version: None,
+                });
+            let mut context = remoteops_domain::TargetContext::default();
+            context
+                .capabilities
+                .push(remoteops_domain::TargetCapabilityStatus {
+                    capability: "tcp_forward_v2".into(),
+                    status: remoteops_domain::CapabilityAvailability::Available,
+                    reasons: Vec::new(),
+                });
+            record.hello.target_context = Some(context);
+        }
+        relay
+            .update_agent_permission_mode(
+                agent_id,
+                agent.connection_generation,
+                PermissionMode::FullAccess,
+            )
+            .await;
+
+        let (human_id, human_gen, mut human_rx) =
+            register_controller(&relay, ControllerKind::Human).await;
+        let (ai_id, ai_gen, mut ai_rx) = register_controller(&relay, ControllerKind::Ai).await;
+        for (controller_id, generation, mode) in [
+            (human_id, human_gen, PermissionMode::FullAccess),
+            (ai_id, ai_gen, PermissionMode::ControllerApproved),
+        ] {
+            let paired = relay
+                .pair_controller(
+                    controller_id,
+                    generation,
+                    PairRequest {
+                        expected_agent_id: None,
+                        connection_resume_token: None,
+                        expected_session_id: None,
+                        request_id: RequestId::new(),
+                        pairing_code: agent.welcome.pairing_code.clone(),
+                        permission_mode: mode,
+                    },
+                )
+                .await;
+            assert!(paired.error.is_none());
+        }
+
+        // 将 AI 通道升级为 FullAccess，并创建一条活跃 TCP 转发与一条实时桌面流。
+        let initial_control = {
+            let mut state = relay.state.lock().await;
+            refresh_control_state(&mut state, session_id).expect("AI 授权状态应存在")
+        };
+        let (ctrl_tx, mut ctrl_rx) = test_channel();
+        relay
+            .handle_controller_control_state(
+                ai_id,
+                ai_gen,
+                ControlStateRequest {
+                    request_id: RequestId::new(),
+                    session_id,
+                    expected: Some(initial_control),
+                    mode: Some(ControllerControlMode::FullAccess),
+                    source: Some(ControlSource::Mcp),
+                },
+                &ctrl_tx,
+            )
+            .await;
+        let full_control = match ctrl_rx.try_recv().expect("应返回授权结果") {
+            WireMessage::ControlStateResult(result) => result.state.expect("应成功开启完全控制"),
+            other => panic!("意外授权响应：{other:?}"),
+        };
+
+        relay
+            .update_tcp_policy(
+                "test",
+                0,
+                TcpForwardPolicy {
+                    rules: vec![TcpForwardRule {
+                        id: "diag-web".into(),
+                        host: "127.0.0.1".into(),
+                        port: 8080,
+                        agent_id: Some(agent_id),
+                        installation_id: None,
+                        purpose: "隔离急停测试".into(),
+                        expires_at: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("更新 TCP 策略应成功");
+
+        let ai_sender_handle = ai_sender(&relay, ai_id).await;
+        let forward_id = RequestId::new();
+        relay
+            .forward_controller_request(
+                ai_id,
+                ai_gen,
+                RemoteRequest {
+                    request_id: forward_id,
+                    session_id,
+                    source: EventSource::Ai,
+                    operation: RemoteOperation::CreateTcpForward {
+                        host: "127.0.0.1".into(),
+                        port: 8080,
+                        local_address: "127.0.0.1:18089".into(),
+                    },
+                    approval_id: None,
+                    payload_base64: None,
+                    control_proof: Some(remoteops_protocol::ControlProof {
+                        state: full_control.clone(),
+                        basis: ControlBasis::FullAccess,
+                    }),
+                },
+                &ai_sender_handle,
+            )
+            .await;
+
+        let human_sender_handle = human_sender(&relay, human_id).await;
+        relay
+            .desktop_controller(
+                human_id,
+                human_gen,
+                DesktopEvent {
+                    close_reason: None,
+                    session: session_id,
+                    stream: RequestId::new(),
+                    action: DesktopAction::Open,
+                },
+                &human_sender_handle,
+            )
+            .await;
+
+        // 注入待审批条目（含其他会话的隔离条目）和一条在途 AI 请求。
+        let target_approval_id = ApprovalId::new();
+        let other_approval_id = ApprovalId::new();
+        let stopped_request_id = RequestId::new();
+        {
+            let mut state = relay.state.lock().await;
+            assert!(state.desktops.contains_key(&session_id));
+            state.approvals.insert(
+                target_approval_id,
+                RelayApprovalRecord {
+                    session_id,
+                    owner_id: test_owner_id(),
+                    operation: RemoteOperation::DeleteFile {
+                        remote_path: "demo.txt".into(),
+                    },
+                    approval_id: target_approval_id,
+                    state: ApprovalState::Pending,
+                    expires_at: Utc::now() + Duration::minutes(5),
+                    controller_id: ai_id,
+                    controller_generation: ai_gen,
+                    controller_kind: ControllerKind::Ai,
+                },
+            );
+            state.approvals.insert(
+                other_approval_id,
+                RelayApprovalRecord {
+                    session_id: SessionId::new(),
+                    owner_id: test_owner_id(),
+                    operation: RemoteOperation::DeleteFile {
+                        remote_path: "other.txt".into(),
+                    },
+                    approval_id: other_approval_id,
+                    state: ApprovalState::Pending,
+                    expires_at: Utc::now() + Duration::minutes(5),
+                    controller_id: ai_id,
+                    controller_generation: ai_gen,
+                    controller_kind: ControllerKind::Ai,
+                },
+            );
+            state.in_flight.insert(
+                stopped_request_id,
+                InFlightRequest {
+                    context_query: None,
+                    binding_token: String::new(),
+                    control_state: Some(full_control),
+                    agent_id,
+                    session_id,
+                    controller_id: ai_id,
+                    owner_id: test_owner_id(),
+                    controller_generation: ai_gen,
+                    controller_kind: ControllerKind::Ai,
+                    source: EventSource::Ai,
+                    approval: ApprovalState::NotRequired,
+                    previous_takeover: None,
+                },
+            );
+        }
+
+        while agent_rx.try_recv().is_ok() {}
+        while human_rx.try_recv().is_ok() {}
+        while ai_rx.try_recv().is_ok() {}
+
+        let outcome = relay.admin_emergency_stop(session_id, "admin_test").await;
+        assert!(outcome.success && outcome.changed);
+
+        let drain = |rx: &mut mpsc::Receiver<WireMessage>| {
+            let mut out = Vec::new();
+            while let Ok(message) = rx.try_recv() {
+                out.push(message);
+            }
+            out
+        };
+        let agent_messages = drain(&mut agent_rx);
+        let human_messages = drain(&mut human_rx);
+        let ai_messages = drain(&mut ai_rx);
+
+        assert!(
+            agent_messages.iter().any(|message| matches!(
+                message,
+                WireMessage::Desktop(DesktopEvent {
+                    session,
+                    action: DesktopAction::Closed,
+                    ..
+                }) if *session == session_id
+            )),
+            "Agent 应收到实时桌面关闭通知"
+        );
+        assert!(
+            human_messages.iter().any(|message| matches!(
+                message,
+                WireMessage::Desktop(DesktopEvent {
+                    session,
+                    action: DesktopAction::Closed,
+                    ..
+                }) if *session == session_id
+            )),
+            "Human 控制端应收到实时桌面关闭通知"
+        );
+        assert!(
+            agent_messages.iter().any(|message| matches!(
+                message,
+                WireMessage::TcpForwardV2(TcpForwardFrame::Stop { forward_id: id, .. })
+                    if *id == forward_id
+            )),
+            "Agent 应收到 TCP 转发关闭帧"
+        );
+        assert!(
+            ai_messages.iter().any(|message| matches!(
+                message,
+                WireMessage::TcpForwardV2(TcpForwardFrame::Stop { forward_id: id, .. })
+                    if *id == forward_id
+            )),
+            "AI 控制端应收到 TCP 转发关闭帧"
+        );
+        assert!(
+            ai_messages.iter().any(|message| matches!(
+                message,
+                WireMessage::RemoteResponse(response)
+                    if response.request_id == stopped_request_id
+                        && response.session_id == session_id
+                        && response.error_code.as_deref() == Some("emergency_stopped")
+            )),
+            "被中断的在途请求必须向所属 Controller 返回 emergency_stopped 响应"
+        );
+        assert!(
+            agent_messages.iter().any(|message| matches!(
+                message,
+                WireMessage::ControllerBinding(binding)
+                    if binding.session_id == session_id
+                        && binding.permission_mode == PermissionMode::ReadOnly
+            )),
+            "Agent 应收到降级为 ReadOnly 的绑定广播"
+        );
+        assert!(
+            agent_messages.iter().any(|message| matches!(
+                message,
+                WireMessage::AuthorizedRemoteRequest(authorized)
+                    if authorized.request.operation == RemoteOperation::EmergencyStop
+                        && authorized.authorization.permission_mode == PermissionMode::ReadOnly
+            )),
+            "Agent 应收到 ReadOnly 权限下的 EmergencyStop 指令"
+        );
+        assert!(
+            ai_messages.iter().any(|message| matches!(
+                message,
+                WireMessage::ControlStateUpdated(state)
+                    if state.session_id == session_id
+                        && state.mode == ControllerControlMode::ReadOnly
+            )),
+            "AI 控制端应收到 ReadOnly 控制状态广播"
+        );
+        assert!(
+            human_messages.iter().any(|message| matches!(
+                message,
+                WireMessage::ConnectionUpdated(desc)
+                    if desc.session_id == session_id
+                        && desc.permission_mode == PermissionMode::ReadOnly
+            )),
+            "Human 控制端应收到降级后的连接更新"
+        );
+
+        {
+            let state = relay.state.lock().await;
+            assert!(!state.desktops.contains_key(&session_id));
+            assert!(!state.approvals.contains_key(&target_approval_id));
+            assert!(
+                state.approvals.contains_key(&other_approval_id),
+                "其他会话的审批记录不应被误删"
+            );
+            assert!(!state.in_flight.contains_key(&stopped_request_id));
+            let bindings = state
+                .session_bindings
+                .get(&session_id)
+                .expect("Session 绑定应存在");
+            assert_eq!(bindings.permission_mode(), PermissionMode::ReadOnly);
+            assert!(bindings.human_takeover);
+            assert_eq!(
+                bindings
+                    .ai
+                    .as_ref()
+                    .and_then(|binding| binding.control_state.as_ref())
+                    .map(|control| control.mode),
+                Some(ControllerControlMode::ReadOnly)
+            );
+        }
+
+        // 急停后原 AI 控制端立即发写操作必须被拒绝，不能透传到 Agent。
+        relay
+            .forward_controller_request(
+                ai_id,
+                ai_gen,
+                RemoteRequest {
+                    request_id: RequestId::new(),
+                    session_id,
+                    source: EventSource::Ai,
+                    operation: RemoteOperation::DeleteFile {
+                        remote_path: "should-not-delete.txt".into(),
+                    },
+                    approval_id: None,
+                    payload_base64: None,
+                    control_proof: None,
+                },
+                &ai_sender_handle,
+            )
+            .await;
+        assert!(matches!(
+            ai_rx.try_recv(),
+            Ok(WireMessage::Error { ref code, .. })
+                if code == "ai_write_suspended" || code == "policy_denied"
+        ));
+        assert!(
+            agent_rx.try_recv().is_err(),
+            "急停后被拒绝的写操作不得转发给 Agent"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn human_emergency_stop_clears_session_approvals_and_tcp_forwards() {
+        use remoteops_protocol::tcp_forward::{TcpForwardFrame, TcpForwardPolicy, TcpForwardRule};
+
+        let relay = relay(Duration::minutes(10));
+        let agent_id = AgentInstanceId::new();
+        let (agent, mut agent_rx, session_id) = ready_agent(&relay, agent_id, None).await;
+        {
+            let mut state = relay.state.lock().await;
+            let record = state.agents.get_mut(&agent_id).expect("Agent 应存在");
+            record.hello.capabilities =
+                CapabilitySet::new([Capability::Cmd, Capability::TcpForward]);
+            let mut context = remoteops_domain::TargetContext::default();
+            context
+                .capabilities
+                .push(remoteops_domain::TargetCapabilityStatus {
+                    capability: "tcp_forward_v2".into(),
+                    status: remoteops_domain::CapabilityAvailability::Available,
+                    reasons: Vec::new(),
+                });
+            record.hello.target_context = Some(context);
+        }
+        relay
+            .update_agent_permission_mode(
+                agent_id,
+                agent.connection_generation,
+                PermissionMode::FullAccess,
+            )
+            .await;
+        let (human_id, human_gen, _human_rx) =
+            register_controller(&relay, ControllerKind::Human).await;
+        let (ai_id, ai_gen, mut ai_rx) = register_controller(&relay, ControllerKind::Ai).await;
+        for (controller_id, generation, mode) in [
+            (human_id, human_gen, PermissionMode::FullAccess),
+            (ai_id, ai_gen, PermissionMode::ControllerApproved),
+        ] {
+            let paired = relay
+                .pair_controller(
+                    controller_id,
+                    generation,
+                    PairRequest {
+                        expected_agent_id: None,
+                        connection_resume_token: None,
+                        expected_session_id: None,
+                        request_id: RequestId::new(),
+                        pairing_code: agent.welcome.pairing_code.clone(),
+                        permission_mode: mode,
+                    },
+                )
+                .await;
+            assert!(paired.error.is_none());
+        }
+        let initial_control = {
+            let mut state = relay.state.lock().await;
+            refresh_control_state(&mut state, session_id).expect("AI 授权状态应存在")
+        };
+        let (ctrl_tx, mut ctrl_rx) = test_channel();
+        relay
+            .handle_controller_control_state(
+                ai_id,
+                ai_gen,
+                ControlStateRequest {
+                    request_id: RequestId::new(),
+                    session_id,
+                    expected: Some(initial_control),
+                    mode: Some(ControllerControlMode::FullAccess),
+                    source: Some(ControlSource::Mcp),
+                },
+                &ctrl_tx,
+            )
+            .await;
+        let full_control = match ctrl_rx.try_recv().expect("应返回授权结果") {
+            WireMessage::ControlStateResult(result) => result.state.expect("应成功开启完全控制"),
+            other => panic!("意外授权响应：{other:?}"),
+        };
+        relay
+            .update_tcp_policy(
+                "test",
+                0,
+                TcpForwardPolicy {
+                    rules: vec![TcpForwardRule {
+                        id: "human-stop-tcp".into(),
+                        host: "127.0.0.1".into(),
+                        port: 8081,
+                        agent_id: Some(agent_id),
+                        installation_id: None,
+                        purpose: "测试人工急停清理 TCP".into(),
+                        expires_at: None,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("更新 TCP 策略应成功");
+        let forward_id = RequestId::new();
+        let ai_sender_handle = ai_sender(&relay, ai_id).await;
+        relay
+            .forward_controller_request(
+                ai_id,
+                ai_gen,
+                RemoteRequest {
+                    request_id: forward_id,
+                    session_id,
+                    source: EventSource::Ai,
+                    operation: RemoteOperation::CreateTcpForward {
+                        host: "127.0.0.1".into(),
+                        port: 8081,
+                        local_address: "127.0.0.1:18090".into(),
+                    },
+                    approval_id: None,
+                    payload_base64: None,
+                    control_proof: Some(remoteops_protocol::ControlProof {
+                        state: full_control,
+                        basis: ControlBasis::FullAccess,
+                    }),
+                },
+                &ai_sender_handle,
+            )
+            .await;
+        let approval_id = ApprovalId::new();
+        relay.state.lock().await.approvals.insert(
+            approval_id,
+            RelayApprovalRecord {
+                session_id,
+                owner_id: test_owner_id(),
+                operation: RemoteOperation::DeleteFile {
+                    remote_path: "pending.txt".into(),
+                },
+                approval_id,
+                state: ApprovalState::Pending,
+                expires_at: Utc::now() + Duration::minutes(5),
+                controller_id: ai_id,
+                controller_generation: ai_gen,
+                controller_kind: ControllerKind::Ai,
+            },
+        );
+        while agent_rx.try_recv().is_ok() {}
+        while ai_rx.try_recv().is_ok() {}
+
+        let human_sender_handle = human_sender(&relay, human_id).await;
+        relay
+            .forward_controller_request(
+                human_id,
+                human_gen,
+                RemoteRequest {
+                    request_id: RequestId::new(),
+                    session_id,
+                    source: EventSource::Human,
+                    operation: RemoteOperation::EmergencyStop,
+                    approval_id: None,
+                    payload_base64: None,
+                    control_proof: None,
+                },
+                &human_sender_handle,
+            )
+            .await;
+
+        assert!(
+            !relay
+                .state
+                .lock()
+                .await
+                .approvals
+                .contains_key(&approval_id)
+        );
+        let mut saw_ai_stop = false;
+        while let Ok(message) = ai_rx.try_recv() {
+            if matches!(
+                message,
+                WireMessage::TcpForwardV2(TcpForwardFrame::Stop { forward_id: id, .. })
+                    if id == forward_id
+            ) {
+                saw_ai_stop = true;
+            }
+        }
+        assert!(saw_ai_stop, "人工急停应立即向 AI 发送 TCP 转发关闭帧");
+    }
+
+    #[tokio::test]
+    async fn update_agent_permission_mode_uses_global_revision_without_collision() {
+        let relay = relay(Duration::minutes(10));
+        let agent_id = AgentInstanceId::new();
+        let (agent, _agent_rx, session_id) = ready_agent(&relay, agent_id, None).await;
+        relay
+            .update_agent_permission_mode(
+                agent_id,
+                agent.connection_generation,
+                PermissionMode::ApprovalRequired,
+            )
+            .await;
+        let (ai_id, ai_gen, _ai_rx) = register_controller(&relay, ControllerKind::Ai).await;
+        let paired = relay
+            .pair_controller(
+                ai_id,
+                ai_gen,
+                PairRequest {
+                    expected_agent_id: None,
+                    connection_resume_token: None,
+                    expected_session_id: None,
+                    request_id: RequestId::new(),
+                    pairing_code: agent.welcome.pairing_code.clone(),
+                    permission_mode: PermissionMode::FullAccess,
+                },
+            )
+            .await;
+        assert!(paired.error.is_none());
+
+        let before = {
+            let mut state = relay.state.lock().await;
+            refresh_control_state(&mut state, session_id).expect("AI 授权状态应存在")
+        };
+        assert_eq!(before.mode, ControllerControlMode::ExternalApproval);
+
+        // 模拟其他会话消耗全局修订号；如果此处使用 saturating_add(1)，将与并发修订号碰撞或倒退。
+        let concurrent_revision = control::next_revision();
+        assert!(concurrent_revision > before.revision);
+
+        relay
+            .update_agent_permission_mode(
+                agent_id,
+                agent.connection_generation,
+                PermissionMode::FullAccess,
+            )
+            .await;
+
+        let after = {
+            let mut state = relay.state.lock().await;
+            refresh_control_state(&mut state, session_id).expect("AI 授权状态应存在")
+        };
+        assert_eq!(after.mode, ControllerControlMode::StepByStep);
+        assert!(
+            after.revision > concurrent_revision,
+            "update_agent_permission_mode 必须使用全局单调修订号，不得与并发修订号碰撞"
+        );
+    }
+
+    #[test]
+    fn save_persisted_state_removes_temp_file_when_rename_fails() {
+        let dir =
+            std::env::temp_dir().join(format!("remoteops-state-cleanup-test-{}", Uuid::new_v4()));
+        // 将目标路径预先建为非空目录，使跨平台 rename 必定失败。
+        let target_dir = dir.join("relay-state.json");
+        std::fs::create_dir_all(&target_dir).expect("创建占位目录");
+        std::fs::write(target_dir.join("keep"), b"x").expect("写入占位文件");
+
+        let state = RelayState::default();
+        assert!(save_persisted_state(&target_dir, &state).is_err());
+
+        let leftover_temps = std::fs::read_dir(&dir)
+            .expect("读取父目录")
+            .filter_map(Result::ok)
+            .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp-"))
+            .count();
+        assert_eq!(leftover_temps, 0, "保存失败时不得残留 .tmp-* 临时文件");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resume_token_matches_uses_constant_time_comparison() {
+        let agent_id = AgentInstanceId::new();
+        let mut agent = AgentRecord {
+            visual_context: visual_context::VisualContext::default(),
+            hello: hello(agent_id, None),
+            lease: PairingLease::new(
+                agent_id,
+                AccessCode::parse("123456789").unwrap(),
+                Utc::now(),
+                Duration::minutes(10),
+            ),
+            test_pairing: None,
+            resume_token: Some("current-secret-token-value".to_owned()),
+            previous_resume_token: Some(PreviousResumeToken::Token(
+                "previous-secret-token-value".to_owned(),
+            )),
+            pending_resume: None,
+            managed_target_id: None,
+            legacy_boot: false,
+            retired_boots: BTreeSet::new(),
+            connection_generation: 1,
+            ready: true,
+            session_id: SessionId::new(),
+            sender: None,
+            last_seen: Utc::now(),
+            persisted_lease_expires_at: Utc::now(),
+            ever_paired: false,
+            lease_expired: false,
+            permission_mode: PermissionMode::ApprovalRequired,
+        };
+
+        let current = "current-secret-token-value".to_owned();
+        let previous = "previous-secret-token-value".to_owned();
+        let wrong = "current-secret-token-valuX".to_owned();
+        let shorter = "current-secret".to_owned();
+
+        assert!(resume_token_matches(&agent, Some(&current)));
+        assert!(resume_token_matches(&agent, Some(&previous)));
+        assert!(!resume_token_matches(&agent, Some(&wrong)));
+        assert!(!resume_token_matches(&agent, Some(&shorter)));
+        assert!(!resume_token_matches(&agent, None));
+
+        agent.previous_resume_token = Some(PreviousResumeToken::Absent);
+        assert!(resume_token_matches(&agent, None));
     }
 }

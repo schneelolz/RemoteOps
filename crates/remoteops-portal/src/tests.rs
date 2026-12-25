@@ -72,7 +72,7 @@ fn issue(f: &Fixture, now: DateTime<Utc>) -> IssuedInvitation {
 }
 
 #[test]
-#[allow(clippy::manual_assert_eq)] // 比较失败时不得打印登记凭据。
+#[allow(unknown_lints, clippy::manual_assert_eq)] // 比较失败时不得打印登记凭据。
 fn delegated_enrollment_retries_only_its_own_unclaimed_asset() {
     let f = fixture();
     let principal = f.principal.principal.principal_id;

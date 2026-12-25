@@ -13,39 +13,95 @@ use sha2::{Digest, Sha256};
 
 /// 日志和审计输出使用的脱敏器。
 pub struct Redactor {
-    rules: Vec<Regex>,
+    rules: Vec<(Regex, &'static str)>,
 }
 
 impl Default for Redactor {
     fn default() -> Self {
         Self {
             rules: vec![
-                Regex::new(r#"(?i)(api[_-]?key|token|password|passwd|passphrase|cookie|session)\s*[:=]\s*("[^"]*"|'[^']*'|[^\s,;]+)"#)
+                // 完整 PEM 私钥块。
+                (
+                    Regex::new(
+                        r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                    )
                     .expect("内置脱敏正则必须有效"),
-                Regex::new(r"(?i)(authorization\s*:\s*bearer)\s+[A-Za-z0-9._~+/=-]+")
+                    "[REDACTED PRIVATE KEY]",
+                ),
+                // 截断 PEM 私钥：无 END 标记时脱敏到文本尾或下一空白段落。
+                (
+                    Regex::new(
+                        r"(?i)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[^\r\n]*(?:\r?\n[ \t]*[^\s][^\r\n]*)*",
+                    )
                     .expect("内置脱敏正则必须有效"),
-                Regex::new(r"(?i)\b(sk-[A-Za-z0-9_-]{12,})\b")
+                    "[REDACTED PRIVATE KEY]",
+                ),
+                // RemoteOps 专属凭据与设置码。
+                (
+                    Regex::new(
+                        r"\b(?:roc1|roh1|ropp1|rope1|ropr1)\.[A-Za-z0-9._~-]{12,}|\b(?:remoteops-setup-v1|remoteops-human-setup-v1)\.[A-Za-z0-9._~-]{12,}",
+                    )
                     .expect("内置脱敏正则必须有效"),
-                Regex::new(
-                    r#"(?i)(--?(?:password|passwd|passphrase|pw|token|api[_-]?key|secret)|/(?:password|token))(?:\s+|=)("[^"]*"|'[^']*'|[^\s,;]+)"#,
-                )
-                .expect("内置脱敏正则必须有效"),
-                Regex::new(r"(?i)(://[^:/\s]+:)([^@\s]+)(@)")
+                    "[REDACTED REMOTEOPS TOKEN]",
+                ),
+                // JWT。
+                (
+                    Regex::new(
+                        r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
+                    )
                     .expect("内置脱敏正则必须有效"),
-                Regex::new(
-                    r"(?is)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
-                )
-                .expect("内置脱敏正则必须有效"),
-                Regex::new(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")
+                    "[REDACTED JWT]",
+                ),
+                // URI 中的用户名密码或无用户名密码（如 redis://:secret@host:6379）。
+                (
+                    Regex::new(r"(?i)(://[^:/@\s]*:)([^/@\s]+)(@)")
+                        .expect("内置脱敏正则必须有效"),
+                    "$1[REDACTED]$3",
+                ),
+                // JSON 引号键值（覆盖 password/passwd/pwd/api_key/token/secret/client_secret/app_secret 等）。
+                (
+                    Regex::new(
+                        r#"(?i)(["'](?:(?:[a-z0-9_-]*)(?:api[_-]?key|token|password|passwd|passphrase|secret|private[_-]?key)|(?:[a-z0-9_-]*[_-])?pwd|cookie|session)["']\s*:\s*)(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,}\]]+)"#,
+                    )
                     .expect("内置脱敏正则必须有效"),
-                Regex::new(
-                    r"(?i)\b(AccountKey|SharedAccessSignature|ClientSecret|PrivateKey)\s*=\s*([^;\s]+)",
-                )
-                .expect("内置脱敏正则必须有效"),
-                Regex::new(
-                    r"\b(?:roc1|roh1|ropp1|rope1|ropr1)\.[A-Za-z0-9._~-]{12,}|\b(?:remoteops-setup-v1|remoteops-human-setup-v1)\.[A-Za-z0-9._~-]{12,}",
-                )
-                .expect("内置脱敏正则必须有效"),
+                    r#"$1"[REDACTED]""#,
+                ),
+                // 非 JSON 的 key=value / key: value 赋值形式。
+                (
+                    Regex::new(
+                        r#"(?i)\b((?:[a-z0-9_-]*[_-])?(?:api[_-]?key|token|password|passwd|passphrase|secret|pwd)|clientsecret|appsecret|cookie|session)\s*[:=]\s*("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#,
+                    )
+                    .expect("内置脱敏正则必须有效"),
+                    "$1=[REDACTED]",
+                ),
+                // 独立 Bearer 令牌（含 Authorization: Bearer 与单独出现的 Bearer <token>）。
+                (
+                    Regex::new(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/=-]+")
+                        .expect("内置脱敏正则必须有效"),
+                    "$1 [REDACTED]",
+                ),
+                // sk- 风格密钥。
+                (
+                    Regex::new(r"(?i)\b(sk-[A-Za-z0-9_-]{12,})\b")
+                        .expect("内置脱敏正则必须有效"),
+                    "[REDACTED]",
+                ),
+                // 命令行敏感参数（保留 -pwfile 等路径参数不被误伤）。
+                (
+                    Regex::new(
+                        r#"(?i)(--?(?:password|passwd|passphrase|pw|token|api[_-]?key|secret)|/(?:password|token))(?:\s+|=)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s,;]+)"#,
+                    )
+                    .expect("内置脱敏正则必须有效"),
+                    "$1 [REDACTED]",
+                ),
+                // 连接串中常见的敏感键值。
+                (
+                    Regex::new(
+                        r"(?i)\b(AccountKey|SharedAccessSignature|ClientSecret|PrivateKey)\s*=\s*([^;\s]+)",
+                    )
+                    .expect("内置脱敏正则必须有效"),
+                    "$1=[REDACTED]",
+                ),
             ],
         }
     }
@@ -56,31 +112,10 @@ impl Redactor {
     #[must_use]
     pub fn redact(&self, input: &str) -> String {
         let mut value = input.to_owned();
-        value = self.rules[0]
-            .replace_all(&value, "$1=[REDACTED]")
-            .into_owned();
-        value = self.rules[1]
-            .replace_all(&value, "$1 [REDACTED]")
-            .into_owned();
-        value = self.rules[2].replace_all(&value, "[REDACTED]").into_owned();
-        value = self.rules[3]
-            .replace_all(&value, "$1 [REDACTED]")
-            .into_owned();
-        value = self.rules[4]
-            .replace_all(&value, "$1[REDACTED]$3")
-            .into_owned();
-        value = self.rules[5]
-            .replace_all(&value, "[REDACTED PRIVATE KEY]")
-            .into_owned();
-        value = self.rules[6]
-            .replace_all(&value, "[REDACTED JWT]")
-            .into_owned();
-        value = self.rules[7]
-            .replace_all(&value, "$1=[REDACTED]")
-            .into_owned();
-        self.rules[8]
-            .replace_all(&value, "[REDACTED REMOTEOPS TOKEN]")
-            .into_owned()
+        for (pattern, replacement) in &self.rules {
+            value = pattern.replace_all(&value, *replacement).into_owned();
+        }
+        value
     }
 }
 
@@ -515,6 +550,65 @@ mod tests {
         }
         let file_argument = "plink.exe -pwfile C:/temporary/credential.pw host command";
         assert_eq!(redactor.redact(file_argument), file_argument);
+    }
+
+    #[test]
+    fn redacts_json_secrets_kv_secrets_standalone_bearer_redis_uri_and_truncated_keys() {
+        let redactor = Redactor::default();
+        let json_payload = r#"{"password": "json-pw-1", "api_key": "json-ak-2", "token": "json-tk-3", "secret": "json-sec-4", "client_secret": "json-cs-5", "app_secret": "json-as-6", "passwd": "json-pd-7", "pwd": "json-pwd-8", "session_id": "keep-session-id"}"#;
+        let redacted_json = redactor.redact(json_payload);
+        for leaked in [
+            "json-pw-1",
+            "json-ak-2",
+            "json-tk-3",
+            "json-sec-4",
+            "json-cs-5",
+            "json-as-6",
+            "json-pd-7",
+            "json-pwd-8",
+        ] {
+            assert!(!redacted_json.contains(leaked), "JSON 值未脱敏：{leaked}");
+        }
+        assert!(redacted_json.contains("keep-session-id"));
+
+        let kv_payload = "secret=kv-sec-1 CLIENT_SECRET=kv-cs-2 app_secret='kv as 3' PWD=kv-pwd-4 Bearer standalone-bearer-5";
+        let redacted_kv = redactor.redact(kv_payload);
+        for leaked in [
+            "kv-sec-1",
+            "kv-cs-2",
+            "kv as 3",
+            "kv-pwd-4",
+            "standalone-bearer-5",
+        ] {
+            assert!(
+                !redacted_kv.contains(leaked),
+                "键值或 Bearer 未脱敏：{leaked}"
+            );
+        }
+        assert!(redacted_kv.contains("Bearer [REDACTED]"));
+
+        let uri_payload = "redis://:redis-pass-only@192.0.2.10:6379/0 postgres://admin:pg-pass@192.0.2.11:5432/db http://192.0.2.12:8080/users/alice@example.test";
+        let redacted_uri = redactor.redact(uri_payload);
+        assert!(!redacted_uri.contains("redis-pass-only"));
+        assert!(!redacted_uri.contains("pg-pass"));
+        assert!(redacted_uri.contains("redis://:[REDACTED]@192.0.2.10:6379/0"));
+        assert!(redacted_uri.contains("postgres://admin:[REDACTED]@192.0.2.11:5432/db"));
+        assert!(redacted_uri.contains("http://192.0.2.12:8080/users/alice@example.test"));
+
+        let truncated_to_eof =
+            "prefix -----BEGIN RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEAsecretline1\nsecretline2";
+        let redacted_eof = redactor.redact(truncated_to_eof);
+        assert!(!redacted_eof.contains("MIIEowIBAAKCAQEAsecretline1"));
+        assert!(!redacted_eof.contains("secretline2"));
+        assert!(redacted_eof.contains("[REDACTED PRIVATE KEY]"));
+
+        let truncated_before_paragraph =
+            "before\n-----BEGIN PRIVATE KEY-----\npart1secret\npart2secret\n\nafter-safe-paragraph";
+        let redacted_para = redactor.redact(truncated_before_paragraph);
+        assert!(!redacted_para.contains("part1secret"));
+        assert!(!redacted_para.contains("part2secret"));
+        assert!(redacted_para.contains("[REDACTED PRIVATE KEY]"));
+        assert!(redacted_para.contains("after-safe-paragraph"));
     }
 
     #[test]

@@ -153,6 +153,30 @@ impl Manager {
         }
     }
 
+    pub(super) async fn stop_all(&self) {
+        let tasks = {
+            let mut forwards = self
+                .forwards
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut handles = Vec::new();
+            for (id, forward) in std::mem::take(&mut *forwards) {
+                for stream in forward.streams.into_values() {
+                    stream.task.abort();
+                    handles.push(stream.task);
+                }
+                let _ = self.sender.send(WireMessage::TcpForwardV2(Frame::Stop {
+                    forward_id: id,
+                    reason: "Agent 已紧急停止全部 TCP 转发".into(),
+                }));
+            }
+            handles
+        };
+        for handle in tasks {
+            let _ = handle.await;
+        }
+    }
+
     fn close_locked(
         &self,
         forwards: &mut BTreeMap<RequestId, Forward>,
@@ -372,4 +396,99 @@ async fn connect_target(
         }
     }
     Err("Agent 无法连接已批准的 TCP 目标".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use remoteops_domain::{ApprovalState, ControllerOwnerId, EventSource, SessionId};
+    use remoteops_protocol::{ControllerKind, RelayAuthorization, RemoteRequest};
+
+    #[tokio::test]
+    async fn stop_all_closes_all_forwards_and_emits_stop_frames() {
+        struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+        impl Drop for DropFlag {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        let (wire_tx, mut wire_rx) = mpsc::unbounded_channel();
+        let (frame_tx, _frame_rx) = mpsc::channel(16);
+        let agent_id = AgentInstanceId::new();
+        let manager = Manager::new(wire_tx, frame_tx, agent_id, true);
+
+        let forward_id = RequestId::new();
+        let session_id = SessionId::new();
+        let authorized = AuthorizedRemoteRequest {
+            request: RemoteRequest {
+                request_id: forward_id,
+                session_id,
+                source: EventSource::Human,
+                operation: RemoteOperation::CreateTcpForward {
+                    host: "127.0.0.1".into(),
+                    port: 9001,
+                    local_address: "127.0.0.1:0".into(),
+                },
+                approval_id: None,
+                payload_base64: None,
+                control_proof: None,
+            },
+            authorization: RelayAuthorization {
+                controller_instance_id: ControllerInstanceId::new(),
+                owner_id: ControllerOwnerId::new(),
+                controller_kind: ControllerKind::Human,
+                permission_mode: PermissionMode::FullAccess,
+                binding_token: "test-token".into(),
+                approval: ApprovalState::NotRequired,
+            },
+        };
+        let rule = TcpForwardRule {
+            id: "rule-1".into(),
+            host: "127.0.0.1".into(),
+            port: 9001,
+            agent_id: Some(agent_id),
+            installation_id: None,
+            purpose: "unit-test".into(),
+            expires_at: None,
+        };
+        manager.register(authorized, vec![rule]).unwrap();
+
+        let (stream_in, _stream_rx) = mpsc::channel(4);
+        let conn_id = RequestId::new();
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let cancelled_flag = cancelled.clone();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_notify = started.clone();
+        let task = tokio::spawn(async move {
+            let _guard = DropFlag(cancelled_flag);
+            started_notify.notify_one();
+            std::future::pending::<()>().await;
+        });
+        started.notified().await;
+        manager
+            .forwards
+            .lock()
+            .unwrap()
+            .get_mut(&forward_id)
+            .unwrap()
+            .streams
+            .insert(
+                conn_id,
+                Stream {
+                    input: stream_in,
+                    task,
+                },
+            );
+
+        manager.stop_all().await;
+
+        assert!(manager.forwards.lock().unwrap().is_empty());
+        assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+        let wire = wire_rx.try_recv().expect("stop_all 应发送 Frame::Stop");
+        assert!(matches!(
+            wire,
+            WireMessage::TcpForwardV2(Frame::Stop { forward_id: id, .. }) if id == forward_id
+        ));
+    }
 }

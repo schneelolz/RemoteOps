@@ -18,7 +18,7 @@ use std::{
 
 use base64::Engine as _;
 use chrono::Utc;
-use remoteops_audit::{JsonlAuditStore, sha256_bytes};
+use remoteops_audit::{JsonlAuditStore, Redactor, sha256_bytes};
 use remoteops_domain::{
     AccessCode, ApprovalId, ApprovalState, AuditEvent, ConnectionDescriptor, ConnectionState,
     ControllerOwnerId, DomainError, EventPayload, EventSource, PermissionMode, RemoteEvent,
@@ -1876,7 +1876,8 @@ where
         }
         WireMessage::Error { code, message, .. } => Err(ApplicationError::Remote { code, message }),
         other => Err(ApplicationError::Transport(format!(
-            "Relay 返回意外欢迎消息：{other:?}"
+            "Relay 返回意外欢迎消息：{}",
+            Redactor::default().redact(&format!("{other:?}"))
         ))),
     }
 }
@@ -2614,6 +2615,96 @@ fn audit_operation(operation: &RemoteOperation) -> String {
         } => format!(
             "call_resource_tool instance_id={instance_id} tool_name={tool_name} arguments_sha256={}",
             sha256_bytes(arguments.to_string().as_bytes())
+        ),
+        RemoteOperation::QueryHostCapability {
+            instance_id,
+            capability_id,
+            version,
+            arguments,
+        } => format!(
+            "query_host_capability instance_id={instance_id} capability_id={capability_id} version={version} arguments_sha256={}",
+            sha256_bytes(arguments.to_string().as_bytes())
+        ),
+        RemoteOperation::VisualTypeText { target, text } => {
+            let target_summary = match target {
+                remoteops_domain::VisualTarget::Control {
+                    window_fingerprint,
+                    target_fingerprint,
+                    control_type,
+                    ..
+                } => format!(
+                    "control window={window_fingerprint} target={target_fingerprint} control_type={control_type:?}"
+                ),
+                remoteops_domain::VisualTarget::Coordinate {
+                    window_fingerprint,
+                    display_id,
+                    x,
+                    y,
+                    ..
+                } => format!(
+                    "coordinate window={window_fingerprint} display={display_id} x={x} y={y}"
+                ),
+            };
+            format!(
+                "visual_type_text {target_summary} text_bytes={} text_sha256={}",
+                text.len(),
+                sha256_bytes(text.as_bytes())
+            )
+        }
+        RemoteOperation::UploadFile {
+            remote_path,
+            size,
+            sha256,
+            overwrite,
+        } => format!(
+            "upload_file path_sha256={} size={size} sha256={sha256} overwrite={overwrite}",
+            sha256_bytes(remote_path.as_bytes())
+        ),
+        RemoteOperation::BeginUploadFile {
+            transfer_id,
+            remote_path,
+            size,
+            sha256,
+            overwrite,
+        } => format!(
+            "begin_upload_file transfer_id={transfer_id} path_sha256={} size={size} sha256={sha256} overwrite={overwrite}",
+            sha256_bytes(remote_path.as_bytes())
+        ),
+        RemoteOperation::UploadFileChunk {
+            transfer_id,
+            offset,
+            size,
+            sha256,
+        } => format!(
+            "upload_file_chunk transfer_id={transfer_id} offset={offset} size={size} sha256={sha256}"
+        ),
+        RemoteOperation::CompleteUploadFile { transfer_id } => {
+            format!("complete_upload_file transfer_id={transfer_id}")
+        }
+        RemoteOperation::AbortUploadFile { transfer_id } => {
+            format!("abort_upload_file transfer_id={transfer_id}")
+        }
+        RemoteOperation::DownloadFile {
+            remote_path,
+            overwrite_local,
+        } => format!(
+            "download_file path_sha256={} overwrite_local={overwrite_local}",
+            sha256_bytes(remote_path.as_bytes())
+        ),
+        RemoteOperation::AuthorizeDownloadFile {
+            remote_path,
+            overwrite_local,
+        } => format!(
+            "authorize_download_file path_sha256={} overwrite_local={overwrite_local}",
+            sha256_bytes(remote_path.as_bytes())
+        ),
+        RemoteOperation::DownloadFileChunk {
+            remote_path,
+            offset,
+            max_bytes,
+        } => format!(
+            "download_file_chunk path_sha256={} offset={offset} max_bytes={max_bytes}",
+            sha256_bytes(remote_path.as_bytes())
         ),
         RemoteOperation::GetTargetContext => "get_target_context".to_owned(),
         RemoteOperation::RunCommand {
@@ -5098,6 +5189,129 @@ mod tests {
             .await;
 
         assert!(matches!(result, Err(ApplicationError::PolicyDenied(_))));
+    }
+
+    #[test]
+    fn audit_operation_redacts_visual_text_host_query_arguments_and_transfer_paths() {
+        let secret_text = "typed-secret-passphrase-123";
+        let visual = RemoteOperation::VisualTypeText {
+            target: remoteops_domain::VisualTarget::Control {
+                window_fingerprint: "win-fp".to_owned(),
+                automation_id: Some("input-id".to_owned()),
+                name: Some("visible-control-name-secret".to_owned()),
+                control_type: Some("Edit".to_owned()),
+                target_fingerprint: "ctrl-fp".to_owned(),
+            },
+            text: secret_text.to_owned(),
+        };
+        let visual_audit = audit_operation(&visual);
+        assert!(!visual_audit.contains(secret_text));
+        assert!(!visual_audit.contains("visible-control-name-secret"));
+        assert!(visual_audit.contains(&format!("text_bytes={}", secret_text.len())));
+        assert!(visual_audit.contains(&format!(
+            "text_sha256={}",
+            sha256_bytes(secret_text.as_bytes())
+        )));
+
+        let host_query = RemoteOperation::QueryHostCapability {
+            instance_id: "inst-1".to_owned(),
+            capability_id: "cap.query".to_owned(),
+            version: "1.0.0".to_owned(),
+            arguments: serde_json::json!({"filter": "sensitive-customer-secret"}),
+        };
+        let host_query_audit = audit_operation(&host_query);
+        assert!(!host_query_audit.contains("sensitive-customer-secret"));
+        assert!(host_query_audit.contains("arguments_sha256="));
+
+        let secret_path = "C:/confidential/payroll-2026-secret.xlsx";
+        let transfer_id = remoteops_domain::FileTransferId::new();
+        for op in [
+            RemoteOperation::UploadFile {
+                remote_path: secret_path.to_owned(),
+                size: 128,
+                sha256: "a".repeat(64),
+                overwrite: true,
+            },
+            RemoteOperation::BeginUploadFile {
+                transfer_id,
+                remote_path: secret_path.to_owned(),
+                size: 128,
+                sha256: "a".repeat(64),
+                overwrite: false,
+            },
+            RemoteOperation::DownloadFile {
+                remote_path: secret_path.to_owned(),
+                overwrite_local: false,
+            },
+            RemoteOperation::AuthorizeDownloadFile {
+                remote_path: secret_path.to_owned(),
+                overwrite_local: true,
+            },
+            RemoteOperation::DownloadFileChunk {
+                remote_path: secret_path.to_owned(),
+                offset: 0,
+                max_bytes: 1024,
+            },
+        ] {
+            let audit = audit_operation(&op);
+            assert!(
+                !audit.contains(secret_path),
+                "审计不应包含明文路径：{audit}"
+            );
+            assert!(
+                audit.contains(&format!(
+                    "path_sha256={}",
+                    sha256_bytes(secret_path.as_bytes())
+                )),
+                "审计应包含路径哈希：{audit}"
+            );
+        }
+
+        for chunk_op in [
+            RemoteOperation::UploadFileChunk {
+                transfer_id,
+                offset: 64,
+                size: 64,
+                sha256: "b".repeat(64),
+            },
+            RemoteOperation::CompleteUploadFile { transfer_id },
+            RemoteOperation::AbortUploadFile { transfer_id },
+        ] {
+            let audit = audit_operation(&chunk_op);
+            assert!(audit.contains(&transfer_id.to_string()));
+            assert!(
+                !audit.starts_with('{'),
+                "分块传输审计不应退回明文 JSON：{audit}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unexpected_welcome_message_error_is_redacted() {
+        let inner = transport_test_inner();
+        let (mut client_stream, mut peer_stream) = duplex(4096);
+        let peer_task = tokio::spawn(async move {
+            let _hello: WireMessage = read_frame(&mut peer_stream).await.expect("应读取 Hello");
+            write_frame(
+                &mut peer_stream,
+                &WireMessage::ConnectionRemoved {
+                    session_id: SessionId::new(),
+                    reason: "password=super-secret-pw Bearer secret-bearer-token".to_owned(),
+                },
+            )
+            .await
+            .expect("应写入意外消息");
+        });
+
+        let error = exchange_controller_hello(&inner, &mut client_stream)
+            .await
+            .expect_err("意外欢迎消息应返回错误");
+        peer_task.await.expect("对端任务应完成");
+
+        let rendered = error.to_string();
+        assert!(!rendered.contains("super-secret-pw"));
+        assert!(!rendered.contains("secret-bearer-token"));
+        assert!(rendered.contains("[REDACTED]"));
     }
 }
 

@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 宿主与后台共享的界面语言状态；连接重试与运行中切换均保留当前选择。
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AgentUiLanguage {
     // 语言独立于图形探测缓存，避免后续探测恢复旧值。
     selected: Arc<Mutex<Option<remoteops_domain::TargetUiLanguage>>>,
@@ -36,6 +36,12 @@ impl AgentUiLanguage {
             .selected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 当前界面是否选择英文。
+    #[must_use]
+    pub(crate) fn is_english(&self) -> bool {
+        self.get() == Some(remoteops_domain::TargetUiLanguage::EnUs)
     }
 }
 
@@ -189,6 +195,14 @@ impl Default for RuntimeBoundary {
     }
 }
 impl RuntimeBoundary {
+    pub(crate) fn ui_language(&self) -> AgentUiLanguage {
+        self.ui_language.clone()
+    }
+
+    pub(crate) fn is_english(&self) -> bool {
+        self.ui_language.is_english()
+    }
+
     fn latest_context(&self) -> TargetContext {
         let mut context = self
             .visual_state
@@ -875,15 +889,16 @@ impl VisualProvider for DeferredVisualProvider {
             .await
     }
     async fn stop(&self, session_id: SessionId) -> Result<(), VisualProviderError> {
+        let stop_result = if let Some(provider) = self.provider.get() {
+            Some(provider.stop(session_id).await)
+        } else {
+            None
+        };
         self.check(&RemoteOperation::VisualStop)?;
         if let Some(reason) = self.boundary.hard_visual_reason() {
             return Err(VisualProviderError::Rejected(reason.to_owned()));
         }
-        if let Some(provider) = self.provider.get() {
-            provider.stop(session_id).await
-        } else {
-            Ok(())
-        }
+        stop_result.unwrap_or(Ok(()))
     }
 }
 
