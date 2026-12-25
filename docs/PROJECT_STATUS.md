@@ -1,83 +1,73 @@
 # 项目状态
 
-更新时间：2026-09-29
+更新时间：2026-12-25
 
 ## 当前基线
 
 - 项目：RemoteOps
-- 当前源码版本：Agent `0.2.0-preview.26`，GUI `0.2.0-preview.27`，Relay `0.2.0-preview.6`，MCP `0.2.0-preview.12`
-- 首个计划公开版本：`0.2.0-preview.7`
-- 当前协议版本：`v16`
-- 发布阶段：GitHub Technical Preview 准备中，尚未创建首个 GitHub Release
-- 现场端：Windows x64 Agent
-- Relay：Linux x64 + Docker
-- Codex MCP：Windows x64、Apple Silicon macOS
+- 已有公开预发布：GitHub Release `v0.2.0-preview.7`；当前处于最新公开 Release 准备阶段
+- 协议版本：主线线协议 `v20`，Relay 兼容 `v17..=22`（`v17` 旧自动签码兼容、`v20` 主线能力、`v21` 专用测试控制码扩展、`v22` RemoteOpsBridge 扩展）
+- 现场端：Windows x64 Agent（CLI / GUI / Windows Service / 原生 Win32 宿主）、Ubuntu 24.04 x86_64 Linux Headless Agent（systemd）、独立进程 `RemoteOpsBridge`
+- Relay 与管理台：Linux x64 + Docker（`remoteops-relay` 与独立 Vue 3 `relay-admin` 容器）
+- 工程师控制端：Windows x64 / Apple Silicon macOS Codex MCP、Windows Controller CLI / GUI、Windows 人工运维端 `RemoteOps.Desktop`
 
-公开版本以实际 GitHub Release 为准；上述源码候选版本不代表已部署或已公开发布。迁移前 `4.x` 属于内部开发历史。v14 引入 SSH 密码控制端安全输入及 HPKE 单次载荷；v16 引入 Relay 权威控制状态、现场授权和默认控制模式。Agent、Relay、Controller 必须使用同一协议版本。
+### 当前源码组件版本
 
-## 已完成
+| 组件 | 当前源码版本 | 说明 |
+| --- | --- | --- |
+| `remoteops-agent` | `0.2.0-preview.45` | 现场 Agent 核心与 CLI |
+| `remoteops-controller-mcp` | `0.2.0-preview.41` | 本地 STDIO MCP Server（58 项工具） |
+| `remoteops-relay` | `0.2.0-preview.38` | TLS 中继、权限权威与管理 API |
+| `remoteops-agent-gui` | `0.2.0-preview.37` | Windows 现场被控端 GUI |
+| `remoteops-agent-service` | `0.2.0-preview.18` | Windows / Linux 无界面服务宿主 |
+| `remoteops-controller-gui` | `0.2.0-preview.11` | 控制端桌面 GUI |
+| `remoteops-controller-cli` | `0.2.0-preview.8` | 控制端 CLI |
+| `remoteops-protocol` | `0.2.0-preview.10` | 线协议 `v20`（兼容 `v17..=22`） |
+| `relay-admin` | `0.1.11` | Vue 3 中英双语独立管理台前端 |
+| `remoteops` Skill | `0.1.12` | 独立版本与发布体系（唯一源码 `deploy/skills/remoteops`） |
+| `RemoteOps.Desktop` | `0.1.0-preview.22` | Windows 人工协同远程桌面运维端 |
+| `remoteops-agent-native-prototype` | `0.5.5` | Windows 原生 Win32 宿主 |
 
-- Rust Workspace 已按核心类库与表现层壳子组织：`crates`、`apps`、`tests`、`deploy`、`scripts` 和 `docs`。
-- Agent、Relay、Controller CLI/GUI、MCP 和串口 Demo 的主要闭环已经实现。
-- Agent 主动出站连接 Relay，不要求现场开放公网入站端口。
-- Agent 首次连接不需要入网码或部署级注册 Token；GUI 普通流程只填写 Relay 地址并显示九位控制码。
-- Agent 上报脱敏 Windows 环境画像，包括系统、版本、架构、Shell、PowerShell、SSH 和能力集合。
-- Relay 按会话与双方连接代次保存有效控制状态并同步 Agent/MCP；默认逐项确认。MCP 授权空闲一小时到期、成功操作续期；现场授权到连接结束或撤销失效。完整规则见[控制权限说明](control-permissions.md)。
-- Relay/Agent 使用 `ControllerApproved` 区分 MCP 已完成人机确认与 Agent 本地 `FullAccess`，Human Controller 不能申请该模式；底层身份、会话、能力、路径和结构化操作校验继续生效。
-- Human 与 AI 使用同一 `ControllerOwnerId` 协作，同一个 Agent Session 不允许两个独立 Owner 同时控制。
-- MCP、CLI 和 GUI 复用共享应用服务，协议消息、会话绑定、权限、审批和审计不在壳子中重复实现。
-- 公网 CA、显式 CA PEM 和人工核对的 TLS 指纹信任路径已经形成；GUI 可首次确认未知自签名证书，无界面宿主继续要求预置 CA 或指纹。
-- 中文/英文 GUI 和安全的外部语言包覆盖机制已经形成。
-- Windows Agent GUI 已改用 WGPU/DirectX 12，解决多台 Windows Server、RDP、云主机和虚拟机只有 OpenGL 1.1 时无法启动的问题。
-- Windows MCP 使用无控制台窗口发布；Agent 的一次性和持久 Shell 调用已增加无黑框回归测试。
-- CMD、Windows PowerShell 5.1 和 PowerShell 7 已统一处理 UTF-8 中文输出；PowerShell 7 输出会移除 ANSI 控制序列，持久 Shell 支持 `close_shell`，显式 `exit` 会正常清理而不误报失败。
-- MCP 与 CLI 使用 1 MiB 分块上传和下载，单文件上限为 16 GiB；超过 1 GiB 时必须在读取、哈希和发送前单独确认。上传和本地下载覆盖使用同目录临时文件、分块与完整 SHA-256 校验和可恢复原子提交，失败时保留原文件。
-- Relay 分别保存 Human 与 AI 权限，Human 配对不再覆盖 AI 的 `ControllerApproved`；人工接管期间 AI 临时只读，释放后恢复。Agent GUI、Controller GUI、CLI 和 MCP 使用或显示同一有效权限来源。
-- MCP 与随包 `remoteops` skill 支持自然语言路由，RemoteOps 控制码会优先进入配对和受控远程诊断流程。
-- Agent GUI 支持“控制权限”及默认模式设置。默认 `default_full_control=false`；保存默认完全控制后每个新绑定重新授权；现场手动撤销抑制本次运行后续自动授权。SSH 凭据仍只由控制端安全窗口输入，Agent 不建立密码仓库。当前运行页固定内容区为 `500 × 375`，状态文字保持 14 逻辑像素并显示授权来源。
-- Apple Silicon macOS MCP 已加入源码适配、Keychain Token、标准 macOS 数据目录、安装/检测/卸载脚本和 GitHub Actions 构建链路。
-- Relay 恢复后，Agent 可使用有效状态和恢复令牌重新认证；同一 MCP 进程会重试已知配对。审批和在途写操作不会自动重放。
-- 本地 MCP 编译和单元测试已通过；Windows、Linux 和 macOS 的完整首发产物仍需由干净 CI 生成并复核。
-- GitHub Release 工程门禁已加入精确标签/Cargo 版本校验、Rust 1.95 MSRV 检查、固定 Action 提交、prerelease 标记、许可证与依赖清单、最终资产白名单和 SHA-256 复算。
+公开版本以实际 GitHub Release 为准；上述源码版本反映当前仓库最新基线，不自动等同于已创建的公开 Release 或已部署环境。迁移前 `4.x` 属于早期内部开发历史。
+
+## 已落地能力
+
+- **架构与安全底座**：Rust Workspace 按核心类库与表现层壳子组织（`crates`、`apps`、`tests`、`deploy`、`scripts`、`docs`）；Agent 仅主动出站连接 Relay，不监听客户公网入站端口；同一 Agent Session 只允许单个 `ControllerOwnerId`，Human 与 AI 作为同 Owner 的不同角色协同。
+- **TLS 信任与身份恢复**：支持公网系统可信根、显式 CA PEM 和人工核对固定 SHA-256 指纹；Relay 恢复后 Agent 使用恢复令牌续租并保持同次运行控制码，在途写操作与审批不自动重放。
+- **权威权限状态与控制模式**：Relay 按会话与双方连接代次保存有效控制状态，默认逐项确认；支持 MCP 授权（空闲一小时滑动到期）、现场临时授权和默认完全控制偏好（手动撤销抑制本次运行后续自动授权）；底层 `ControllerApproved`、策略分类、路径边界与审计校验持续生效。
+- **MCP 一次性设置码接入与 58 项工具**：管理台签发默认 24 小时一次性安装码/设置文件，安装器兑换独立客户端凭据并存入 Windows Credential Manager 或 macOS Keychain，支持独立改名与撤销；MCP 提供 58 项结构化工具，覆盖连接配对、Shell、文件、进程/服务/电源、SSH、串口、TCP 转发、视觉观察、工具中心与桥接业务查询。
+- **独立 Skill 发布体系**：`remoteops` Skill（`0.1.12`）以 `deploy/skills/remoteops` 为唯一源码，独立版本、独立安装/升级/卸载与摘要校验；MCP 安装与升级不覆盖或删除独立 Skill。
+- **Ubuntu 24.04 x86_64 Linux Headless Agent**：提供原生构建脚本、systemd 服务部署模板及端到端验收链路，支持无界面常驻与受控远程运维。
+- **Vue 3 中英双语 Relay Admin 管理台**：独立容器镜像 `remoteops-relay-admin`（`0.1.11`）与 Relay 后端前后端分离，提供会话概览、MCP 接入管理、门户主体/资产管理、工具中心、全局指引、客户端公告和 TCP 转发策略管理，支持中英双语切换。
+- **中继工具中心与使用统计/反馈**：集中 SQLite 目录与分块包托管（默认关闭、独立 `tool_management` 授权），支持通用 CLI、STDIO MCP 和显式浏览器适配，记录使用统计与工具问题反馈（`report_tool_issue`）。
+- **全局指引与客户端版本公告**：管理员可在 Relay 后台维护全局操作指引与客户端版本公告，随已认证连接下发至 MCP/控制端。
+- **受控固定白名单 TCP 转发 v2**：仅允许管理员策略白名单内的明确目标主机/网段与端口，支持连接数预算、流量背压、状态查询（`list_tcp_forwards`）和独立关闭（`close_tcp_forward`），拒绝回环与元数据网段逃逸。
+- **Shell、文件与 SSH 能力**：统一处理 CMD / Windows PowerShell 5.1 / PowerShell 7 中文 UTF-8 与无控制台黑框；支持 1 MiB 分块、16 GiB 单文件上限、超过 1 GiB 提前确认与可恢复原子提交的文件传输；Windows 密码 SSH 随包集成已核验摘要的 Plink 0.83 与命名管道凭据传递，密码仅由控制端本机安全窗口输入并经 HPKE 端到端加密。
+- **串口批量执行与脱敏**：支持串口枚举、打开、只读查询、结构化批量执行（`run_serial_batch`）、分页处理、写入审批与输出脱敏。
+- **人工协同远程桌面通道**：Windows 人工运维端 `RemoteOps.Desktop`（`0.1.0-preview.22`）通过现场控制码配对，默认观察模式、工具栏显式切控；自动模式优先局域网直连，直连不可用时经 MiniRTC/TURN 中继，UDP 中断可在同一窗口回退 TCP；人工观察/控制与 AI 通道保持明确权限隔离。
+- **Windows UIA / 视觉观察与单次浏览器凭据填充**：提供 `desktop_capabilities`、`observe_window`、`wait_for_visual_state`、`invoke_control`、`type_text`、`stop_visual_session` 等受控桌面能力与交互桌面/会话安全门禁，并支持 `fill_browser_password` 单次浏览器凭据安全填充（凭据不进入对话与日志）。
+- **公共底座、薄产品与 RemoteOpsBridge**：提供 `remoteops-product` / `remoteops-build` 公共底座接口、门户受管接入 API v1 以及独立进程 `RemoteOpsBridge`（协议 `v22`）。
+- **工程与发布门禁**：GitHub Actions 覆盖 Rust 格式化、严格 Clippy、跨平台构建、Markdown 零断链检查、Gitleaks 秘密扫描、许可证/依赖清单生成与 SHA-256 资产复算。
 
 ## 当前不包含
 
-- 屏幕采集、画面编码、鼠标键盘远程控制和多显示器。
-- macOS/Linux 被控端 Agent。
+- macOS 被控端 Agent。
+- 非 Ubuntu Linux 发行版官方包（以及 Linux ARM64 官方包）。
 - Intel Mac 或 Universal Binary MCP。
-- 维护者运营的共享 Relay。
-- 任意端口转发、SOCKS、反向隧道和网段扫描。
-- 跨 MCP/Codex 进程重启的已配对目标持久化。
+- 维护者运营的公共托管 Relay。
+- 无约束任意代理、SOCKS、反向隧道或网段扫描。
+- 多租户商业 SaaS 控制面。
+- 跨 MCP / Codex 进程重启的已配对目标自动持久化。
 
-## 公开发布前门禁
+## 下一次公开发布前门禁
 
-1. 在独立 Git 历史上完成秘密扫描，并复核 GitHub Actions、依赖和许可证。
-2. 在干净提交和 GitHub Actions 中生成 Windows、Linux Relay、Windows MCP 和 Apple Silicon macOS MCP 产物。
-3. 在真实 Apple Silicon Mac 验证安装、Keychain、Codex `/mcp`、自然语言路由和 Windows Agent 只读诊断。
-4. 在全新低权限 Windows 账户验证 Agent GUI/CLI、Controller 和 MCP 的配置与错误提示。
-5. 验证管理员环境下 Agent Service 的安装、停止、恢复、卸载和 `LocalService` 权限边界。
-6. 使用真实串口和交换机复核正式远程串口路径、分页、审批写入、拔插和重连。
-7. 决定 Windows Authenticode 和 macOS Developer ID/Notarization 策略，并在 Release 中披露未签名风险。
-8. 在 Windows Server Datacenter 26100 RDP 环境复测首发候选：自然语言调用 RemoteOps 完成只读诊断，连续调用期间不得闪现 PowerShell/CMD 黑框。
-9. 在 Windows Codex 和真实 Apple Silicon Mac 验证 MCP elicitation、现场授权、默认授权、撤销后的自动授权抑制、MCP 一小时滑动到期，以及三端协议 16 配套部署。
-10. 在真实 Windows Agent 上验证大文件双向传输、覆盖失败恢复、嵌套目录、超过 1 GiB 的读取前确认，以及 CMD/Windows PowerShell/PowerShell 7 中文输出、`exit`、`close_shell` 和无可见控制台窗口。
-
-## 本地保留物
-
-`artifacts/release/0.2.0-preview.5` 是 Git 忽略的当前本地候选产物，不等于已公开 Release；该目录仅代表首个计划公开产物基线。自有 Relay 配置继续独立放在 `artifacts/local-test`，不混入可分发产物。`target` 是可随时重建的 Cargo 缓存。
+1. 确认秘密扫描（含 `.gitleaks.toml` 自定义防泄露规则）与文档断链检查在干净工作区和 CI 全绿。
+2. 在 GitHub Actions 干净检出环境中生成 Windows、Linux Agent、Linux Relay、Windows MCP、Apple Silicon macOS MCP 与 `relay-admin` 完整产物并复算 SHA-256。
+3. 在真实 Apple Silicon Mac 与低权限 Windows 账户复验安装、凭据存储、MCP 58 项工具发现及只读/审批链路。
+4. 复核管理员环境下 Windows Agent Service（`LocalService`）与 Ubuntu 24.04 systemd Service 的安装、重启恢复与卸载边界。
+5. 明确并披露 Windows Authenticode 与 macOS Developer ID / Notarization 签名状态。
+6. 结合真实串口设备、交换机 SSH 与人工桌面通道，持续补充现场兼容性与回滚验收证据。
 
 ## 判断
 
-RemoteOps 已具备公开 Technical Preview 的产品形态。macOS MCP 可以明显降低 Mac 上 Codex 用户的试用门槛，但在 GitHub macOS arm64 CI 和真实 Apple Silicon Mac 安装验收完成前，仍应表述为“已实现、待实机验收”，不能宣称已经完成生产兼容。
-
-## Linux Headless 候选构建（2026-09-06）
-
-Ubuntu 24.04 x86_64 的 Agent/Service 为 `0.2.0-preview.6`，使用原有 v14 协议；Relay/MCP 仍为 preview.5。构建入口 `scripts/Build-LinuxAgent.sh`，部署与权限见 [Linux 服务说明](../deploy/agent-service/linux/README.md)，实测范围、证据及剩余门禁见 [Linux 验收报告](LinuxHeadless验收报告.md)。此记录不表示已经发布公开 GitHub Release。
-
-## Agent 日志抽屉候选（2026-09-08）
-
-Agent GUI 源码升级为 `0.2.0-preview.8`，Agent 运行层及 Service 宿主升级为 `0.2.0-preview.7`。本地操作日志复用现有 v14 操作事件，右侧抽屉默认隐藏并覆盖主界面显示，不改变窗口宽度。命令、输出和结果通过脱敏与容量限制后展示，历史记录仅保存在当前 GUI 进程中。此项为本地改造与验收，未执行远端部署或公开发布。验证结果和截图见 [Agent GUI 设计验收记录](design/agent-ui-refresh/README.md)。
-
-## Agent GUI 小修正候选（2026-09-08）
-
-Agent GUI 源码升级为 `0.2.0-preview.9`。原生标题从编译包版本动态显示版本号，原生窗口和应用内标题统一使用实际 RemoteOps 品牌图标，应用内标题改为 `RemoteOps Agent` 以避免与原生标题重复。首次获取控制码时显示等待动画；连接详情中的传输目录使用易读路径并可点击打开。本次只调整 GUI 和语言资源，不改变 Agent 运行层、Service 或 v14 协议，未执行远端部署或公开发布。
+RemoteOps 已从早期单平台原型演进为覆盖 Windows 与 Ubuntu Linux 被控端、前后端分离 Relay 管理台、58 项 MCP 工具、受控 TCP 转发、工具中心及人工协同远程桌面的完整自托管受控远程操作底座。公开 Release 仍坚持以干净 CI 产物、实机验收证据和显式安全边界为事实来源。

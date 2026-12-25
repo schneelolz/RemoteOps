@@ -4,6 +4,7 @@ import { consoleCode, shortCode } from './test-pairing-code-support.mjs';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
+import { existsSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import os from 'node:os';
@@ -96,15 +97,25 @@ class Mcp {
   }
 }
 
+function resolveDefaultPlinkPath() {
+  const fromEnv = process.env.REMOTEOPS_PLINK_PATH?.trim();
+  if (fromEnv) return path.resolve(fromEnv);
+  for (const dir of (process.env.PATH ?? '').split(path.delimiter).filter(Boolean)) {
+    const candidate = path.join(dir, 'plink.exe');
+    if (existsSync(candidate)) return candidate;
+  }
+  return '';
+}
+
 function parseOptions() {
   const options = { agent: '', relay: '', mcp: '', python: '', native: '', askpass: '', scanner: '',
-    plink: 'D:\\Tools\\putty\\PLINK.EXE', output: '' };
+    plink: resolveDefaultPlinkPath(), output: '' };
   for (let index = 2; index < process.argv.length; index += 2) {
     const key = process.argv[index].replace(/^--/, '');
     if (!(key in options) || !process.argv[index + 1]) throw fail('invalid_arguments');
     options[key] = path.resolve(process.argv[index + 1]);
   }
-  if (!['agent', 'relay', 'mcp', 'python', 'output'].every(key => options[key])) throw fail('missing_arguments');
+  if (!['agent', 'relay', 'mcp', 'python', 'output', 'plink'].every(key => options[key])) throw fail('missing_arguments');
   if (!options.askpass) options.askpass = path.join(path.dirname(options.agent), 'remoteops-ssh-askpass.exe');
   return options;
 }

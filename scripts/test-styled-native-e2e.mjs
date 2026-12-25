@@ -5,6 +5,8 @@ import {spawn} from 'node:child_process';
 
 import {randomBytes,randomUUID,createHash,X509Certificate} from 'node:crypto';
 
+import {existsSync} from 'node:fs';
+
 import fs from 'node:fs/promises';
 
 import net from 'node:net';
@@ -31,13 +33,23 @@ const ps=x=>`'${String(x).replaceAll("'","''")}'`;
 
 const succeeded=x=>x?.isError!==true&&x?.status==='completed'&&(x.exit_code===0||x.exit_code==null);
 
+function resolveDefaultPlinkPath(){
+  const fromEnv=process.env.REMOTEOPS_PLINK_PATH?.trim();
+  if(fromEnv)return path.resolve(fromEnv);
+  for(const dir of (process.env.PATH??'').split(path.delimiter).filter(Boolean)){
+    const candidate=path.join(dir,'plink.exe');
+    if(existsSync(candidate))return candidate;
+  }
+  return '';
+}
+
 const defaults={
   agent:'',
   relay:'',
   mcp:'',
   python:'',
   askpass:'',
-  plink:'D:\\Tools\\putty\\PLINK.EXE',
+  plink:resolveDefaultPlinkPath(),
   output:'',
   scenario:'all',
   'expected-hash':'',
@@ -462,6 +474,7 @@ public static class StyledFixtureProbe{
     outputApproved=true;
 
     const setupOnly=options.scenario==='setup',tlsOnceOnly=options.scenario==='tls-once',noMcp=setupOnly||tlsOnceOnly,uiOnly=options.scenario==='ui',privacyOnly=options.scenario==='privacy',skipSsh=noMcp||uiOnly;
+    if(!skipSsh&&!options.plink)throw fail('missing_plink_path');
     for(const k of(noMcp?['agent','relay','ui-client']:uiOnly?['agent','relay','mcp','ui-client']:['agent','relay','mcp','python','plink','askpass','ui-client']))await fs.access(options[k]);
     for(const k of(noMcp?['agent','relay']:uiOnly?['agent','relay','mcp']:['agent','relay','mcp','plink','askpass']))hashes[k]=hash(await fs.readFile(options[k]));
 

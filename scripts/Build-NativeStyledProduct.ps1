@@ -1,9 +1,14 @@
 #requires -Version 7.2
 <# .SYNOPSIS 将已确认的 Win32 界面与现有 Agent 核心打包为独立新版，不覆盖旧版。 #>
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OutputDirectory,[string]$PlinkSourcePath='D:\Tools\putty\PLINK.EXE')
+param([Parameter(Mandatory)][string]$OutputDirectory,[string]$PlinkSourcePath)
 Set-StrictMode -Version Latest
 $ErrorActionPreference='Stop'
+if([string]::IsNullOrWhiteSpace($PlinkSourcePath)){
+ if(-not [string]::IsNullOrWhiteSpace($env:REMOTEOPS_PLINK_PATH)){$PlinkSourcePath=$env:REMOTEOPS_PLINK_PATH}
+ else{$plinkCmd=Get-Command 'plink.exe' -ErrorAction SilentlyContinue;if($null -ne $plinkCmd){$PlinkSourcePath=$plinkCmd.Source}}
+}
+if([string]::IsNullOrWhiteSpace($PlinkSourcePath)){throw '未指定 -PlinkSourcePath，且未在环境变量 REMOTEOPS_PLINK_PATH 或 PATH 中找到 plink.exe。'}
 $root=Split-Path -Parent $PSScriptRoot
 $output=[IO.Path]::GetFullPath($OutputDirectory)
 if(Test-Path -LiteralPath $output){throw '交付目录必须不存在，拒绝覆盖旧版。'}
