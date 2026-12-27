@@ -40,7 +40,7 @@ paths = [
   '''^scripts/Invoke-LabE2E\.ps1$''',
 ]
 regexes = [
-  '''(?:/Users/|/home/)(?:example|user|username|remoteops|\$[A-Za-z_][A-Za-z0-9_]*|<[^>]+>)''',
+  '''(?:/Users/|/home/)(?:example|user|username|remoteops|runner|\$[A-Za-z_][A-Za-z0-9_]*|<[^>]+>)''',
 ]
 
 [[rules]]

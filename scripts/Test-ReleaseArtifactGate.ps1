@@ -162,6 +162,7 @@ try {
     if ($LASTEXITCODE -eq 0 -or -not $leakOutput.Contains('libremoteops_human_controller.dylib contains a local absolute build path')) {
         throw "Artifact gate failed to reject user profile path in first-party dylib: $leakOutput"
     }
+    $global:LASTEXITCODE = 0
 
     Write-Host 'Release artifact gate regression checks passed.'
 }
