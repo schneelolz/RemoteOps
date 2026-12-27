@@ -1,8 +1,8 @@
 {
   "schema_version": 1,
   "name": "remoteops",
-  "version": "0.1.12",
-  "minimum_mcp_version": "0.2.0-preview.31",
+  "version": "0.1.13",
+  "minimum_mcp_version": "0.2.0-preview.42",
   "protocol": 20,
   "required_tools": [
     "pair_connection",
@@ -19,6 +19,9 @@
     "manage_relay_tools",
     "upload_relay_tool_package",
     "fill_browser_password",
-    "get_resource_tool_status"
+    "get_resource_tool_status",
+    "desktop_capabilities",
+    "observe_window",
+    "focus_window"
   ]
 }

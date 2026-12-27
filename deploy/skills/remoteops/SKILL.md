@@ -2,7 +2,7 @@
 name: remoteops
 description: 仅在用户明确提到 RemoteOps、Relay、RemoteOps Agent、控制码/配对码，或明确要求使用 RemoteOps 时，使用 RemoteOps MCP 连接和诊断现场 Agent。普通服务器、云主机、跳板机、SSH、Shell 或其他远程运维请求不触发本 Skill；看不到 RemoteOps MCP 工具时必须报告当前任务未加载 RemoteOps MCP，禁止改用 Computer Use 或声称已操作远端。
 metadata:
-  version: "0.1.12"
+  version: "0.1.13"
 ---
 
 # RemoteOps 远程诊断
@@ -11,7 +11,7 @@ metadata:
 
 - 用户明确提供 RemoteOps 九位控制码或配对码（字母数字混合或纯数字，支持三段输入，字母不分大小写）时，必须优先使用 RemoteOps MCP。
 - 用户明确要求通过 RemoteOps 执行远程操作时，使用 RemoteOps MCP；未明确要求 RemoteOps 的普通服务器、云主机、跳板机、SSH 或其他远程运维任务，继续使用用户指定的常规工具和流程。
-- 不要把 RemoteOps 当成远程桌面。RemoteOps 任务看不到 RemoteOps MCP 工具时，立即说明“当前任务未加载 RemoteOps MCP”，请用户确认安装后完全退出并重新打开 Codex，再新建任务；不要声称已经连接、检查、修改或重启远程电脑。
+- 默认优先使用结构化诊断、资源工具和 Shell 排障，不用把 RemoteOps 替代本机 Computer Use；当用户明确要求查看或操作已连接的 Windows 交互桌面界面时，使用 RemoteOps MCP 内置的图形视觉与操控工具链完成操作。RemoteOps 任务看不到 RemoteOps MCP 工具时，立即说明“当前任务未加载 RemoteOps MCP”，请用户确认安装后完全退出并重新打开 Codex，再新建任务；不要声称已经连接、检查、修改或重启远程电脑。
 
 ## 工作流
 
@@ -20,11 +20,24 @@ metadata:
 3. 使用工具返回的准确 `session_id`；别名和主机名只用于核对，不能代替它。
 4. 配对后查询实际有效模式，不主动切换。全新 Agent 默认“逐项确认”；协议 16 及以上配套部署的 Agent 可通过“控制权限”临时授权，也可保存默认完全控制。用户明确要求由 MCP 开启完全控制时调用一次 `set_control_mode`，不再嵌套重复确认；现场授权已生效时无需再调用。旧版 Agent 没有该按钮，未确认三端版本前不得引导用户点击。
 5. 调用 `get_target_info` 核对目标、系统和能力；调用 `get_control_mode` 核对该 `session_id` 当前控制方式。确认同步成功且返回 `full_access` 后继续已授权任务，不重复发起 RemoteOps 审批；Codex 宿主独立的工具授权规则仍适用。
-6. 优先使用结构化只读工具；涉及数据库查询、大文件传输、浏览器等专项排障时，先调用 `list_resource_tools` 查看工具中心可用小工具及 `guide_markdown`（若未启用、平台未兼容或返回明确 `retry_safe=true` 错误，可按当前授权回退到 Shell）。一次性 Shell 的只读诊断使用 `run_readonly_command`。需要保持目录、变量或模块状态时调用 `open_shell`，持久 Shell 的所有命令都使用 `run_command` 并接受逐项确认或完全控制约束。
+6. 优先使用结构化只读工具；涉及数据库查询、大文件传输、浏览器等专项排障时，先调用 `list_resource_tools` 查看工具中心可用小工具及 `guide_markdown`（若未启用、平台未兼容或返回明确 `retry_safe=true` 错误，可按当前授权回退到 Shell）。一次性 Shell 的只读诊断使用 `run_readonly_command`。需要保持目录、变量或模块状态时调用 `open_shell`，持久 Shell 的所有命令都使用 `run_command`（支持可选 `timeout_secs` 1–600 秒，并接受逐项确认或完全控制约束）；向 Linux 目标上传可执行脚本或二进制时可按需传 `upload_file(executable=true)`。
 7. 结合用户目标分析结果。信息不足时继续只读检查，不要提前声称结论。
 8. 逐项确认模式下，写入、终止进程、服务控制、重启、文件变更、可写串口等操作由 MCP 向当前用户确认。完全控制绑定当前会话、控制方及连接代次。MCP 授权空闲一小时失效，成功操作续期；现场临时或默认授权持续到连接结束或被撤销。
-9. 如果 MCP 返回逐项确认不可用、确认界面不存在、超时或确认未完成，必须将本次操作视为未执行并停止；不得把确认通道故障解释为操作失败后自动切换完全控制，也不得声称已修改或重启。只有用户明确要求完全控制时，才调用 `set_control_mode(full_access)`，并以该工具的独立授权作为唯一确认。
+9. 如果 MCP 返回逐项确认不可用、确认界面不存在、超时或确认未完成，必须将本次操作视为未执行并停止；不得把确认通道故障解释为操作失败后自动切换完全控制，也不得声称已修改或重启。若宿主 MCP 客户端不支持 Elicitation，可告知用户在启动 MCP 时显式开启 `--native-confirm-fallback`（或设置 `REMOTEOPS_NATIVE_CONFIRM_FALLBACK=1`）启用本机安全确认弹窗。只有用户明确要求完全控制时，才调用 `set_control_mode(full_access)`，并以该工具的独立授权作为唯一确认。
 10. SSH 密码不得写入对话、提示词或 MCP 工具参数。需要密码认证时调用 `run_ssh` 并设置 `use_password=true`，由控制端本机安全窗口直接向用户获取；用户说“忘记该 SSH 密码”时调用 `clear_ssh_credential_cache`。
+
+## Windows 交互桌面视觉观察与操控
+
+- 仅已连接的 Windows 交互桌面（非锁屏、非 Session 0）具备图形视觉能力；Windows Service（Session 0）与 Linux 目标无桌面图形能力。`get_target_info` 返回 `visual_status=initializing` 或 `visual_probe_pending` 仅表示 Agent 启动后台探针仍在初始化，不代表永久无图形能力，稍候重试 `observe_window` 或 `desktop_capabilities` 即可。
+- 标准视觉工作流：
+  1. **查能力**：先调用 `desktop_capabilities` 确认 `screenshot`、`window_focus`、`ui_automation`、`synthetic_input` 与 `unicode_text_input` 实时可用状态。
+  2. **观察截图与 UIA**：调用 `observe_window`（返回标准 MCP `image/png` 图片块、窗口列表 `windows`、显示器列表 `displays` 与前台 UIA 控件树 `ui_tree`；多屏环境可传 `display_id` 指定副屏截图）。
+  3. **必要时前置目标窗口**：目标窗口不在前台或被最小化时，调用 `focus_window` 传入 `windows[].fingerprint` 将其还原并前置，随后重新 `observe_window` 取得最新窗口指纹与控件树。
+  4. **执行操作**：
+     - 优先通过 `invoke_control`（支持 `invoke`/`click`/`submit`/`press_enter`/`toggle`/`select`/`expand`/`collapse`/`scroll_up`/`scroll_down`）和 `type_text`（优先 `ValuePattern`，不支持时对非密码可聚焦控件自动走 Win32 Unicode `SendInput` 兜底）完成语义操作。
+     - 遇到复杂界面、自绘控件、右键菜单、画布、拖拽或快捷键场景，无需等待 UIA 不可用，可直接调用 `send_input` 执行坐标键鼠操作（`click`/`double_click`/`right_click`/`wheel_up`/`wheel_down`/`drag`）、快捷键（`key:<键名>`）或受控文本输入（`text:<内容>`）。
+     - 严禁通过 `type_text` 或 `send_input(text:...)` 向密码框输入敏感凭据；网页密码仍必须走 `fill_browser_password`。
+  5. **验证结果**：结合后置观察、再次 `observe_window` 或 `wait_for_visual_state`（支持 `window`/`text`/`control`/`hash` 4 类条件）核验界面变化，不得未核验即声称操作生效。
 
 ## 测试机重启后重新配对
 
@@ -46,7 +59,7 @@ metadata:
 
 ## 扫描、Linux 查询与分阶段排障
 
-- 本版 Skill 最低要求 MCP `0.2.0-preview.31`，协议为 20。先核对实际运行程序、Agent 与协商协议；配置文件中的路径更新不证明当前宿主已加载新版。工具发现失败时运行 MCP `--check-tool-schemas`，保留失败工具和 Schema 路径；该入口离线运行，不需登记凭据或安装 Node。
+- 本版 Skill 最低要求 MCP `0.2.0-preview.42`（包含 `focus_window`、`observe_window(display_id)`、`--native-confirm-fallback`、`upload_file(executable=true)` 与 `run_command(timeout_secs)`；协议为 20）。先核对实际运行程序、Agent 与协商协议；配置文件中的路径更新不证明当前宿主已加载新版。工具发现失败时运行 MCP `--check-tool-schemas`，保留失败工具和 Schema 路径；该入口离线运行，不需登记凭据或安装 Node。
 - Windows 正式候选的扫描使用随包微软 OpenSSH `10.4.0.0p1-Preview`，密码执行继续优先随包 Plink `0.83`。不得临时改 PATH、替换系统 OpenSSH 或添加包装程序把旧版扫描成功当作正式修复通过；扫描组件缺失或校验失败时报告准备失败。Preview 与 Server 2016 兼容性只按实际测试记录。
 - 扫描与信任默认总预算 15 秒，扫描器内部 5 秒，进程及输出回收最多 12 秒，锁等待最多 2 秒且共享总截止时间。超时、取消或输出为空属于扫描／信任阶段；不把它当作密码错误，不自动接受不完整指纹集合，也不在结果未知时重放信任写入。
 - Linux 的短小只读验收可使用 `hostname`、`whoami`、`uname -a`，设置 `readonly=true`。白名单区分大小写且不接受额外参数、换行、连接符、重定向或替换表达式；不要改写用户命令来绕过分类。H3C／华为继续使用设备支持的 `display version` 等查询。
@@ -66,7 +79,7 @@ metadata:
 
 ## 工具中心管理（协议 20）
 
-完整字段、默认值、服务端维护字段、CLI 参数映射及 external／hosted 登记示例见 [工具中心请求契约](references/tool-center-contract.md)。Skill `0.1.12` 最低兼容 MCP `0.2.0-preview.31`；显式浏览器适配与 RemoteOps 全局指引需配套新版 Relay／Agent，详见契约中的兼容要求。
+完整字段、默认值、服务端维护字段、CLI 参数映射及 external／hosted 登记示例见 [工具中心请求契约](references/tool-center-contract.md)。Skill `0.1.13` 最低要求 MCP `0.2.0-preview.42`；显式浏览器适配与 RemoteOps 全局指引需配套新版 Relay／Agent，详见契约中的兼容要求。
 
 - 工具管理与现场 Agent 会话独立；先调用 `manage_relay_tools` 的 `snapshot` 核对实际目录、策略和修订。Relay 必须为当前安装身份单独授予 `tool_management`，完全控制或旧共享 Token 不能代替该权限。无权限时报告拒绝，不切换控制模式绕过。
 - 每个管理请求使用稳定 `request_id` 和当前 `expected_revision`。修订冲突先重新读取；断线或回执未知时报告未知，不自动重新上传或重放变更。
@@ -75,7 +88,7 @@ metadata:
 - 全局功能及新工具默认关闭。只有用户明确要求启用时才修改相应开关；升级接入或授予管理权限不包含上传现有包、自动启用或执行工具。
 - Agent 工具由已连接中继统一管理；旧本地资源站不是运行入口。按真实确认状态报告目录同步；停用、断线或无法确认的在途执行结果保留 `result_unknown`，不自动重放。
 - 已安装 MCP 升级复用原 `controller-config.json` 和凭据，不重新登记。Codex 须完全退出后重开；pi 须重开或 `/reload`，单独 reconnect 不会重新读取 MCP 程序路径。
-- Skill `0.1.12` 最低 MCP 为 `0.2.0-preview.31`。连接后优先调用 `refresh_global_guide` 获取 Relay 维护的 RemoteOps 全局操作指引。该指引只提供建议，不能授予权限或改变安全策略。更新程序不自动修正旧登记；浏览器启动前按 [浏览器启动契约](references/browser-startup.md) 核对显式适配模式和目录同步。工具中心的 `guide_markdown` 仍只用于工具选择，管理者通过 `set_guide{guide_markdown}` 更新工具中心说明，最多 32 KiB UTF-8。
+- Skill `0.1.13` 最低 MCP 为 `0.2.0-preview.42`。连接后优先调用 `refresh_global_guide` 获取 Relay 维护的 RemoteOps 全局操作指引。该指引只提供建议，不能授予权限或改变安全策略。更新程序不自动修正旧登记；浏览器启动前按 [浏览器启动契约](references/browser-startup.md) 核对显式适配模式和目录同步。工具中心的 `guide_markdown` 仍只用于工具选择，管理者通过 `set_guide{guide_markdown}` 更新工具中心说明，最多 32 KiB UTF-8。
 - 持续 TCP 转发需要 MCP preview.28、Relay preview.20、Agent preview.39 及转发扩展 v2。先用 `get_remoteops_info` 核对本机版本，再用 `get_tcp_forward_policy(session_id)` 读取当前现场和安装身份适用的目标规则、申请入口及字段。目标未批准时按返回的管理员入口申请，不能反复重试或绕过策略。管理员在后台“TCP 转发策略”在线保存后立即生效，无需重启 Relay。临时规则应限制现场、安装身份和有效期，验收后移除。
 - 获准后使用 `create_tcp_forward` 创建回环监听，通过 `list_tcp_forwards` 查看状态和流量，结束时调用 `close_tcp_forward`。本地客户端访问返回的地址。浏览器的 Host、重定向和证书名称，SSH 主机密钥，RDP 的证书及 NLA 结果分别验证。该能力仅连通固定目标，不修改路由表。
 - 配对返回 `sync_status=initializing` 时等待现场默认权限同步，并重新读取 `get_control_mode`。只有 `synced` 才按有效模式继续。`local_default` 表示现场保存的默认授权，返回消息会明确告知。`run_readonly_command` 只用于一次性 Shell 查询，必须传 `shell`；需要保持目录、变量或模块状态的持久 Shell 统一使用 `run_command`。

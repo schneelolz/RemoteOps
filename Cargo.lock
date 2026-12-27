@@ -3968,7 +3968,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remoteops-agent"
-version = "0.2.0-preview.45"
+version = "0.2.0-preview.46"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4017,7 +4017,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-agent-gui"
-version = "0.2.0-preview.37"
+version = "0.2.0-preview.38"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4046,7 +4046,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-agent-native-prototype"
-version = "0.5.5"
+version = "0.5.6"
 dependencies = [
  "anyhow",
  "remoteops-agent",
@@ -4067,7 +4067,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-agent-service"
-version = "0.2.0-preview.18"
+version = "0.2.0-preview.19"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4098,7 +4098,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-application"
-version = "0.2.0-preview.6"
+version = "0.2.0-preview.7"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4133,7 +4133,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-bridge"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4186,7 +4186,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-controller-cli"
-version = "0.2.0-preview.8"
+version = "0.2.0-preview.9"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4205,7 +4205,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-controller-gui"
-version = "0.2.0-preview.11"
+version = "0.2.0-preview.12"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4239,7 +4239,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-controller-mcp"
-version = "0.2.0-preview.41"
+version = "0.2.0-preview.42"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -4280,7 +4280,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-credential-prompt"
-version = "0.2.0-preview.8"
+version = "0.2.0-preview.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -4304,7 +4304,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-device"
-version = "0.2.0-preview.6"
+version = "0.2.0-preview.7"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -4325,7 +4325,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-domain"
-version = "0.2.0-preview.6"
+version = "0.2.0-preview.7"
 dependencies = [
  "base64 0.22.1",
  "chrono",
@@ -4382,7 +4382,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-human-controller"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -4436,7 +4436,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-policy"
-version = "0.2.0-preview.6"
+version = "0.2.0-preview.7"
 dependencies = [
  "chrono",
  "regex",
@@ -4475,7 +4475,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-protocol"
-version = "0.2.0-preview.10"
+version = "0.2.0-preview.11"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -4501,7 +4501,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-relay"
-version = "0.2.0-preview.38"
+version = "0.2.0-preview.39"
 dependencies = [
  "anyhow",
  "argon2",

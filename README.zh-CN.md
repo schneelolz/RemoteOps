@@ -22,10 +22,10 @@
 
 传统的远程协助只解决“人连人看屏幕”，而直接给 AI 开 SSH / 远程执行又缺乏边界与审计。**RemoteOps** 把两者打通成一套**自托管、可控、可审计**的运维底座：
 
-- **零公网入站端口**：现场 Windows / Linux Agent 主动出站 TLS 连接自托管 Relay，穿透内网即可安全接入。
+- **零公网入站端口**：现场 Windows / Linux Agent 主动出站 TLS 连接自托管 Relay，穿透内网即可安全接入；服务模式默认低权限运行（Windows `LocalService` / Linux 非 root `remoteops`），并配套按需最小授权脚本。
 - **凭据留在本地**：AI 客户端、大模型 Key 与操作凭据全部留在运维人员本机，无需配置到客户现场主机。
-- **AI + 人工双通道协同**：AI 可通过本地 STDIO MCP 自主读日志、查库、传文件、做验证；工程师也可随时通过人工运维端接入实时桌面（观察模式 / 键鼠接管）。
-- **工具中心（Tool Center）加持**：Relay 集中托管并下发签名静态小工具（如 [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) 的免转义数据库工具 `db-query`、无头浏览器等），失败时自动回退常规 Shell，兼顾效率与兜底能力。
+- **AI + 人工双通道协同**：AI 通过本地 STDIO MCP 自主读日志、查库、传文件（支持 Linux 可执行位与最长 600s 命令预算）、在 Windows 交互式 Agent 上安全看图与操控界面；工程师也可随时通过 `RemoteOps.Desktop` 接入现场 Windows 实时桌面（默认观察模式，按需接管键鼠）。
+- **工具中心（Tool Center）加持**：Relay 集中托管并下发经 SHA-256 校验的静态原生小工具（如 [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) 的 `db-query`、`host-diag` 支持 Windows x64 与 Linux x86_64，以及 Windows 交互桌面上的受控浏览器工具），失败时自动回退常规 Shell，兼顾效率与兜底能力。
 
 ```mermaid
 flowchart LR
@@ -61,19 +61,19 @@ flowchart LR
 
 | 能力维度 | 关键特性 |
 |---|---|
-| **AI 运维接入（MCP）** | 通过本地 STDIO MCP 接入 Codex、Claude、Antigravity 等客户端；支持一次性设置码自动登记、全局操作指引（`global_guide`）动态下发 |
-| **多端系统与Shell** | Windows（CMD / Windows PowerShell / PowerShell 7）与 Ubuntu Headless（`/bin/sh`）一次性或持久 Shell，完整 UTF-8 实时流式输出 |
-| **工具中心（Tool Center）** | Relay 集中管理、SHA-256 校验与按需下发原生小工具（如 [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) 的 `db-query`、`agent-browser`、`playwright-mcp`），自带失败回退 PowerShell/CLI 规则 |
-| **文件、SSH 与串口** | 受限传输根目录内的安全上传/下载与哈希校验；支持跳板连接内网 SSH 设备与物理串口设备（结构化只读查询 + 逐项审批写入） |
-| **人工远程运维端** | 统一公版运维端 + Relay「人工运维端接入」授权串发放与吊销；Windows 支持局域网直连或中继实时桌面（默认观察模式，按需切换键鼠控制） |
-| **安全与审批边界** | 三级控制模式（`readonly` / `step_by_step` / `full_access`）、高风险操作人工确认、Session / Owner 隔离、TLS 信任校验与脱敏审计日志 |
+| **AI 运维接入（MCP）** | 通过本地 STDIO MCP 接入 Codex、Claude、Antigravity 等客户端；支持一次性设置码自动登记、全局操作指引（`global_guide`）动态下发与可选本机安全确认弹窗兜底 |
+| **多端系统与Shell** | Windows（CMD / Windows PowerShell / PowerShell 7）与 Ubuntu Headless（`/bin/sh`）一次性或持久 Shell，完整 UTF-8 流式输出、支持 1–600s 可配超时与 4 MiB 首尾截断保护 |
+| **工具中心（Tool Center）** | Relay 集中管理、SHA-256 校验与按需下发原生小工具（[RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) 的 `db-query`、`host-diag` 支持 Windows / Linux；`agent-browser`、`playwright-mcp` 适用于 Windows 交互桌面），自带失败回退 PowerShell/CLI 规则 |
+| **文件、SSH 与串口** | 受限 `transfer_root` 内的安全分块上传/下载与哈希校验（单文件上限 16 GiB、Linux 可选 `executable` 执行位）；支持跳板连接内网 SSH 设备与物理串口设备 |
+| **AI 桌面操控与人工远程运维** | Windows 交互式 Agent 支持 AI 看图（标准 MCP 图片块 + UIA 树）与受控桌面操作（`focus_window`/`invoke_control`/`type_text`/`send_input`），并配套 `RemoteOps.Desktop` 人工协同实时桌面（局域网直连或中继）；服务与 Linux 无界面端严格禁用图形能力 |
+| **安全与审批边界** | 多级控制模式（`readonly` / `step_by_step` / `full_access` / `external_approval`）、高风险操作确认、双端按需最小授权脚本、Session / Owner 隔离、TLS 信任校验与脱敏审计日志 |
 
 ---
 
 ## 典型实战场景
 
 1. **老服务器 → 新服务器零脚本迁移**：同时给 AI 两个主机的控制码，AI 自动在旧机导出 Docker 镜像、配置与数据卷，传到新机拉起服务并做健康检查，人工只需把关关键确认。
-2. **免 PowerShell 转义直连查库**：通过工具中心下发 `db-query`（静态单文件 `.exe`），绕过 Windows PowerShell 引号/`$` 转义坑与 ODBC 驱动缺失问题，直接用结构化 JSON-RPC 查 PostgreSQL / SQL Server；若遇老版本或平台未登记，自动回退 `sqlcmd`/`psql` 继续排障。
+2. **免 PowerShell 转义直连查库**：通过工具中心下发 `db-query`（Windows/Linux 静态单文件），绕过 Windows PowerShell 引号/`$` 转义坑与 ODBC 驱动缺失问题，直接用结构化 JSON-RPC 查 PostgreSQL / SQL Server；若遇老版本或平台未登记，自动回退 `sqlcmd`/`psql` 继续排障。
 3. **跨网段设备与串口联合排障**：把现场电脑作为跳板，让 AI 在受控范围内通过只读命令与串口查询交换机、工控机或内网服务器状态。
 
 ---
@@ -100,6 +100,11 @@ flowchart LR
 
 ```bash
 cp deploy/relay/.env.example deploy/relay/.env
+# 启动前请编辑 deploy/relay/.env：
+# - REMOTEOPS_TLS_SANS：你的 Relay 域名或 IP
+# - REMOTEOPS_ADMIN_TOKEN：至少 32 字节随机 ASCII（短值或占位值会被启动校验拒绝）
+# - REMOTEOPS_ADMIN_PASSWORD：至少 12 位非弱口令
+# - REMOTEOPS_CONTROLLER_OWNER_ID：非全零 UUID v4
 npm --prefix relay-admin ci --ignore-scripts
 npm --prefix relay-admin run build
 docker compose --env-file deploy/relay/.env -f deploy/relay/docker-compose.yml config --quiet
@@ -145,7 +150,7 @@ sudo ./status-remoteops-agent.sh --pairing
 ```text
 RemoteOps/
 ├── crates/         # 共享核心库：领域模型、协议、会话、策略、审计、工具中心、SSH/串口、AI 接入
-├── apps/           # 各端应用：Agent GUI/CLI/Service、Controller GUI/CLI、MCP Server、Relay
+├── apps/           # 各端应用：Agent GUI/CLI/Service、RemoteOps.Desktop、RemoteOpsBridge、Controller GUI/CLI、MCP Server、Relay
 ├── relay-admin/    # 独立 Vue 管理控制台源码
 ├── deploy/         # Docker Compose、Relay 配置模板、Linux systemd 安装脚本与 Skill 源码
 ├── scripts/        # 构建、签名、打包与全链路验收脚本
