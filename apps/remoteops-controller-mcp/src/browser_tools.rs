@@ -50,10 +50,10 @@ impl RemoteOpsMcp {
         if tasks.len() >= 64 {
             return Err("资源任务达到上限，请先核实现有任务".into());
         }
-        let events = self.client.subscribe_events();
+        let client = self.require_client().await?;
+        let events = client.subscribe_events();
         let record = serde_json::to_value(&operation).map_err(|_| "资源请求无效".to_owned())?;
-        let pending = self
-            .client
+        let pending = client
             .start_execute_with_control(
                 &session.to_string(),
                 EventSource::Ai,
@@ -130,8 +130,8 @@ impl RemoteOpsMcp {
     ) -> Result<Json<ActionOutput>, String> {
         let session = parse_session_id(&input.session_id)?;
         self.ensure_resource_tools(session).await?;
-        let _ = self
-            .client
+        let client = self.require_client().await?;
+        let _ = client
             .query_control_state(session)
             .await
             .map_err(application_error)?;
@@ -154,8 +154,8 @@ impl RemoteOpsMcp {
     ) -> Result<Json<ActionOutput>, String> {
         let session = parse_session_id(&input.session_id)?;
         self.ensure_resource_tools(session).await?;
-        let connection = self
-            .client
+        let client = self.require_client().await?;
+        let connection = client
             .list_connections()
             .await
             .into_iter()
@@ -179,8 +179,7 @@ impl RemoteOpsMcp {
             .await?;
         let approval_id = authorization.approval_id;
         let proof = authorization.proof.clone();
-        let prepared = self
-            .client
+        let prepared = client
             .execute_with_control(
                 &session.to_string(),
                 EventSource::Ai,
@@ -287,7 +286,8 @@ impl RemoteOpsMcp {
         };
         let record = json!({"kind":"fill_browser_password","operation_replay":"never_automatic"});
         let pending = self
-            .client
+            .require_client()
+            .await?
             .start_execute_with_control(
                 &session.to_string(),
                 EventSource::Ai,
