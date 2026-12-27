@@ -702,7 +702,7 @@ impl SerialWorkbench {
             Margin::symmetric(12, 10),
         )
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(translator.text("serial.terminal"))
                         .size(15.0)
@@ -1152,7 +1152,18 @@ fn approval_details(approval: &PendingApproval, translator: &Translator) -> Stri
                 ],
             )
         }
-        _ => format!("{:?}", approval.operation),
+        _ => {
+            let kind = serde_json::to_value(&approval.operation)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .get("kind")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| translator.text("controller.unknown"));
+            translator.text_with("controller.operation.generic", &[("name", &kind)])
+        }
     }
 }
 

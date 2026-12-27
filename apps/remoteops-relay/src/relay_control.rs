@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 // 进程内唯一修订号避免同一连接解绑再配对后接受旧审批。
 static NEXT_REVISION: AtomicU64 = AtomicU64::new(1);
 
-fn next_revision() -> u64 {
+pub(super) fn next_revision() -> u64 {
     NEXT_REVISION.fetch_add(1, Ordering::Relaxed)
 }
 

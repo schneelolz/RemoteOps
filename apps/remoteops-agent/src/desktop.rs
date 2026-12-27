@@ -861,27 +861,37 @@ fn capture(
                         crossdesk: crossdesk_capable,
                     })?;
                 }
+                let frame_len = usize::try_from(w)
+                    .ok()
+                    .and_then(|width| {
+                        usize::try_from(h)
+                            .ok()
+                            .and_then(|height| width.checked_mul(height))
+                    })
+                    .and_then(|count| count.checked_mul(4));
+                let Some(frame_bytes) = frame_len.and_then(|len| pixels.get(..len)) else {
+                    return Err("桌面采集帧尺寸无效");
+                };
                 if rtc_connected && commands.live() && !stop.load(Ordering::Acquire) {
-                    if let Some(worker) = &rtc {
-                        worker.frame(w as u32, h as u32, &pixels[..w as usize * h as usize * 4]);
+                    if let Some(worker) = &rtc
+                        && let (Ok(width), Ok(height)) = (u32::try_from(w), u32::try_from(h))
+                    {
+                        worker.frame(width, height, frame_bytes);
                     }
                     if rtc_primary {
                         continue;
                     }
                 }
                 let settings = (w, h, fps, bitrate);
-                if encoder.as_ref().is_none_or(|(s, _)| *s != settings) {
-                    encoder = Some((
-                        settings,
-                        Encoder::new(w, h, i32::from(fps), bitrate as i32)
-                            .map_err(|_| "桌面编码器初始化失败")?,
-                    ));
-                }
-                let n = encoder
-                    .as_mut()
-                    .unwrap()
-                    .1
-                    .encode(&pixels[..w as usize * h as usize * 4], &mut compressed)?;
+                let active_encoder = match encoder.as_mut() {
+                    Some((current, active)) if *current == settings => active,
+                    _ => {
+                        let created = Encoder::new(w, h, i32::from(fps), bitrate.cast_signed())
+                            .map_err(|_| "桌面编码器初始化失败")?;
+                        &mut encoder.insert((settings, created)).1
+                    }
+                };
+                let n = active_encoder.encode(frame_bytes, &mut compressed)?;
                 if n > 0 && !stop.load(Ordering::Acquire) && commands.live() {
                     let mut packet = compressed[..n].to_vec();
                     let elapsed = capture_window.elapsed();

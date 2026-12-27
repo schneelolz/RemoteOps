@@ -224,8 +224,10 @@ impl Desktop {
                         _=heartbeat.tick()=>{
                             if !client.supports_desktop(){bail!("Relay 控制连接已断开")}
                             if last.elapsed()>=LEASE{bail!("Agent 桌面心跳超时")}
-                            if media.as_ref().is_some_and(tokio::task::JoinHandle::is_finished) {
-                                media.take().unwrap().await.context("视频接收任务已中止")?.context("中继视频连接已关闭")?;
+                            if media.as_ref().is_some_and(tokio::task::JoinHandle::is_finished)
+                                && let Some(task) = media.take()
+                            {
+                                task.await.context("视频接收任务已中止")?.context("中继视频连接已关闭")?;
                                 bail!("中继视频连接已结束")
                             }
                             send(Action::Heartbeat).await?;
@@ -300,8 +302,8 @@ impl Desktop {
                                     }
                                 }
                                 #[cfg(windows)]
-                                Action::CrossDeskOffer(s) if request_crossdesk && rtc.is_some() => {
-                                    if !rtc.as_ref().unwrap().signal(s.0) {
+                                Action::CrossDeskOffer(s) if request_crossdesk => {
+                                    if let Some(worker) = rtc.as_ref() && !worker.signal(s.0) {
                                         rtc=None;rtc_deadline=None;rtc_receiving=false;peer.resume_tcp_after_rtc();send(Action::CrossDeskStop).await?;
                                         route_status("TCP 中继 · CrossDesk 协商中断")?;
                                     }
@@ -315,8 +317,8 @@ impl Desktop {
                                     }
                                 }
                                 #[cfg(windows)]
-                                Action::RtcSignal(s) if request_rtc && rtc.is_some() => {
-                                    if !rtc.as_ref().unwrap().signal(s.0){
+                                Action::RtcSignal(s) if request_rtc => {
+                                    if let Some(worker) = rtc.as_ref() && !worker.signal(s.0){
                                         rtc=None; rtc_deadline=None; rtc_receiving=false;
                                         peer.resume_tcp_after_rtc();
                                         send(Action::RtcStop).await?; route_status("TCP 中继 · MiniRTC 协商中断")?;

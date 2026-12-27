@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <# .SYNOPSIS 为本脚本隔离启动的纯样式预览生成逐窗体亮／暗截图相册。 #>
 [CmdletBinding(DefaultParameterSetName='Capture')]
 param(
@@ -155,7 +155,7 @@ try{
         $start=[Diagnostics.ProcessStartInfo]::new($exe);$start.UseShellExecute=$false;$start.WorkingDirectory=$directory;$start.RedirectStandardError=$true
         $start.ArgumentList.Add('--style-demo')
         foreach($name in @('APPDATA','LOCALAPPDATA','TEMP','TMP')){$isolated=Join-Path $directory ('.isolated/'+$name.ToLowerInvariant());New-Item -ItemType Directory -Path $isolated -Force|Out-Null;$start.Environment[$name]=$isolated}
-        foreach($name in @($start.Environment.Keys)){if($name -match '^(REMOTEOPS|JLAI)'){$null=$start.Environment.Remove($name)}}
+        foreach($name in @($start.Environment.Keys)){if($name -match '^REMOTEOPS'){$null=$start.Environment.Remove($name)}}
         $script:app=[Diagnostics.Process]::Start($start);$appError=$script:app.StandardError.ReadToEndAsync();$script:identity=$script:app.StartTime.ToUniversalTime().ToString('o')
         $null=Wait-State -Id 303
         $null=Client 'Command' 5001;$null=Client 'Command' $(if($theme -eq 'light'){5011}else{5012});$null=Client 'Command' 5030

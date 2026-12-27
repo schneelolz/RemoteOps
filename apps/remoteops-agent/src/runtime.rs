@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// 宿主与后台共享的界面语言状态；连接重试与运行中切换均保留当前选择。
-#[derive(Clone, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct AgentUiLanguage {
     // 语言独立于图形探测缓存，避免后续探测恢复旧值。
     selected: Arc<Mutex<Option<remoteops_domain::TargetUiLanguage>>>,
@@ -36,6 +36,12 @@ impl AgentUiLanguage {
             .selected
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// 当前界面是否选择英文。
+    #[must_use]
+    pub(crate) fn is_english(&self) -> bool {
+        self.get() == Some(remoteops_domain::TargetUiLanguage::EnUs)
     }
 }
 
@@ -189,6 +195,14 @@ impl Default for RuntimeBoundary {
     }
 }
 impl RuntimeBoundary {
+    pub(crate) fn ui_language(&self) -> AgentUiLanguage {
+        self.ui_language.clone()
+    }
+
+    pub(crate) fn is_english(&self) -> bool {
+        self.ui_language.is_english()
+    }
+
     fn latest_context(&self) -> TargetContext {
         let mut context = self
             .visual_state
@@ -419,7 +433,7 @@ impl RuntimeBoundary {
         } else {
             match tokio::time::timeout(
                 budget,
-                provider.observe(RequestId::new(), SessionId::new(), false, false),
+                provider.observe(RequestId::new(), SessionId::new(), false, false, None),
             )
             .await
             {
@@ -809,9 +823,23 @@ impl VisualProvider for DeferredVisualProvider {
         session_id: SessionId,
         screenshot: bool,
         tree: bool,
+        display_id: Option<&str>,
     ) -> Result<remoteops_domain::VisualObservation, VisualProviderError> {
         self.get()?
-            .observe(request_id, session_id, screenshot, tree)
+            .observe(request_id, session_id, screenshot, tree, display_id)
+            .await
+    }
+    async fn focus_window(
+        &self,
+        request_id: RequestId,
+        session_id: SessionId,
+        window_fingerprint: &str,
+    ) -> Result<remoteops_domain::VisualActionResult, VisualProviderError> {
+        self.check(&RemoteOperation::VisualFocusWindow {
+            window_fingerprint: window_fingerprint.to_owned(),
+        })?;
+        self.get()?
+            .focus_window(request_id, session_id, window_fingerprint)
             .await
     }
     async fn wait_for(
@@ -875,15 +903,16 @@ impl VisualProvider for DeferredVisualProvider {
             .await
     }
     async fn stop(&self, session_id: SessionId) -> Result<(), VisualProviderError> {
+        let stop_result = if let Some(provider) = self.provider.get() {
+            Some(provider.stop(session_id).await)
+        } else {
+            None
+        };
         self.check(&RemoteOperation::VisualStop)?;
         if let Some(reason) = self.boundary.hard_visual_reason() {
             return Err(VisualProviderError::Rejected(reason.to_owned()));
         }
-        if let Some(provider) = self.provider.get() {
-            provider.stop(session_id).await
-        } else {
-            Ok(())
-        }
+        stop_result.unwrap_or(Ok(()))
     }
 }
 
@@ -942,6 +971,10 @@ pub(crate) fn visual_operations() -> Vec<RemoteOperation> {
         RemoteOperation::VisualObserve {
             include_screenshot: true,
             include_ui_tree: true,
+            display_id: None,
+        },
+        RemoteOperation::VisualFocusWindow {
+            window_fingerprint: "window".into(),
         },
         RemoteOperation::VisualWaitFor {
             condition: r#"{"kind":"window","title":"test"}"#.into(),
@@ -1051,6 +1084,7 @@ mod tests {
             session_id: SessionId,
             screenshot: bool,
             tree: bool,
+            display_id: Option<&str>,
         ) -> Result<remoteops_domain::VisualObservation, remoteops_visual::VisualProviderError>
         {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -1063,7 +1097,7 @@ mod tests {
                 ));
             }
             let mut observation = remoteops_visual::MockVisualProvider
-                .observe(request_id, session_id, screenshot, tree)
+                .observe(request_id, session_id, screenshot, tree, display_id)
                 .await?;
             observation.active_window_fingerprint = Some("window".into());
             observation.windows.push(remoteops_domain::VisualWindow {
@@ -1080,6 +1114,17 @@ mod tests {
                 fingerprint: "window".into(),
             });
             Ok(observation)
+        }
+        async fn focus_window(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            window_fingerprint: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .focus_window(request_id, session_id, window_fingerprint)
+                .await
         }
         async fn wait_for(
             &self,
@@ -1434,7 +1479,13 @@ mod tests {
                 );
                 assert!(
                     provider
-                        .observe(RequestId::new(), SessionId::new(), true, true)
+                        .observe(RequestId::new(), SessionId::new(), true, true, None)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    provider
+                        .focus_window(RequestId::new(), SessionId::new(), "window")
                         .await
                         .is_err()
                 );
@@ -1489,6 +1540,7 @@ mod tests {
                 shell: remoteops_domain::ShellKind::PowerShell,
                 command: "Remove-Item important.txt".into(),
                 readonly,
+                timeout_secs: None,
             };
             assert_eq!(
                 boundary

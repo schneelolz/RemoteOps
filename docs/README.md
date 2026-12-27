@@ -56,7 +56,7 @@ Windows 人工运维端使用现场控制码配对，打开桌面后默认观察
 - Token、密码、私钥、控制码、恢复令牌和客户信息不得进入源码、文档、日志或安装包。
 - Agent 只主动出站连接 Relay，不监听客户公网端口。
 - 同一 Agent Session 只允许一个 `ControllerOwnerId`；Human 和 AI 可以作为同一 Owner 的不同角色协作，不能形成两个互相独立的控制者。
-- MCP 使用本地 STDIO；全新 Agent 默认逐项确认。当前配套协议为 19，现场临时授权和持久默认模式见[控制权限与默认模式](control-permissions.md)。MCP 授权保留一小时空闲 TTL；只读、外部审批及宿主独立授权仍然有效。
+- MCP 使用本地 STDIO；全新 Agent 默认逐项确认。当前配套协议为 v20，现场临时授权和持久默认模式见[控制权限与默认模式](control-permissions.md)。MCP 授权保留一小时空闲 TTL；只读、外部审批及宿主独立授权仍然有效。
 - 所有目标操作绑定不可变 `session_id`，不能根据主机名或别名猜测目标。
 - 发布包由 CI 从源码构建，并附带 SHA-256；`artifacts` 只是本地临时目录。
 - `target`、运行状态文件、审计日志、控制码、恢复令牌、TLS 私钥和任何本地 Token 都不属于公开发布内容。
@@ -76,22 +76,6 @@ Agent GUI 现提供公共库入口；产品配置与构建资源分别位于 `re
 
 - [中继工具中心交付记录](tool-center-delivery.md)：集中目录、管理权限、执行契约、候选来源及验证边界。
 - [工具中心适配、全局指引与权限验收](tool-center-guide-diagnostics.md)：2026-11-06 本地实现、浏览器回归、截图和未验证边界。
-- [工具中心配套上线与定制交付](tool-guide-jlai11-rollout.md)：Relay `.14`、MCP `.23`、Skill `0.1.4`、定制 `.11` 的实际备份、升级和交付。
-
-- [UI、SSH 与 MCP 合并修复交付记录](ui-ssh-mcp-delivery.md)：定制 `.10`、MCP `.21`、Relay `.13` 的验证、部署与现场边界。
-
-- [浏览器凭据、平台验证与资源准备进度](browser-credentials-progress-jlai13.md)：协议20、单次网页登录凭据、精确平台证据及准备进度。
-
-- [Relay 管理前后端分离与工具中心调整（preview.17）](relay-admin-split-preview17.md)
-
-- [工具中心布局与详情展示（管理前端 0.1.1）](relay-admin-0.1.1.md)
-
-- [TCP 转发反馈修复与交付](tcp-feedback-fix-delivery-20261109.md)
-
-- [TCP 多连接交付记录](tcp16-delivery-20261110.md)
-
-- [TCP刷新白屏修复交付](tcp-close-race-fix-20261110.md)
-
+- [独立管理前端部署](../deploy/relay-admin/README.md)：Relay Admin 前后端分离容器部署与独立更新说明。
 - [TCP 转发下一版需求](tcp-forward-next-version.md)
-
 - [提交与CI检查约定](提交与CI检查.md)

@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <# .SYNOPSIS 仅验证自启样式进程的文本区、滚动、选择与拖拽中的真实屏幕外观。 #>
 [CmdletBinding()]
 param([Parameter(Mandatory)][Alias('Exe')][string]$Executable,[Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedHash,[Parameter(Mandatory)][string]$OutputDirectory,[switch]$InteractionOnly)
@@ -90,7 +90,7 @@ $checks=[Collections.Generic.List[object]]::new();$frames=[Collections.Generic.L
 $originalCursor=[StyleScrollNative+Point]::new(0,0);$null=[StyleScrollNative]::GetCursorPos([ref]$originalCursor)
 $start=[Diagnostics.ProcessStartInfo]::new($exe);$start.UseShellExecute=$false;$start.WorkingDirectory=$output;$start.RedirectStandardError=$true
 foreach($name in @('APPDATA','LOCALAPPDATA','TEMP','TMP')){$directory=Join-Path $output $name.ToLowerInvariant();New-Item -ItemType Directory -Path $directory|Out-Null;$start.Environment[$name]=$directory}
-foreach($key in @($start.Environment.Keys)){if($key -match '^(REMOTEOPS_|JLAI_)'){$null=$start.Environment.Remove($key)}}
+foreach($key in @($start.Environment.Keys)){if($key -match '^REMOTEOPS_'){$null=$start.Environment.Remove($key)}}
 $app=[Diagnostics.Process]::Start($start);$identity=$app.StartTime.ToUniversalTime().ToString('o');$applicationError=$app.StandardError.ReadToEndAsync()
 function Check([string]$Name,[bool]$Passed){$script:step=$Name;$checks.Add([pscustomobject]@{name=$Name;passed=$Passed});if(-not $Passed){throw ('滚动条检查失败：'+$Name)}}
 function Assert-Process{$app.Refresh();if($app.HasExited -or $app.StartTime.ToUniversalTime().ToString('o') -cne $identity -or (Get-FileHash -LiteralPath $app.MainModule.FileName).Hash -ine $ExpectedHash){throw '测试进程身份已改变。'}}

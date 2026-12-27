@@ -552,6 +552,19 @@ impl Relay {
     }
 }
 
+pub(super) fn close_session(state: &mut RelayState, session_id: SessionId, reason: &str) {
+    let ids = state
+        .tcp
+        .forwards
+        .iter()
+        .filter(|(_, forward)| forward.session_id == session_id)
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    for id in ids {
+        close(state, id, reason);
+    }
+}
+
 pub(super) fn close(state: &mut RelayState, id: RequestId, reason: &str) {
     let Some(forward) = state.tcp.forwards.remove(&id) else {
         return;

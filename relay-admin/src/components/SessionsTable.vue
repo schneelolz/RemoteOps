@@ -1,5 +1,7 @@
 <script setup lang="ts">
+import { computed } from "vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
 import EmptyState from "./EmptyState.vue";
 
 type Session = (typeof c.sessions)[number];
@@ -11,12 +13,14 @@ defineProps<{
 }>();
 defineEmits<{ clearFilters: [] }>();
 
-const statusMeta: Record<string, { label: string; cls: string }> = {
-  ACTIVE: { label: "活跃", cls: "badge-online" },
-  WAITING: { label: "待配对", cls: "badge-info" },
-  DEGRADED: { label: "连接异常", cls: "badge-degraded" },
-  CLOSED: { label: "已关闭", cls: "badge-offline" },
-};
+const statusMeta = computed<Record<string, { label: string; cls: string }>>(
+  () => ({
+    ACTIVE: { label: t("common.status.active"), cls: "badge-online" },
+    WAITING: { label: t("common.status.waiting"), cls: "badge-info" },
+    DEGRADED: { label: t("common.status.degraded"), cls: "badge-degraded" },
+    CLOSED: { label: t("common.status.closed"), cls: "badge-offline" },
+  }),
+);
 
 function value(row: Session, key: string) {
   const controllerDisplay =
@@ -31,14 +35,20 @@ function value(row: Session, key: string) {
     agentMacAddress: row.agentMacAddress,
     controller: controllerDisplay,
     controllerMacAddress: row.controllerMacAddress,
-    controlMode: `${row.permissionLabel} / MCP ${row.mcpControlLabel}`,
+    controlMode: t("sessions.controlModeDisplay", {
+      permission: row.permissionLabel,
+      mcp: row.mcpControlLabel,
+    }),
     lastHeartbeat: row.lastHeartbeat,
     sessionId: row.id,
     agentId: row.agentId,
     humanController: row.humanController,
     ownerUuid: row.ownerUuid,
     connectTime: row.connectTime,
-    activity: `审批 ${row.pendingApprovals} / 请求 ${row.inflightRequests}`,
+    activity: t("sessions.activityFormat", {
+      approvals: row.pendingApprovals,
+      requests: row.inflightRequests,
+    }),
   };
   return values[key] ?? "-";
 }
@@ -61,7 +71,7 @@ function isMonoKey(key: string) {
               c.sessionColumnDefinitions.find((col) => col.key === key)?.label
             }}
           </th>
-          <th>操作</th>
+          <th>{{ t("common.actions") }}</th>
         </tr>
       </thead>
       <tbody>
@@ -108,7 +118,7 @@ function isMonoKey(key: string) {
                 class="btn btn-secondary btn-sm"
                 @click="c.openSessionDrawer(row.id)"
               >
-                详情
+                {{ t("common.details") }}
               </button>
               <button
                 class="btn btn-secondary btn-sm"
@@ -120,7 +130,7 @@ function isMonoKey(key: string) {
                   })
                 "
               >
-                关闭会话
+                {{ t("sessions.closeSessionBtn") }}
               </button>
             </div>
           </td>
@@ -130,10 +140,8 @@ function isMonoKey(key: string) {
   </div>
   <EmptyState
     v-else
-    :title="emptyTitle || '暂无匹配会话'"
-    :description="
-      emptyDescription || '调整筛选条件或等待 Agent 与 Controller 建立连接。'
-    "
+    :title="emptyTitle || t('sessions.emptyDefaultTitle')"
+    :description="emptyDescription || t('sessions.emptyDefaultDesc')"
   >
     <button
       v-if="showClearFilters"
@@ -141,7 +149,7 @@ function isMonoKey(key: string) {
       class="btn btn-secondary btn-sm empty-state-action"
       @click="$emit('clearFilters')"
     >
-      清除筛选
+      {{ t("sessions.clearFiltersBtn") }}
     </button>
   </EmptyState>
 </template>

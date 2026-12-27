@@ -11,8 +11,8 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$expectedMcpVersion = '0.2.0-preview.40'
-$expectedCredentialPromptVersion = '0.2.0-preview.8'
+$expectedMcpVersion = '0.2.0-preview.42'
+$expectedCredentialPromptVersion = '0.2.0-preview.9'
 $expectedToolTimeoutSec = 360
 $configPath = Join-Path $CodexHome 'config.toml'
 $installDirectory = Join-Path $CodexHome 'remoteops'

@@ -3236,18 +3236,16 @@ fn draw_button(panel: &Panel, di: &DRAWITEMSTRUCT) {
         let viewer_open = id == 338 && app.observer_visible();
         let log_filter_active = (324..=328).contains(&id) && state.filter == (id - 324) as usize;
         let lang_active = (id == 507 && !state.english) || (id == 508 && state.english);
-        let perm_active = if matches!(id, 422 | 423) && !disabled {
-            state
+        let perm_active = matches!(id, 422 | 423)
+            && !disabled
+            && state
                 .product
                 .as_ref()
                 .map_or((id == 423) == state.full, |p| match id {
                     422 => p.control_summary == p.t("逐项确认", "Step by step"),
                     423 => p.control_summary == p.t("完全控制", "Full access"),
                     _ => false,
-                })
-        } else {
-            false
-        };
+                });
         let (category_selected, category_running) = if (210..=215).contains(&id) {
             let category = observer_category(id);
             (

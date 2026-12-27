@@ -5,6 +5,15 @@ import vm from "node:vm";
 import ts from "typescript";
 import { createHash, webcrypto } from "node:crypto";
 import { reactive, toRaw } from "vue";
+import {
+  t,
+  locale,
+  setLocale,
+  onLocaleChange,
+  formatDateTime,
+  formatUptimeDuration,
+  translateBackendMessage,
+} from "../src/i18n/index.js";
 
 test("工具管理权限服务显式导入完成操作收尾函数", () => {
   const source = fs.readFileSync(
@@ -17,7 +26,8 @@ test("工具管理权限服务显式导入完成操作收尾函数", () => {
   );
 });
 
-function fixture() {
+function fixture(initialLocale = "zh-CN") {
+  setLocale(initialLocale, { persist: false });
   const source = ["store", "core", "mcp", "tools"]
     .map((name) =>
       fs.readFileSync(
@@ -35,6 +45,12 @@ function fixture() {
   const context = vm.createContext({
     reactive,
     toRaw,
+    t,
+    locale,
+    onLocaleChange,
+    formatDateTime,
+    formatUptimeDuration,
+    translateBackendMessage,
     crypto: webcrypto,
     structuredClone,
     TextEncoder,
@@ -622,7 +638,8 @@ test("非 HTTPS 环境下缺少 crypto.randomUUID 时仍能生成合规 UUID v4"
   assert.match(c.toasts[0].id, pattern);
 });
 
-function loadTcpForwardViewScript(apiFetchImpl) {
+function loadTcpForwardViewScript(apiFetchImpl, initialLocale = "zh-CN") {
+  setLocale(initialLocale, { persist: false });
   const sfc = fs.readFileSync(
     new URL("../src/views/TcpForwardView.vue", import.meta.url),
     "utf8",
@@ -660,6 +677,8 @@ function loadTcpForwardViewScript(apiFetchImpl) {
     onBeforeUnmount: () => {},
     state: { unsavedViews: new Set() },
     apiFetch: apiFetchImpl,
+    formatApiDate: formatDateTime,
+    t,
     randomUuid: () => "11111111-2222-4333-8444-555555555555",
     structuredClone,
     Date,
@@ -686,7 +705,7 @@ test("TCP 转发策略输入无效到期日期时保留原值并在保存时阻�
         rules: [
           {
             id: "rule-1",
-            host: "192.168.10.254",
+            host: "192.0.2.10",
             port: 443,
             agent_id: null,
             installation_id: null,

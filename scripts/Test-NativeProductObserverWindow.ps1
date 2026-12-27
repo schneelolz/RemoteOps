@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <# .SYNOPSIS 仅对本脚本自启的离线产品演示验证观察窗状态与生命周期；运行前须告知用户。 #>
 [CmdletBinding()]
 param(
@@ -219,7 +219,7 @@ try {
     $start=[Diagnostics.ProcessStartInfo]::new($exe);$start.UseShellExecute=$false;$start.CreateNoWindow=$true;$start.WorkingDirectory=$output;$start.RedirectStandardError=$true
     foreach($arg in @('--product-demo','--report',(Join-Path $output 'application-report.json'))){$start.ArgumentList.Add($arg)}
     foreach($key in @('APPDATA','LOCALAPPDATA','TEMP','TMP')){$dir=Join-Path $output $key.ToLowerInvariant();New-Item -ItemType Directory -Path $dir|Out-Null;$start.Environment[$key]=$dir}
-    foreach($key in @($start.Environment.Keys)){if($key -match '^(REMOTEOPS_|JLAI_)'){$null=$start.Environment.Remove($key)}}
+    foreach($key in @($start.Environment.Keys)){if($key -match '^REMOTEOPS_'){$null=$start.Environment.Remove($key)}}
     $app=[Diagnostics.Process]::Start($start);$applicationError=$app.StandardError.ReadToEndAsync();$identity=$app.StartTime.ToUniversalTime().ToString('o')
     Wait-Own 'main_created' { [ProductObserverProbe]::Windows($app.Id,$mainClass,$true).Count -eq 1 }
     $main=[ProductObserverProbe]::Windows($app.Id,$mainClass,$true)[0]

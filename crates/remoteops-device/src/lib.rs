@@ -28,6 +28,7 @@ mod windows_program;
 pub use file_commit::FileCommitControl;
 
 use std::{
+    collections::VecDeque,
     env,
     fs::OpenOptions as StdOpenOptions,
     io::{Read, Seek, SeekFrom, Write},
@@ -36,7 +37,7 @@ use std::{
     process::Stdio,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Instant,
 };
@@ -68,8 +69,284 @@ use zeroize::{Zeroize as _, Zeroizing};
 #[cfg(windows)]
 const WINDOWS_OEM_CODE_PAGE: u32 = 1;
 
-/// 单次命令允许产生的标准输出和标准错误总字节数。
+/// 单次命令允许在内存中保留的标准输出和标准错误总字节上限（头 2 MiB + 尾 2 MiB）。
 pub const MAX_COMMAND_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+// 命令结束补发尾部输出时的单分片最大字节数，避免单帧过大。
+const TAIL_STREAM_CHUNK_BYTES: usize = 16 * 1024;
+
+/// 按现有文件读权限位推导可执行权限位，避免在严格 `UMask`（如 `0077`）下越权开放组或其他用户权限。
+///
+/// 例如：`0o600 -> 0o700`、`0o640 -> 0o750`、`0o644 -> 0o755`。
+#[must_use]
+pub const fn executable_mode_from(current_mode: u32) -> u32 {
+    current_mode | ((current_mode & 0o444) >> 2) | 0o100
+}
+
+/// 命令输出头尾有界缓冲：总内存严格 ≤ `max_bytes`（默认 4 MiB = 前 2 MiB + 后 2 MiB）。
+///
+/// - 前 `head_limit` 字节完整保留并实时流式上报；
+/// - 超过 `head_limit` 后停止实时流式刷屏，转入环形尾部窗口（最大 `tail_limit` 字节）；
+/// - 总输出未超过 `max_bytes` 时完整无损补发尾部且不触发截断；
+/// - 超过 `max_bytes` 时持续排空管道直至命令自然退出（不强杀进程），结束时按 UTF-8 字符边界合并截断提示与尾部输出。
+#[derive(Debug)]
+struct HeadTailOutputBuffer {
+    head_limit: usize,
+    tail_limit: usize,
+    head_used: usize,
+    head_sealed: bool,
+    head_stdout: String,
+    head_stderr: String,
+    tail_stdout: VecDeque<u8>,
+    tail_stderr: VecDeque<u8>,
+    omitted_stdout_bytes: usize,
+    omitted_stderr_bytes: usize,
+}
+
+impl HeadTailOutputBuffer {
+    fn new(max_bytes: usize) -> Self {
+        let head_limit = max_bytes / 2;
+        let tail_limit = max_bytes.saturating_sub(head_limit);
+        Self {
+            head_limit,
+            tail_limit,
+            head_used: 0,
+            head_sealed: false,
+            head_stdout: String::new(),
+            head_stderr: String::new(),
+            tail_stdout: VecDeque::new(),
+            tail_stderr: VecDeque::new(),
+            omitted_stdout_bytes: 0,
+            omitted_stderr_bytes: 0,
+        }
+    }
+
+    #[cfg(test)]
+    fn buffered_bytes(&self) -> usize {
+        self.head_stdout.len()
+            + self.head_stderr.len()
+            + self.tail_stdout.len()
+            + self.tail_stderr.len()
+    }
+
+    fn push(
+        &mut self,
+        stderr: bool,
+        text: &str,
+        live_output: &mpsc::UnboundedSender<CommandOutputChunk>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        if !self.head_sealed {
+            let remaining_head = self.head_limit.saturating_sub(self.head_used);
+            if text.len() <= remaining_head {
+                self.push_head_part(stderr, text, live_output);
+                return;
+            }
+            let split = floor_char_boundary(text, remaining_head);
+            if split > 0 {
+                self.push_head_part(stderr, &text[..split], live_output);
+            }
+            self.head_sealed = true;
+            self.push_tail(stderr, &text[split..]);
+            return;
+        }
+        self.push_tail(stderr, text);
+    }
+
+    fn push_head_part(
+        &mut self,
+        stderr: bool,
+        part: &str,
+        live_output: &mpsc::UnboundedSender<CommandOutputChunk>,
+    ) {
+        if part.is_empty() {
+            return;
+        }
+        if stderr {
+            self.head_stderr.push_str(part);
+        } else {
+            self.head_stdout.push_str(part);
+        }
+        self.head_used = self.head_used.saturating_add(part.len());
+        let _ = live_output.send(CommandOutputChunk {
+            stderr,
+            text: part.to_owned(),
+        });
+    }
+
+    fn push_tail(&mut self, stderr: bool, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        if self.tail_limit == 0 {
+            if stderr {
+                self.omitted_stderr_bytes = self.omitted_stderr_bytes.saturating_add(text.len());
+            } else {
+                self.omitted_stdout_bytes = self.omitted_stdout_bytes.saturating_add(text.len());
+            }
+            return;
+        }
+        if text.len() >= self.tail_limit {
+            if stderr {
+                self.omitted_stderr_bytes = self
+                    .omitted_stderr_bytes
+                    .saturating_add(self.tail_stderr.len());
+                self.tail_stderr.clear();
+            } else {
+                self.omitted_stdout_bytes = self
+                    .omitted_stdout_bytes
+                    .saturating_add(self.tail_stdout.len());
+                self.tail_stdout.clear();
+            }
+            let start = ceil_char_boundary(text, text.len() - self.tail_limit);
+            if stderr {
+                self.omitted_stderr_bytes = self.omitted_stderr_bytes.saturating_add(start);
+                self.tail_stderr.extend(&text.as_bytes()[start..]);
+            } else {
+                self.omitted_stdout_bytes = self.omitted_stdout_bytes.saturating_add(start);
+                self.tail_stdout.extend(&text.as_bytes()[start..]);
+            }
+        } else if stderr {
+            self.tail_stderr.extend(text.as_bytes());
+        } else {
+            self.tail_stdout.extend(text.as_bytes());
+        }
+
+        while self
+            .tail_stdout
+            .len()
+            .saturating_add(self.tail_stderr.len())
+            > self.tail_limit
+        {
+            let excess = self
+                .tail_stdout
+                .len()
+                .saturating_add(self.tail_stderr.len())
+                - self.tail_limit;
+            // 优先从较长流前端淘汰，避免单路海量日志把另一路简短报错挤掉。
+            if self.tail_stdout.len() >= self.tail_stderr.len() {
+                let dropped = drop_front_utf8(&mut self.tail_stdout, excess);
+                self.omitted_stdout_bytes = self.omitted_stdout_bytes.saturating_add(dropped);
+            } else {
+                let dropped = drop_front_utf8(&mut self.tail_stderr, excess);
+                self.omitted_stderr_bytes = self.omitted_stderr_bytes.saturating_add(dropped);
+            }
+        }
+    }
+
+    fn finish(
+        mut self,
+        live_output: &mpsc::UnboundedSender<CommandOutputChunk>,
+    ) -> (String, String, bool, usize) {
+        let omitted_bytes = self
+            .omitted_stdout_bytes
+            .saturating_add(self.omitted_stderr_bytes);
+        let truncated = omitted_bytes > 0;
+        let notice = truncated.then(|| {
+            format!(
+                "\n... [输出超过 4 MiB 上限，已省略中间 {omitted_bytes} 字节，保留首尾输出，命令已完整执行] ...\n"
+            )
+        });
+
+        let stdout = finish_head_tail_stream(
+            false,
+            std::mem::take(&mut self.head_stdout),
+            std::mem::take(&mut self.tail_stdout),
+            self.omitted_stdout_bytes > 0,
+            notice.as_deref(),
+            live_output,
+        );
+        let stderr = finish_head_tail_stream(
+            true,
+            std::mem::take(&mut self.head_stderr),
+            std::mem::take(&mut self.tail_stderr),
+            self.omitted_stderr_bytes > 0,
+            notice.as_deref(),
+            live_output,
+        );
+        (stdout, stderr, truncated, omitted_bytes)
+    }
+}
+
+fn finish_head_tail_stream(
+    stderr: bool,
+    mut head: String,
+    tail: VecDeque<u8>,
+    stream_truncated: bool,
+    notice: Option<&str>,
+    live_output: &mpsc::UnboundedSender<CommandOutputChunk>,
+) -> String {
+    if stream_truncated && let Some(marker) = notice {
+        head.push_str(marker);
+        let _ = live_output.send(CommandOutputChunk {
+            stderr,
+            text: marker.to_owned(),
+        });
+    }
+    if !tail.is_empty() {
+        let tail_bytes: Vec<u8> = tail.into_iter().collect();
+        let tail_text = String::from_utf8(tail_bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned());
+        emit_chunked_output(live_output, stderr, &tail_text);
+        head.push_str(&tail_text);
+    }
+    head
+}
+
+fn emit_chunked_output(
+    live_output: &mpsc::UnboundedSender<CommandOutputChunk>,
+    stderr: bool,
+    text: &str,
+) {
+    let mut offset = 0;
+    while offset < text.len() {
+        let remaining = &text[offset..];
+        let mut end = floor_char_boundary(remaining, TAIL_STREAM_CHUNK_BYTES);
+        if end == 0 {
+            end = remaining
+                .chars()
+                .next()
+                .map_or(remaining.len(), char::len_utf8);
+        }
+        let _ = live_output.send(CommandOutputChunk {
+            stderr,
+            text: remaining[..end].to_owned(),
+        });
+        offset += end;
+    }
+}
+
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut boundary = index.min(text.len());
+    while boundary > 0 && !text.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    boundary
+}
+
+fn ceil_char_boundary(text: &str, index: usize) -> usize {
+    let mut boundary = index.min(text.len());
+    while boundary < text.len() && !text.is_char_boundary(boundary) {
+        boundary += 1;
+    }
+    boundary
+}
+
+fn drop_front_utf8(deque: &mut VecDeque<u8>, min_drop: usize) -> usize {
+    let drop_count = min_drop.min(deque.len());
+    deque.drain(..drop_count);
+    let mut dropped = drop_count;
+    while deque
+        .front()
+        .is_some_and(|byte| (byte & 0b1100_0000) == 0b1000_0000)
+    {
+        deque.pop_front();
+        dropped += 1;
+    }
+    dropped
+}
 
 // 请求标识用于输出分帧，必须保持解析窗口有界（Agent 当前使用 UUID）。
 const MAX_SHELL_COMMAND_TAG_BYTES: usize = 128;
@@ -395,6 +672,12 @@ pub struct CommandResult {
     pub stderr: String,
     /// 进程退出码。
     pub exit_code: Option<i32>,
+    /// 本次命令输出是否超过 4 MiB 上限并进行了头尾截断。
+    #[serde(default)]
+    pub truncated: bool,
+    /// 头尾截断时被省略的中间字节数；未截断时为 0。
+    #[serde(default)]
+    pub omitted_bytes: usize,
 }
 
 /// 一次 SSH 执行的实际后端及可确认的诊断，不依赖终端关键词推断阶段。
@@ -991,17 +1274,17 @@ impl SystemInteractiveShellSession {
     ) -> Result<CommandResult, DeviceError> {
         let mut stdout = InteractiveShellOutput::new(marker, state.output_encoding, false);
         let mut stderr = InteractiveShellOutput::new(marker, state.output_encoding, true);
-        let mut output_bytes = 0;
+        let mut output_buffer = HeadTailOutputBuffer::new(MAX_COMMAND_OUTPUT_BYTES);
         stdout.push(
             &std::mem::take(&mut state.stdout_pending),
-            &mut output_bytes,
+            &mut output_buffer,
             output,
-        )?;
+        );
         stderr.push(
             &std::mem::take(&mut state.stderr_pending),
-            &mut output_bytes,
+            &mut output_buffer,
             output,
-        )?;
+        );
         let mut stdout_buffer = [0_u8; 4096];
         let mut stderr_buffer = [0_u8; 4096];
         let mut written = 0;
@@ -1023,10 +1306,14 @@ impl SystemInteractiveShellSession {
                 }
                 state.stdout_pending = stdout.pending;
                 state.stderr_pending = stderr.pending;
+                let (stdout_text, stderr_text, truncated, omitted_bytes) =
+                    output_buffer.finish(output);
                 return Ok(CommandResult {
-                    stdout: stdout.collected,
-                    stderr: stderr.collected,
+                    stdout: stdout_text,
+                    stderr: stderr_text,
                     exit_code: Some(stdout_code),
+                    truncated,
+                    omitted_bytes,
                 });
             }
             if let Some(code) = exit_status
@@ -1034,10 +1321,14 @@ impl SystemInteractiveShellSession {
                 && stderr.finished()
             {
                 if is_explicit_shell_exit(state.shell, command) {
+                    let (stdout_text, stderr_text, truncated, omitted_bytes) =
+                        output_buffer.finish(output);
                     return Ok(CommandResult {
-                        stdout: stdout.collected,
-                        stderr: stderr.collected,
+                        stdout: stdout_text,
+                        stderr: stderr_text,
                         exit_code: code,
+                        truncated,
+                        omitted_bytes,
                     });
                 }
                 return Err(DeviceError::Operation(format!(
@@ -1071,17 +1362,17 @@ impl SystemInteractiveShellSession {
                 count = state.stdout.read(&mut stdout_buffer), if !stdout.finished() => {
                     let count = count.map_err(|error| DeviceError::Operation(error.to_string()))?;
                     if count == 0 {
-                        stdout.finish(&mut output_bytes, output)?;
+                        stdout.finish(&mut output_buffer, output);
                     } else {
-                        stdout.push(&stdout_buffer[..count], &mut output_bytes, output)?;
+                        stdout.push(&stdout_buffer[..count], &mut output_buffer, output);
                     }
                 }
                 count = state.stderr.read(&mut stderr_buffer), if !stderr.finished() => {
                     let count = count.map_err(|error| DeviceError::Operation(error.to_string()))?;
                     if count == 0 {
-                        stderr.finish(&mut output_bytes, output)?;
+                        stderr.finish(&mut output_buffer, output);
                     } else {
-                        stderr.push(&stderr_buffer[..count], &mut output_bytes, output)?;
+                        stderr.push(&stderr_buffer[..count], &mut output_buffer, output);
                     }
                 }
             }
@@ -1117,7 +1408,6 @@ struct InteractiveShellOutput {
     marker: Vec<u8>,
     pending: Vec<u8>,
     decoder: ProcessOutputDecoder,
-    collected: String,
     stderr: bool,
     eof: bool,
     exit_code: Option<i32>,
@@ -1129,7 +1419,6 @@ impl InteractiveShellOutput {
             marker: marker.as_bytes().to_vec(),
             pending: Vec::new(),
             decoder: ProcessOutputDecoder::new(encoding),
-            collected: String::new(),
             stderr,
             eof: false,
             exit_code: None,
@@ -1143,42 +1432,32 @@ impl InteractiveShellOutput {
     fn emit(
         &mut self,
         count: usize,
-        output_bytes: &mut usize,
+        output_buffer: &mut HeadTailOutputBuffer,
         output: &mpsc::UnboundedSender<CommandOutputChunk>,
-    ) -> Result<(), DeviceError> {
-        *output_bytes = output_bytes.saturating_add(count);
-        if *output_bytes > MAX_COMMAND_OUTPUT_BYTES {
-            return Err(DeviceError::OutputLimit {
-                limit: MAX_COMMAND_OUTPUT_BYTES,
-            });
+    ) {
+        if count == 0 {
+            return;
         }
         let bytes = self.pending.drain(..count).collect::<Vec<_>>();
         let text = self.decoder.push(&bytes, false);
-        self.emit_text(text, output);
-        Ok(())
+        output_buffer.push(self.stderr, &text, output);
     }
 
-    fn emit_text(&mut self, text: String, output: &mpsc::UnboundedSender<CommandOutputChunk>) {
-        if !text.is_empty() {
-            self.collected.push_str(&text);
-            let _ = output.send(CommandOutputChunk {
-                stderr: self.stderr,
-                text,
-            });
-        }
-    }
-
-    fn flush_decoder(&mut self, output: &mpsc::UnboundedSender<CommandOutputChunk>) {
+    fn flush_decoder(
+        &mut self,
+        output_buffer: &mut HeadTailOutputBuffer,
+        output: &mpsc::UnboundedSender<CommandOutputChunk>,
+    ) {
         let text = self.decoder.push(&[], true);
-        self.emit_text(text, output);
+        output_buffer.push(self.stderr, &text, output);
     }
 
     fn push(
         &mut self,
         bytes: &[u8],
-        output_bytes: &mut usize,
+        output_buffer: &mut HeadTailOutputBuffer,
         output: &mpsc::UnboundedSender<CommandOutputChunk>,
-    ) -> Result<(), DeviceError> {
+    ) {
         self.pending.extend_from_slice(bytes);
         while !self.pending.is_empty() && self.exit_code.is_none() {
             let marker_index = self
@@ -1190,10 +1469,10 @@ impl InteractiveShellOutput {
                     .rev()
                     .find(|&count| self.pending.ends_with(&self.marker[..count]))
                     .unwrap_or(0);
-                self.emit(self.pending.len() - retained, output_bytes, output)?;
+                self.emit(self.pending.len() - retained, output_buffer, output);
                 break;
             };
-            self.emit(marker_index, output_bytes, output)?;
+            self.emit(marker_index, output_buffer, output);
             let suffix = &self.pending[self.marker.len()..];
             if let Some(end) = suffix.iter().position(|&byte| byte == b'\n') {
                 let code = suffix[..end].strip_suffix(b"\r").unwrap_or(&suffix[..end]);
@@ -1204,27 +1483,25 @@ impl InteractiveShellOutput {
                 {
                     self.exit_code = Some(code);
                     self.pending.drain(..=self.marker.len() + end);
-                    self.flush_decoder(output);
+                    self.flush_decoder(output_buffer, output);
                     break;
                 }
             } else if suffix.len() <= 12 {
                 break;
             }
             // marker 相似文本仍是用户输出；不允许畸形候选无限累积。
-            self.emit(1, output_bytes, output)?;
+            self.emit(1, output_buffer, output);
         }
-        Ok(())
     }
 
     fn finish(
         &mut self,
-        output_bytes: &mut usize,
+        output_buffer: &mut HeadTailOutputBuffer,
         output: &mpsc::UnboundedSender<CommandOutputChunk>,
-    ) -> Result<(), DeviceError> {
-        self.emit(self.pending.len(), output_bytes, output)?;
-        self.flush_decoder(output);
+    ) {
+        self.emit(self.pending.len(), output_buffer, output);
+        self.flush_decoder(output_buffer, output);
         self.eof = true;
-        Ok(())
     }
 }
 
@@ -1241,6 +1518,8 @@ pub struct SystemFileUploadSession {
     expected_sha256: Arc<str>,
     /// 是否允许替换既有普通文件。
     overwrite: bool,
+    /// 上传到 Unix/Linux 目标后是否赋予可执行权限位。
+    executable: bool,
     /// 已按顺序写入的字节数。
     written: Arc<Mutex<u64>>,
 }
@@ -1326,6 +1605,7 @@ impl SystemFileUploadSession {
         let expected_size = self.expected_size;
         let expected_sha256 = Arc::clone(&self.expected_sha256);
         let overwrite = self.overwrite;
+        let executable = self.executable;
         let written = Arc::clone(&self.written);
         let _cancel = control.cancel_on_drop();
         let worker = control.worker()?;
@@ -1349,6 +1629,7 @@ impl SystemFileUploadSession {
                         "上传文件 SHA-256 校验失败".to_owned(),
                     ));
                 }
+                apply_executable_permission(&temporary, executable)?;
                 control.begin_commit()?;
                 commit_temporary_file(&temporary, &destination, overwrite)?;
                 Ok(actual_hash)
@@ -1556,6 +1837,22 @@ impl SystemDevice {
         expected_sha256: &str,
         overwrite: bool,
     ) -> Result<SystemFileUploadSession, DeviceError> {
+        self.begin_file_upload_with_mode(path, expected_size, expected_sha256, overwrite, false)
+    }
+
+    /// 创建一次限定在交换目录内的分块上传会话，并可选在 Unix/Linux 落盘时赋予可执行位。
+    ///
+    /// # Errors
+    ///
+    /// 当目标路径、大小、哈希或既有文件状态不合法时返回错误。
+    pub fn begin_file_upload_with_mode(
+        &self,
+        path: &str,
+        expected_size: u64,
+        expected_sha256: &str,
+        overwrite: bool,
+        executable: bool,
+    ) -> Result<SystemFileUploadSession, DeviceError> {
         if expected_sha256.len() != 64
             || !expected_sha256.bytes().all(|byte| byte.is_ascii_hexdigit())
         {
@@ -1584,6 +1881,7 @@ impl SystemDevice {
             expected_size,
             expected_sha256: Arc::from(expected_sha256.to_ascii_lowercase()),
             overwrite,
+            executable,
             written: Arc::new(Mutex::new(0)),
         })
     }
@@ -1599,6 +1897,22 @@ impl SystemDevice {
         overwrite: bool,
         control: &FileCommitControl,
     ) -> Result<(), DeviceError> {
+        self.write_file_with_control_and_mode(path, bytes, overwrite, false, control)
+            .await
+    }
+
+    /// 写入文件，在发布前允许协作取消，并可选在 Unix/Linux 落盘时赋予可执行位。
+    ///
+    /// # Errors
+    /// 当路径无效、取消获胜、目标已存在或写入失败时返回错误。
+    pub async fn write_file_with_control_and_mode(
+        &self,
+        path: &str,
+        bytes: &[u8],
+        overwrite: bool,
+        executable: bool,
+        control: &FileCommitControl,
+    ) -> Result<(), DeviceError> {
         let resolved = resolve_transfer_destination(self.transfer_root(), path)?;
         let bytes = bytes.to_vec();
         let _cancel = control.cancel_on_drop();
@@ -1606,7 +1920,7 @@ impl SystemDevice {
         let control = control.clone();
         tokio::task::spawn_blocking(move || {
             let _worker = worker;
-            write_file_no_follow(&resolved, &bytes, overwrite, &control)
+            write_file_no_follow(&resolved, &bytes, overwrite, executable, &control)
         })
         .await
         .map_err(|error| DeviceError::Operation(error.to_string()))?
@@ -2138,25 +2452,21 @@ impl SystemDevice {
             .stderr()
             .take()
             .ok_or_else(|| DeviceError::Operation("无法取得进程标准错误".to_owned()))?;
-        let output_bytes = Arc::new(AtomicUsize::new(0));
-        let output_exceeded = Arc::new(AtomicBool::new(false));
-        let output_limit_notify = Arc::new(Notify::new());
+        let output_buffer = Arc::new(Mutex::new(HeadTailOutputBuffer::new(
+            MAX_COMMAND_OUTPUT_BYTES,
+        )));
         let stdout_task = tokio::spawn(read_process_output(
             stdout,
             false,
             output.clone(),
-            output_bytes.clone(),
-            output_exceeded.clone(),
-            output_limit_notify.clone(),
+            Arc::clone(&output_buffer),
             output_encoding,
         ));
         let stderr_task = tokio::spawn(read_process_output(
             stderr,
             true,
-            output,
-            output_bytes,
-            output_exceeded.clone(),
-            output_limit_notify.clone(),
+            output.clone(),
+            Arc::clone(&output_buffer),
             output_encoding,
         ));
         let deadline = tokio::time::sleep(Duration::from_secs(timeout_seconds.max(1)));
@@ -2164,14 +2474,6 @@ impl SystemDevice {
         let status = tokio::select! {
             result = child.wait_with_password(credential) => {
                 result.map_err(|error| DeviceError::Operation(error.to_string()))?
-            }
-            () = output_limit_notify.notified() => {
-                terminate_process_tree(&mut child).await?;
-                let _ = stdout_task.await;
-                let _ = stderr_task.await;
-                return Err(DeviceError::OutputLimit {
-                    limit: MAX_COMMAND_OUTPUT_BYTES,
-                });
             }
             () = &mut deadline => {
                 terminate_process_tree(&mut child).await?;
@@ -2181,21 +2483,25 @@ impl SystemDevice {
             }
         };
         drop(child);
-        let stdout = stdout_task
+        stdout_task
             .await
             .map_err(|error| DeviceError::Operation(error.to_string()))??;
-        let stderr = stderr_task
+        stderr_task
             .await
             .map_err(|error| DeviceError::Operation(error.to_string()))??;
-        if output_exceeded.load(Ordering::Acquire) {
-            return Err(DeviceError::OutputLimit {
-                limit: MAX_COMMAND_OUTPUT_BYTES,
-            });
-        }
+        let buffer = {
+            let mut guard = output_buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::replace(&mut *guard, HeadTailOutputBuffer::new(0))
+        };
+        let (stdout, stderr, truncated, omitted_bytes) = buffer.finish(&output);
         Ok(CommandResult {
             stdout,
             stderr,
             exit_code: status.code(),
+            truncated,
+            omitted_bytes,
         })
     }
 }
@@ -2657,6 +2963,8 @@ impl SystemProvider for SystemDevice {
                         exit_code: started.exit_code,
                         stdout: format!("{}{}", stopped.stdout, started.stdout),
                         stderr: format!("{}{}", stopped.stderr, started.stderr),
+                        truncated: stopped.truncated || started.truncated,
+                        omitted_bytes: stopped.omitted_bytes.saturating_add(started.omitted_bytes),
                     })
                 }
             };
@@ -3549,6 +3857,7 @@ fn write_file_no_follow(
     path: &Path,
     bytes: &[u8],
     overwrite: bool,
+    executable: bool,
     control: &FileCommitControl,
 ) -> Result<(), DeviceError> {
     control.checkpoint()?;
@@ -3565,6 +3874,7 @@ fn write_file_no_follow(
         file.sync_all()
             .map_err(|error| DeviceError::Operation(error.to_string()))?;
         drop(file);
+        apply_executable_permission(&temporary, executable)?;
         control.begin_commit()?;
         commit_temporary_file(&temporary, path, overwrite)
     })();
@@ -3572,6 +3882,35 @@ fn write_file_no_follow(
         let _ = std::fs::remove_file(&temporary);
     }
     result
+}
+
+#[cfg(unix)]
+fn apply_executable_permission(path: &Path, executable: bool) -> Result<(), DeviceError> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    if !executable {
+        return Ok(());
+    }
+
+    // 通过 O_NOFOLLOW 打开已写入的常规文件，避免符号链接竞态。
+    let file = open_existing_no_follow(path, false)?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| DeviceError::Operation(error.to_string()))?;
+    if !metadata.is_file() {
+        return Err(DeviceError::InvalidInput(
+            "只允许为普通文件设置可执行权限".to_owned(),
+        ));
+    }
+    let next_mode = executable_mode_from(metadata.permissions().mode() & 0o7777);
+    file.set_permissions(std::fs::Permissions::from_mode(next_mode))
+        .map_err(|error| DeviceError::Operation(error.to_string()))
+}
+
+#[cfg(not(unix))]
+#[allow(clippy::unnecessary_wraps)]
+fn apply_executable_permission(_path: &Path, _executable: bool) -> Result<(), DeviceError> {
+    Ok(())
 }
 
 fn create_temporary_file(destination: &Path) -> Result<PathBuf, DeviceError> {
@@ -3914,15 +4253,12 @@ async fn read_process_output<R>(
     mut reader: R,
     stderr: bool,
     output: mpsc::UnboundedSender<CommandOutputChunk>,
-    output_bytes: Arc<AtomicUsize>,
-    output_exceeded: Arc<AtomicBool>,
-    output_limit_notify: Arc<Notify>,
+    output_buffer: Arc<Mutex<HeadTailOutputBuffer>>,
     output_encoding: ProcessOutputEncoding,
-) -> Result<String, DeviceError>
+) -> Result<(), DeviceError>
 where
     R: TokioAsyncRead + Unpin,
 {
-    let mut collected = String::new();
     let mut decoder = ProcessOutputDecoder::new(output_encoding);
     let mut buffer = vec![0_u8; 4096];
     loop {
@@ -3933,26 +4269,22 @@ where
         if count == 0 {
             break;
         }
-        let previous = output_bytes.fetch_add(count, Ordering::AcqRel);
-        let remaining = MAX_COMMAND_OUTPUT_BYTES.saturating_sub(previous);
-        let accepted = remaining.min(count);
-        if accepted > 0 {
-            let text = decoder.push(&buffer[..accepted], false);
-            if !text.is_empty() {
-                collected.push_str(&text);
-                let _ = output.send(CommandOutputChunk { stderr, text });
-            }
-        }
-        if accepted < count && !output_exceeded.swap(true, Ordering::AcqRel) {
-            output_limit_notify.notify_one();
+        let text = decoder.push(&buffer[..count], false);
+        if !text.is_empty() {
+            let mut guard = output_buffer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push(stderr, &text, &output);
         }
     }
     let text = decoder.push(&[], true);
     if !text.is_empty() {
-        collected.push_str(&text);
-        let _ = output.send(CommandOutputChunk { stderr, text });
+        let mut guard = output_buffer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.push(stderr, &text, &output);
     }
-    Ok(collected)
+    Ok(())
 }
 
 fn interactive_command_payload(shell: ShellKind, command: &str, marker: &str) -> String {
@@ -4708,33 +5040,147 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rejects_command_output_above_limit() {
+    async fn truncates_command_output_above_limit_with_head_tail_without_killing_process() {
         let device = SystemDevice::new();
+        let middle_len = MAX_COMMAND_OUTPUT_BYTES + 65_536;
         let (shell, command) = if cfg!(windows) {
             (
                 ShellKind::WindowsPowerShell,
-                format!(
-                    "[Console]::Out.Write(('x' * {}))",
-                    MAX_COMMAND_OUTPUT_BYTES + 4096
-                ),
+                format!("[Console]::Out.Write('HEAD_MARK_' + ('x' * {middle_len}) + '_TAIL_MARK')"),
             )
         } else {
             (
                 ShellKind::System,
-                format!("yes x | head -c {}", MAX_COMMAND_OUTPUT_BYTES + 4096),
+                format!(
+                    "printf 'HEAD_MARK_'; yes x | tr -d '\\n' | head -c {middle_len}; printf '_TAIL_MARK'"
+                ),
             )
         };
-        let error = device
-            .run(shell, &command, 20)
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let result = device
+            .run_streaming(shell, &command, 30, sender)
             .await
-            .expect_err("超量输出应被中断");
+            .expect("超 4 MiB 输出应正常完成而不被强杀");
 
-        assert!(matches!(
-            error,
-            DeviceError::OutputLimit {
-                limit: MAX_COMMAND_OUTPUT_BYTES
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.truncated);
+        assert!(result.omitted_bytes > 0);
+        assert!(result.stdout.starts_with("HEAD_MARK_"));
+        assert!(result.stdout.ends_with("_TAIL_MARK"));
+        assert!(result.stdout.contains(&format!(
+            "输出超过 4 MiB 上限，已省略中间 {} 字节，保留首尾输出，命令已完整执行",
+            result.omitted_bytes
+        )));
+        assert!(result.stdout.len() <= MAX_COMMAND_OUTPUT_BYTES + 256);
+
+        let mut streamed = String::new();
+        while let Ok(chunk) = receiver.try_recv() {
+            assert!(!chunk.stderr);
+            streamed.push_str(&chunk.text);
+        }
+        assert_eq!(streamed, result.stdout);
+    }
+
+    #[test]
+    fn executable_mode_from_respects_existing_read_bits_and_owner_exec() {
+        assert_eq!(executable_mode_from(0o600), 0o700);
+        assert_eq!(executable_mode_from(0o640), 0o750);
+        assert_eq!(executable_mode_from(0o644), 0o755);
+        assert_eq!(executable_mode_from(0o200), 0o300);
+        assert_eq!(executable_mode_from(0o100_600), 0o100_700);
+        assert_eq!(executable_mode_from(0o100_644), 0o100_755);
+    }
+
+    #[tokio::test]
+    async fn upload_executable_flag_works_for_single_and_chunked_uploads() {
+        let directory = TestDirectory::new("upload-executable");
+        let device = SystemDevice::with_transfer_root(&directory.0).expect("应创建受限设备适配器");
+        let control = FileCommitControl::default();
+        device
+            .write_file_with_control_and_mode(
+                "single.sh",
+                b"#!/bin/sh\necho ok\n",
+                false,
+                true,
+                &control,
+            )
+            .await
+            .expect("单帧可执行上传应成功");
+
+        let chunked_bytes = b"#!/bin/sh\necho chunked\n";
+        let hash = format!("{:x}", Sha256::digest(chunked_bytes));
+        let upload = device
+            .begin_file_upload_with_mode(
+                "chunked.sh",
+                chunked_bytes.len() as u64,
+                &hash,
+                false,
+                true,
+            )
+            .expect("分块可执行上传初始化应成功");
+        upload
+            .write_chunk(0, chunked_bytes)
+            .await
+            .expect("分块写入应成功");
+        upload.complete().await.expect("分块可执行上传提交应成功");
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            for file_name in ["single.sh", "chunked.sh"] {
+                let mode = std::fs::metadata(directory.0.join(file_name))
+                    .expect("应读取元数据")
+                    .permissions()
+                    .mode();
+                assert_ne!(mode & 0o100, 0, "{file_name} 应具有所有者执行位");
             }
-        ));
+        }
+    }
+
+    #[test]
+    fn head_tail_buffer_preserves_utf8_boundaries_and_bounds_total_memory() {
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        // 使用 64 字节上限验证前 32B + 后 32B 行为（含 3 字节中文字符边界）。
+        let mut buffer = HeadTailOutputBuffer::new(64);
+        buffer.push(false, "头部中文测试1234567890", &sender);
+        assert!(buffer.buffered_bytes() <= 64);
+        for _ in 0..20 {
+            buffer.push(false, "中间省略内容中文", &sender);
+            assert!(buffer.buffered_bytes() <= 64);
+        }
+        buffer.push(false, "尾部保留中文END", &sender);
+        assert!(buffer.buffered_bytes() <= 64);
+        let (stdout, stderr, truncated, omitted) = buffer.finish(&sender);
+        assert!(truncated);
+        assert!(omitted > 0);
+        assert_eq!(stderr, "");
+        assert!(stdout.starts_with("头部中文"));
+        assert!(stdout.ends_with("尾部保留中文END"));
+        assert!(stdout.contains(&format!("已省略中间 {omitted} 字节")));
+        assert!(!stdout.contains('\u{fffd}'));
+
+        let mut streamed = String::new();
+        while let Ok(chunk) = receiver.try_recv() {
+            streamed.push_str(&chunk.text);
+        }
+        assert_eq!(streamed, stdout);
+
+        // 总输出在上限内（超过一半但不超过总额）时必须无损完整保留且不标记截断。
+        let (sender2, mut receiver2) = mpsc::unbounded_channel();
+        let mut lossless = HeadTailOutputBuffer::new(64);
+        lossless.push(false, "1234567890123456789012345678901234567890", &sender2);
+        lossless.push(false, "abcdefghij", &sender2);
+        let (out2, err2, trunc2, omit2) = lossless.finish(&sender2);
+        assert!(!trunc2);
+        assert_eq!(omit2, 0);
+        assert_eq!(out2, "1234567890123456789012345678901234567890abcdefghij");
+        assert_eq!(err2, "");
+        let mut streamed2 = String::new();
+        while let Ok(chunk) = receiver2.try_recv() {
+            streamed2.push_str(&chunk.text);
+        }
+        assert_eq!(streamed2, out2);
     }
 
     #[test]
@@ -4914,6 +5360,8 @@ mod tests {
                 stdout: "remote-output".to_owned(),
                 stderr: format!("{text} synthetic-sensitive"),
                 exit_code: Some(1),
+                truncated: false,
+                omitted_bytes: 0,
             };
             let actual = classify_ssh_result("fixture", Ok(original.clone())).unwrap();
             assert_eq!(actual, original);
@@ -4928,6 +5376,8 @@ mod tests {
             stdout: String::new(),
             stderr: "cat: file: Permission denied".to_owned(),
             exit_code: Some(2),
+            truncated: false,
+            omitted_bytes: 0,
         };
         assert_eq!(
             classify_ssh_result("fixture", Ok(remote.clone())).unwrap(),
@@ -5170,17 +5620,16 @@ mod tests {
         for split in 0..=wire.len() {
             let (sender, mut receiver) = mpsc::unbounded_channel();
             let mut stream = InteractiveShellOutput::new(marker, ProcessOutputEncoding::Utf8, true);
-            let mut bytes = 0;
-            stream
-                .push(&wire.as_bytes()[..split], &mut bytes, &sender)
-                .unwrap();
-            stream
-                .push(&wire.as_bytes()[split..], &mut bytes, &sender)
-                .unwrap();
-            assert_eq!(stream.collected, prefix, "split {split}");
+            let mut output_buffer = HeadTailOutputBuffer::new(MAX_COMMAND_OUTPUT_BYTES);
+            stream.push(&wire.as_bytes()[..split], &mut output_buffer, &sender);
+            stream.push(&wire.as_bytes()[split..], &mut output_buffer, &sender);
+            let (stdout, stderr, truncated, omitted) = output_buffer.finish(&sender);
+            assert_eq!(stdout, "");
+            assert_eq!(stderr, prefix, "split {split}");
+            assert!(!truncated);
+            assert_eq!(omitted, 0);
             assert_eq!(stream.exit_code, Some(i32::MIN));
             assert_eq!(stream.pending, b"next-command");
-            assert_eq!(bytes, prefix.len());
             let mut streamed = String::new();
             while let Ok(chunk) = receiver.try_recv() {
                 assert!(chunk.stderr);
@@ -5197,61 +5646,75 @@ mod tests {
         let (sender, receiver) = mpsc::unbounded_channel();
         drop(receiver);
         let malformed = format!("{marker}{}", "7".repeat(8192));
-        let mut bytes = 0;
+        let mut output_buffer = HeadTailOutputBuffer::new(MAX_COMMAND_OUTPUT_BYTES);
         for byte in malformed.bytes() {
-            stream.push(&[byte], &mut bytes, &sender).unwrap();
+            stream.push(&[byte], &mut output_buffer, &sender);
             assert!(stream.pending.len() <= marker.len() + 12);
         }
-        stream.finish(&mut bytes, &sender).unwrap();
-        assert_eq!(stream.collected, malformed);
+        stream.finish(&mut output_buffer, &sender);
+        let (stdout, stderr, truncated, omitted) = output_buffer.finish(&sender);
+        assert_eq!(stdout, malformed);
+        assert_eq!(stderr, "");
+        assert!(!truncated);
+        assert_eq!(omitted, 0);
         assert_eq!(stream.exit_code, None);
-        assert_eq!(bytes, malformed.len());
     }
 
     #[test]
-    fn persistent_shell_streams_share_a_raw_byte_limit() {
+    fn persistent_shell_streams_share_bounded_head_tail_budget_without_losing_marker() {
         let marker = "__REMOTEOPS_DONE_limit__";
         let (sender, receiver) = mpsc::unbounded_channel();
         drop(receiver);
         let mut stdout = InteractiveShellOutput::new(marker, ProcessOutputEncoding::Utf8, false);
         let mut stderr = InteractiveShellOutput::new(marker, ProcessOutputEncoding::Utf8, true);
-        let mut bytes = 0;
-        // 非 UTF-8 字节损失解码后变长，预算仍依据原始字节。
-        let chunk = [0xff; 4096];
-        for index in 0..MAX_COMMAND_OUTPUT_BYTES / chunk.len() {
+        let mut output_buffer = HeadTailOutputBuffer::new(MAX_COMMAND_OUTPUT_BYTES);
+        let chunk = [b'a'; 4096];
+        for index in 0..(MAX_COMMAND_OUTPUT_BYTES / chunk.len()) + 32 {
             let stream = if index % 2 == 0 {
                 &mut stdout
             } else {
                 &mut stderr
             };
-            stream.push(&chunk, &mut bytes, &sender).unwrap();
+            stream.push(&chunk, &mut output_buffer, &sender);
             assert!(stream.pending.len() <= marker.len() + 12);
+            assert!(output_buffer.buffered_bytes() <= MAX_COMMAND_OUTPUT_BYTES);
         }
-        assert_eq!(bytes, MAX_COMMAND_OUTPUT_BYTES);
-        assert!(matches!(
-            stderr.push(b"x", &mut bytes, &sender),
-            Err(DeviceError::OutputLimit { .. })
-        ));
+        let done = format!("{marker}0\n");
+        stdout.push(done.as_bytes(), &mut output_buffer, &sender);
+        stderr.push(done.as_bytes(), &mut output_buffer, &sender);
+        assert_eq!(stdout.exit_code, Some(0));
+        assert_eq!(stderr.exit_code, Some(0));
+        let (out_text, err_text, truncated, omitted) = output_buffer.finish(&sender);
+        assert!(truncated);
+        assert!(omitted >= 32 * chunk.len());
+        assert!(out_text.contains("输出超过 4 MiB 上限"));
+        assert!(err_text.contains("输出超过 4 MiB 上限"));
     }
 
     #[cfg(not(windows))]
     #[test]
-    fn persistent_shell_limit_counts_filtered_terminal_bytes() {
+    fn persistent_shell_filtered_terminal_bytes_do_not_bloat_or_abort() {
         let marker = "__REMOTEOPS_DONE_escape-limit__";
         let (sender, receiver) = mpsc::unbounded_channel();
         drop(receiver);
         let mut stream =
             InteractiveShellOutput::new(marker, ProcessOutputEncoding::PlainUtf8, false);
-        let mut bytes = 0;
+        let mut output_buffer = HeadTailOutputBuffer::new(MAX_COMMAND_OUTPUT_BYTES);
         let chunk = b"\x1b[0m".repeat(1024);
-        for _ in 0..MAX_COMMAND_OUTPUT_BYTES / chunk.len() {
-            stream.push(&chunk, &mut bytes, &sender).unwrap();
+        for _ in 0..(MAX_COMMAND_OUTPUT_BYTES / chunk.len()) + 4 {
+            stream.push(&chunk, &mut output_buffer, &sender);
+            assert_eq!(output_buffer.buffered_bytes(), 0);
         }
-        assert_eq!(stream.collected, "");
-        assert!(matches!(
-            stream.push(&chunk, &mut bytes, &sender),
-            Err(DeviceError::OutputLimit { .. })
-        ));
+        stream.push(
+            format!("{marker}0\n").as_bytes(),
+            &mut output_buffer,
+            &sender,
+        );
+        assert_eq!(stream.exit_code, Some(0));
+        let (out_text, _, truncated, omitted) = output_buffer.finish(&sender);
+        assert_eq!(out_text, "");
+        assert!(!truncated);
+        assert_eq!(omitted, 0);
     }
 
     #[tokio::test]
@@ -5392,22 +5855,84 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn persistent_shell_limits_no_newline_output_on_either_stream() {
-        for redirect in ["", " >&2"] {
+    async fn persistent_shell_truncates_large_no_newline_output_and_stays_alive() {
+        for (index, redirect) in ["", " >&2"].into_iter().enumerate() {
             let session = SystemDevice::new()
                 .open_interactive_shell(ShellKind::System)
                 .await
                 .unwrap();
             let command = format!(
-                "head -c {} /dev/zero{redirect}",
+                "{{ printf 'HEAD_'; yes x | tr -d '\\n' | head -c {}; printf '_TAIL'; }}{redirect}",
                 MAX_COMMAND_OUTPUT_BYTES + 8192
             );
             let (sender, receiver) = mpsc::unbounded_channel();
             drop(receiver);
-            let result = session.run(&command, "no-newline-limit", 5, sender).await;
-            assert!(matches!(result, Err(DeviceError::OutputLimit { .. })));
-            assert!(session.is_closed());
+            let result = session
+                .run(
+                    &command,
+                    &format!("no-newline-trunc-{index}"),
+                    20,
+                    sender.clone(),
+                )
+                .await
+                .expect("持久 Shell 超 4 MiB 输出应截断保留首尾且不杀死会话");
+            assert_eq!(result.exit_code, Some(0));
+            assert!(result.truncated);
+            assert!(result.omitted_bytes > 0);
+            let stream = if redirect.is_empty() {
+                &result.stdout
+            } else {
+                &result.stderr
+            };
+            assert!(stream.starts_with("HEAD_"));
+            assert!(stream.ends_with("_TAIL"));
+            assert!(!session.is_closed());
+            let follow_up = session
+                .run("printf STILL_ALIVE", "still-alive", 5, sender)
+                .await
+                .expect("截断后持久 Shell 仍应能执行后续命令");
+            assert_eq!(follow_up.stdout, "STILL_ALIVE");
+            assert_eq!(follow_up.exit_code, Some(0));
+            session.close().await.unwrap();
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn persistent_shell_truncates_large_output_and_stays_alive_windows() {
+        let session = SystemDevice::new()
+            .open_interactive_shell(ShellKind::WindowsPowerShell)
+            .await
+            .unwrap();
+        let command = format!(
+            "[Console]::Out.Write('PS_HEAD_' + ('x' * {}) + '_PS_TAIL')",
+            MAX_COMMAND_OUTPUT_BYTES + 8192
+        );
+        let (sender, receiver) = mpsc::unbounded_channel();
+        drop(receiver);
+        let result = session
+            .run(&command, "ps-large-trunc", 30, sender.clone())
+            .await
+            .expect("Windows 持久 Shell 超 4 MiB 输出应正常完成且不关闭会话");
+        assert_eq!(result.exit_code, Some(0));
+        assert!(result.truncated);
+        assert!(result.omitted_bytes > 0);
+        assert!(result.stdout.starts_with("PS_HEAD_"));
+        assert!(result.stdout.ends_with("_PS_TAIL"));
+        assert!(!session.is_closed());
+
+        let follow_up = session
+            .run(
+                "[Console]::Out.Write('PS_ALIVE')",
+                "ps-still-alive",
+                10,
+                sender,
+            )
+            .await
+            .expect("截断后 Windows 持久 Shell 仍应继续执行后续命令");
+        assert_eq!(follow_up.stdout, "PS_ALIVE");
+        assert_eq!(follow_up.exit_code, Some(0));
+        session.close().await.unwrap();
     }
 
     #[cfg(unix)]
@@ -6039,6 +6564,8 @@ mod unix_inventory_tests {
             stdout: "42 myproc /usr/bin/myproc --name \"中文  text\"\n".repeat(600),
             stderr: String::new(),
             exit_code: Some(0),
+            truncated: false,
+            omitted_bytes: 0,
         };
         normalize_unix_inventory(&mut result, false).unwrap();
         let data: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
@@ -6052,6 +6579,8 @@ mod unix_inventory_tests {
             stdout: "test@a.service loaded active running A service with spaces\n".into(),
             stderr: String::new(),
             exit_code: Some(0),
+            truncated: false,
+            omitted_bytes: 0,
         };
         normalize_unix_inventory(&mut result, true).unwrap();
         let data: serde_json::Value = serde_json::from_str(&result.stdout).unwrap();
@@ -6065,6 +6594,8 @@ mod unix_inventory_tests {
             stdout: String::new(),
             stderr: "permission denied".into(),
             exit_code: Some(1),
+            truncated: false,
+            omitted_bytes: 0,
         };
         assert!(normalize_unix_inventory(&mut result, true).is_err());
     }

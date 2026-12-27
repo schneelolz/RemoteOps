@@ -1,6 +1,6 @@
 # 独立管理前端部署
 
-管理前端从 Relay `0.2.0-preview.17` 起独立运行。前端版本 `0.1.0`，源码和开发说明见 [relay-admin](../../relay-admin/README.md)。
+管理前端从 Relay `0.2.0-preview.17` 起独立运行。当前前端版本 `0.1.11`，源码和开发说明见 [relay-admin](../../relay-admin/README.md)。
 
 首次源码构建先在仓库根目录生成静态产物，再构建 Compose 中的两个镜像：
 
@@ -11,7 +11,7 @@ docker compose --env-file deploy/relay/.env -f deploy/relay/docker-compose.yml c
 docker compose --env-file deploy/relay/.env -f deploy/relay/docker-compose.yml up -d --build
 ```
 
-已有生产环境升级前必须备份完整状态、数据库、Compose 和环境文件，核对镜像版本与摘要。不得通过上述首次部署示例跳过备份。已验证的当前批次上线与回退记录见 [preview.17 交付](../../docs/relay-admin-split-preview17.md)。
+已有生产环境升级前必须备份完整状态、数据库、Compose 和环境文件，核对镜像版本与摘要。不得通过上述首次部署示例跳过备份。通用部署与更新步骤见 [Relay 部署说明](../../docs/Relay部署说明.md)。
 
 管理入口默认回环 `18081` 转发到前端 `8080`，后端 API 默认回环 `18082`。前端通过 Compose 网络访问 `remoteops-relay:18081`。两者继续在浏览器同源访问，保持现有 HTTPS 反向代理目标端口即可。
 

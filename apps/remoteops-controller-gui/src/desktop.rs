@@ -3,6 +3,7 @@ use anyhow::{Context, Result, bail};
 use remoteops_application::RelayClient;
 use remoteops_desktop_media::{Decoder, Viewer};
 use remoteops_domain::{RequestId, SessionId};
+use remoteops_i18n::{Language, Translator};
 use remoteops_protocol::desktop::{Action, DesktopEvent, Input, LEASE, Quality, read_video};
 use std::time::{Duration, Instant};
 use tokio::{
@@ -18,18 +19,27 @@ impl Drop for Media {
     }
 }
 
-pub(super) async fn open(client: RelayClient, session: SessionId, title: String) -> Result<()> {
+pub(super) async fn open(
+    client: RelayClient,
+    session: SessionId,
+    title: String,
+    language: Language,
+) -> Result<()> {
     let stream = RequestId::new();
     let events = client.desktop_events();
     let runtime = Handle::current();
     let (done, result) = tokio::sync::oneshot::channel();
+    let outer_translator = Translator::new(language);
     std::thread::Builder::new()
         .name("desktop-viewer".into())
         .spawn(move || {
+            let translator = Translator::new(language);
             let opened = (|| {
-                let (mut viewer, decoder) = Viewer::with_decoder(&format!("实时桌面 · {title}"))
-                    .map_err(anyhow::Error::msg)?;
-                viewer.status("正在请求现场允许观看", false);
+                let window_title =
+                    translator.text_with("controller.desktop.window_title", &[("title", &title)]);
+                let (mut viewer, decoder) =
+                    Viewer::with_decoder(&window_title).map_err(anyhow::Error::msg)?;
+                viewer.status(&translator.text("controller.desktop.requesting"), false);
                 let command = |action| DesktopEvent {
                     close_reason: None,
                     session,
@@ -37,7 +47,16 @@ pub(super) async fn open(client: RelayClient, session: SessionId, title: String)
                     action,
                 };
                 runtime.block_on(client.desktop_command(command(Action::Open)))?;
-                let result = run(&runtime, &client, session, stream, viewer, decoder, events);
+                let result = run(
+                    &runtime,
+                    &client,
+                    session,
+                    stream,
+                    viewer,
+                    decoder,
+                    events,
+                    &translator,
+                );
                 let _ = runtime.block_on(async {
                     tokio::time::timeout(LEASE, client.desktop_command(command(Action::Closed)))
                         .await
@@ -46,7 +65,9 @@ pub(super) async fn open(client: RelayClient, session: SessionId, title: String)
             })();
             let _ = done.send(opened);
         })?;
-    result.await.context("观看线程提前退出")?
+    result
+        .await
+        .with_context(|| outer_translator.text("controller.desktop.err.thread_exited"))?
 }
 
 #[derive(Default)]
@@ -117,6 +138,7 @@ fn desktop_input(kind: i32, a: i32, b: i32) -> Option<Input> {
 }
 
 #[allow(
+    clippy::too_many_arguments,
     clippy::too_many_lines,
     reason = "原生窗口在一个事件循环内处理租约、显示和键鼠状态"
 )]
@@ -128,6 +150,7 @@ fn run(
     mut viewer: Viewer,
     mut decoder: Decoder,
     mut events: broadcast::Receiver<DesktopEvent>,
+    translator: &Translator,
 ) -> Result<()> {
     let send = |action| {
         runtime.block_on(async {
@@ -144,7 +167,7 @@ fn run(
             .map_err(anyhow::Error::from)
         })
     };
-    viewer.status("等待现场允许观看", false);
+    viewer.status(&translator.text("controller.desktop.waiting_view"), false);
     let mut image = vec![0; 1920 * 1080 * 4];
     let (frame_tx, mut frames) = mpsc::channel::<(Vec<u8>, Instant)>(2);
     let mut media = None::<Media>;
@@ -162,7 +185,10 @@ fn run(
     let mut started = false;
     loop {
         if !client.supports_desktop() || last_received.elapsed() >= LEASE {
-            bail!("控制连接心跳超时")
+            bail!(
+                "{}",
+                translator.text("controller.desktop.err.heartbeat_timeout")
+            )
         }
         if last_sent.is_none_or(|last| last.elapsed() >= Duration::from_secs(1)) {
             send(Action::Heartbeat)?;
@@ -172,7 +198,10 @@ fn run(
             let event = match events.try_recv() {
                 Ok(e) => e,
                 Err(broadcast::error::TryRecvError::Empty) => break,
-                Err(_) => bail!("控制端错过桌面状态更新"),
+                Err(_) => bail!(
+                    "{}",
+                    translator.text("controller.desktop.err.missed_updates")
+                ),
             };
             if event.session != session || event.stream != stream {
                 continue;
@@ -198,7 +227,7 @@ fn run(
                     epoch = next;
                     control = false;
                     pending = false;
-                    viewer.status("仅查看", false);
+                    viewer.status(&translator.text("controller.desktop.view_only"), false);
                 }
                 Action::Control {
                     epoch: next,
@@ -207,21 +236,19 @@ fn run(
                     epoch = next;
                     control = enabled;
                     pending = false;
-                    viewer.status(
-                        if enabled {
-                            "人工已接管"
-                        } else {
-                            "仅查看"
-                        },
-                        enabled,
-                    );
+                    let status = translator.text(if enabled {
+                        "controller.desktop.human_controlled"
+                    } else {
+                        "controller.desktop.view_only"
+                    });
+                    viewer.status(&status, enabled);
                 }
                 Action::Closed => return Ok(()),
                 _ => {}
             }
         }
         if media.as_ref().is_some_and(|m| m.0.is_finished()) {
-            bail!("视频连接已关闭")
+            bail!("{}", translator.text("controller.desktop.err.video_closed"))
         }
         for _ in 0..32 {
             let event = match viewer.poll() {
@@ -236,14 +263,12 @@ fn run(
                     send(Action::Control { enabled, epoch })?;
                     control = false;
                     pending = enabled;
-                    viewer.status(
-                        if enabled {
-                            "等待现场允许人工接管"
-                        } else {
-                            "仅查看"
-                        },
-                        false,
-                    );
+                    let status = translator.text(if enabled {
+                        "controller.desktop.waiting_control"
+                    } else {
+                        "controller.desktop.view_only"
+                    });
+                    viewer.status(&status, false);
                 }
             } else if kind == 6 {
                 auto = a == 0;
@@ -298,19 +323,22 @@ fn run(
             let secs = window.elapsed().as_secs_f64();
             let fps = f64::from(count) / secs;
             if auto && let Some(q) = adaptive.update(fps, congested) {
-                send(settings(q)).context("切换桌面画质")?;
+                send(settings(q))
+                    .with_context(|| translator.text("controller.desktop.err.switch_quality"))?;
             }
-            let mode = if control {
-                "人工接管"
+            let mode = translator.text(if control {
+                "controller.desktop.human_control_short"
             } else if pending {
-                "等待现场允许接管"
+                "controller.desktop.waiting_control_short"
             } else {
-                "仅查看"
-            };
+                "controller.desktop.view_only"
+            });
+            let fps_text = format!("{fps:.1}");
+            let mbps_text = format!("{:.2}", bytes * 8. / secs / 1e6);
             viewer.status(
-                &format!(
-                    "{mode} · {fps:.1} 帧/秒 · {:.2} Mb/s",
-                    bytes * 8. / secs / 1e6
+                &translator.text_with(
+                    "controller.desktop.status_metrics",
+                    &[("mode", &mode), ("fps", &fps_text), ("mbps", &mbps_text)],
                 ),
                 control,
             );

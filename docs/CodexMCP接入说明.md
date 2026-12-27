@@ -66,8 +66,8 @@ macOS 安装器通过设置码/文件兑换独立凭据，保存到当前用户 
 approval_policy = { granular = { sandbox_approval = true, rules = true, mcp_elicitations = true, request_permissions = false, skill_approval = false } }
 
 [mcp_servers.remoteops]
-command = 'C:\Users\<用户名>\.codex\remoteops\remoteops-controller-mcp-0.2.0-preview.20.exe'
-args = ['--config', 'C:\Users\<用户名>\.codex\remoteops\controller-config.json', '--command-mode', 'agent-controlled']
+command = '<USER_HOME>\.codex\remoteops\remoteops-controller-mcp-0.2.0-preview.20.exe'
+args = ['--config', '<USER_HOME>\.codex\remoteops\controller-config.json', '--command-mode', 'agent-controlled']
 startup_timeout_sec = 15
 tool_timeout_sec = 180
 enabled = true
@@ -86,7 +86,7 @@ approval_mode = 'prompt'
 
 全新 Agent 首次运行只需填写 Relay 地址并等待九位控制码，不需要在 MCP 中申请入网码，也不需要部署级 Agent 注册 Token。MCP 必须先通过有效凭据认证；Agent 控制码只用于把当前 Agent 会话绑定到该 Controller。
 
-MCP 与 `remoteops` Skill 已拆分为独立版本与安装包。MCP 安装、升级、自检和卸载不再强制复制、覆盖或删除 Skill；标准目录 `~/.agents/skills/remoteops` 及兼容目录由独立 Skill 安装器维护。Skill 负责把“RemoteOps 控制码 + 诊断目标”这样的自然语言请求路由到 MCP，并提供交换机 SSH、指纹核对和排障流程。独立包、组合包、安装边界及 Y 盘发布约定见 [MCP 与 Skill 独立发布规范](mcp-skill-release.md)。MCP 更新后完全退出实际 Codex 宿主并重开；Skill 更新后按宿主方式重新加载或新建会话，不保证当前任务自动读取新内容。
+MCP 与 `remoteops` Skill 已拆分为独立版本与安装包。MCP 安装、升级、自检和卸载不再强制复制、覆盖或删除 Skill；标准目录 `~/.agents/skills/remoteops` 及兼容目录由独立 Skill 安装器维护。Skill 负责把“RemoteOps 控制码 + 诊断目标”这样的自然语言请求路由到 MCP，并提供交换机 SSH、指纹核对和排障流程。独立包、组合包、安装边界及交付目录约定见 [MCP 与 Skill 独立发布规范](mcp-skill-release.md)。MCP 更新后完全退出实际 Codex 宿主并重开；Skill 更新后按宿主方式重新加载或新建会话，不保证当前任务自动读取新内容。
 
 同一 MCP 进程已经成功配对后，即使 Relay 长时间停机，连接恢复时也会自动重试原配对；Controller 先恢复而 Agent 后恢复时，重试会持续到 Agent 在线。Agent 使用有效恢复令牌重新认证后保留原控制码和 `session_id`，不需要另一端再次确认。Codex 思考或本地开发期间没有工具调用，不会因为普通业务空闲而永久失去该配对。
 

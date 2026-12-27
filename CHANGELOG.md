@@ -2,6 +2,33 @@
 
 本变更日志区分实际公开发布版本与未发布候选。重新分发的可执行程序独立递增组件版本；GitHub Release 发布前的内部构建不构成公开版本历史，必要的技术过程记录在项目状态和测试资料中。
 
+## [0.2.0-preview.46] - 2026-12-27
+
+- **组件与协议基线**：Agent `0.2.0-preview.46`、Controller MCP `0.2.0-preview.42`、Relay `0.2.0-preview.39`、Agent GUI `0.2.0-preview.38`、Agent Service `0.2.0-preview.19`、Controller GUI `0.2.0-preview.12`、Controller CLI `0.2.0-preview.9`、Credential Prompt `0.2.0-preview.9`、Relay Admin `0.1.12`、独立 Skill `0.1.13`，线协议保持 `v20`（兼容 `v17..=22`）。
+- **AI 原生桌面视觉观察与图形操控**：
+  - `observe_window` 返回标准 MCP `image/png` 图片块，剥离 JSON 中重复的原始 Base64（保留 `screenshot_delivered_as_image`、`screenshot_bytes`、`screenshot_sha256`、`screenshot_scale_percent` 元信息），超大屏按长边 ≤1600px 等比缩放防止撑爆客户端上下文，支持多屏 `display_id`。
+  - 新增 `focus_window` 前置激活窗口；扩展 `invoke_control` 至 10 种 UIA 语义动作并与 CrossDesk 兼容分流；`type_text` 对非密码可聚焦控件自动回退 Win32 Unicode `SendInput` 并复检焦点与 `IsPassword=false`、拒绝控制字符；`send_input` 支持扩展组合键与 `text:<Unicode>`。
+  - Windows 采集脚本启用 Per-Monitor-V2 DPI 感知读取真实物理分辨率与显示器 DPI；冷启动 `visual_probe_pending` 等待窗口延长至 15 秒并在连接输出区分 `initializing`/`ready`/`unavailable`；视觉 MCP 工具 Schema 与 `MCP_BASELINE` 调整为英文优先。
+- **跨机远程调试闭环与超时对齐**：
+  - `run_command` 支持 `timeout_secs`（1–600s），大输出采用 UTF-8 字符边界安全的 2 MiB + 2 MiB 头尾截断且不误杀持久 Shell 进程；对齐 MCP、Relay、Agent 与 Tool Center 超时预算。
+  - `upload_file` 新增可选 `executable` 标志（Unix 下安全赋予可执行位，防路径穿越与符号链接攻击）。
+- **双端最小授权助手与确认弹窗安全加固**：
+  - Linux `install-remoteops-agent.sh` 新增 `--allow-journal` 与 `--allow-restart-services`（polkit 规则严格 fail-closed 校检服务名与动词）；`uninstall-remoteops-agent.sh` 清理 `systemd-journal` 组成员。
+  - Windows 新增 `Grant-RemoteOpsServiceScope.ps1` 最小授权脚本（含高危系统/用户/Agent 目录黑名单，采用仅 DACL 精确 ACE 授予与 `-Revoke` 精确撤回，兼容 PowerShell 5.1/7，不误删既有 `LocalService` ACL）。
+  - 新增可选 `--native-confirm-fallback` 本机确认弹窗；macOS `full_session` 默认聚焦取消按钮并清除授权键快捷回车，且配合父进程/超时看门狗与 MCP 断线/急停取消联动防止僵尸弹窗。
+- **公开发布隐私与演示数据清理**：全仓清除历史定制品牌/产品标识与 `relay-admin` 中 `fast-transfer` 演示占位项，对齐独立 Skill `0.1.13`（`minimum_mcp_version: 0.2.0-preview.42`）、`PROJECT_STATUS.md` 与双语 README `.env` 安全门槛说明。
+
+## [0.2.0-preview.45] - 2026-12-25
+
+- **组件与协议基线**：Agent `0.2.0-preview.45`、Controller MCP `0.2.0-preview.41`、Relay `0.2.0-preview.38`、Agent GUI `0.2.0-preview.37`、Agent Service `0.2.0-preview.18`、Controller GUI `0.2.0-preview.11`、Relay Admin `0.1.11`、独立 Skill `0.1.12`，线协议升级至 `v20`（兼容 `v17..=22`）。
+- **核心能力演进**：新增独立前后端分离的 Vue 3 中英双语 Relay 管理控制台（`relay-admin`）、中继工具中心（Tool Center：SHA-256 校验、按需分块下发、遥测统计与问题反馈）、全局指引（`global_guide`）与版本公告热管理、受控固定白名单 TCP 转发 v2、串口批量执行与脱敏、人工协同远程桌面通道与 Windows UIA/浏览器凭据单次填充、MCP 一次性设置码接入与 58 项结构化工具。
+- **公开发布前安全与强壮性加固**：
+  - 双端急停补齐清理 TCP 转发、`visual_provider` 子进程、实时桌面、降回只读、清理待审批并向等待中的控制端返回 `emergency_stopped` 错误帧；补齐 `CancelRequest` 会话归属校验与 AI 绑定撤销中止在途任务。
+  - 标准/开源版 MCP `set_control_mode(full_access)` 统一要求人工确认；Agent 与策略层补齐本地只读二次拦截（含阻断只读模式下继续分块上传）；Relay 权限修订号统一走全局递增器消除碰撞；`ExternalApproval` 强化 `approval_id` 校验。
+  - Windows 服务收紧 `agent-config.json` 为 `LocalService` 只读权限、补齐 `sc.exe failureflag 1` 与原子状态文件替换；Linux `--check-config` 增加实际写权限探针与 CA PEM 解析校验。
+  - 审计脱敏补齐 JSON 引号键值、`secret`/`pwd`、独立 `Bearer`、无用户名 URI 与截断私钥；控制端审计对 `VisualTypeText`/`QueryHostCapability`/文件路径脱敏落盘；含令牌的协议结构体手写脱敏 `Debug`；Relay 状态文件在 Unix 下原子 `0600` 创建。
+- **英文体验与文档收尾**：切换英文默认 `README.md` 并保留 `README.zh-CN.md`；补齐 Controller GUI 9 处缺失 i18n Key、修复 Agent GUI 560px 弹窗在 500×375 固定窗裁切及按钮溢出；Agent 实时操作日志与高频状态支持中英双语；`relay-admin` 升级 `vite@7.3.8`（0 audit 漏洞）并完整上线中英双语切换；对齐 `docs/PROJECT_STATUS.md`、`docs/ROADMAP.md` 与 `deploy/relay` 配置基线，补强 `.gitleaks.toml`。
+
 ## [0.2.0-preview.7] - Technical Preview
 
 - 发布 Windows Agent CLI、Service、GUI、SSH askpass、Linux Agent/Service、Linux Relay、Windows MCP 和 macOS MCP 产物。

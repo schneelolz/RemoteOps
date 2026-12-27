@@ -651,29 +651,23 @@ mod tests {
         let agent = AgentInstanceId::new();
         let r = TcpForwardRule {
             id: "lan-web".into(),
-            host: "192.168.10.0/24".into(),
+            host: "192.0.2.0/28".into(),
             port: 80,
             agent_id: Some(agent),
             installation_id: Some("installation".into()),
             purpose: "诊断".into(),
             expires_at: None,
         };
-        assert!(r.allows(
-            "192.168.10.254",
-            80,
-            agent,
-            Some("installation"),
-            Utc::now()
-        ));
+        assert!(r.allows("192.0.2.14", 80, agent, Some("installation"), Utc::now()));
         assert!(!r.allows(
-            "192.168.10.254",
+            "192.0.2.14",
             80,
             AgentInstanceId::new(),
             Some("installation"),
             Utc::now()
         ));
-        assert!(!r.allows_resolved("192.168.10.254", "169.254.169.254".parse().unwrap()));
-        assert!(!r.allows_resolved("192.168.10.254", "192.168.11.2".parse().unwrap()));
+        assert!(!r.allows_resolved("192.0.2.14", "169.254.169.254".parse().unwrap()));
+        assert!(!r.allows_resolved("192.0.2.14", "192.0.2.30".parse().unwrap()));
         assert!(forbidden_address("::ffff:169.254.169.254".parse().unwrap()));
         assert!(forbidden_address("fd00:ec2::254".parse().unwrap()));
     }

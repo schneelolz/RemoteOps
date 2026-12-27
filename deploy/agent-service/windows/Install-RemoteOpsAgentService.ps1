@@ -51,9 +51,37 @@ $resolvedDataRoot = [System.IO.Path]::GetFullPath($DataRoot)
 $installedExecutable = [System.IO.Path]::GetFullPath((Join-Path $resolvedInstallRoot 'remoteops-agent-service.exe'))
 $installedConfig = [System.IO.Path]::GetFullPath((Join-Path $resolvedDataRoot 'agent-config.json'))
 $statusFile = [System.IO.Path]::GetFullPath((Join-Path $resolvedDataRoot 'runtime-status.json'))
+$transferRoot = [System.IO.Path]::GetFullPath((Join-Path $resolvedDataRoot 'transfer'))
+$logRoot = [System.IO.Path]::GetFullPath((Join-Path $resolvedDataRoot 'logs'))
 
+if (-not (Test-Path -LiteralPath $resolvedExecutable -PathType Leaf)) {
+    throw "服务程序路径无效或不是文件：$resolvedExecutable"
+}
+if (-not (Test-Path -LiteralPath $resolvedConfig -PathType Leaf)) {
+    throw "配置文件路径无效或不是文件：$resolvedConfig"
+}
+
+Assert-NoReparsePointInPath -Path $resolvedExecutable -Purpose '源服务程序'
+Assert-NoReparsePointInPath -Path $resolvedConfig -Purpose '源配置文件'
 Assert-NoReparsePointInPath -Path $installedExecutable -Purpose '安装程序目录及目标文件'
 Assert-NoReparsePointInPath -Path $installedConfig -Purpose '配置数据目录及目标文件'
+Assert-NoReparsePointInPath -Path $transferRoot -Purpose '文件传输目录'
+Assert-NoReparsePointInPath -Path $logRoot -Purpose '日志目录'
+
+# 在停止现有服务与覆盖文件前先校验配置文件格式，避免坏配置导致线上服务停机。
+$rawConfig = [System.IO.File]::ReadAllText($resolvedConfig, [System.Text.Encoding]::UTF8)
+if ([string]::IsNullOrWhiteSpace($rawConfig)) {
+    throw "配置文件内容为空：$resolvedConfig"
+}
+try {
+    $parsedConfig = $rawConfig | ConvertFrom-Json -ErrorAction Stop
+    if ($null -eq $parsedConfig -or $parsedConfig -isnot [pscustomobject]) {
+        throw '配置根节点必须是 JSON 对象'
+    }
+}
+catch {
+    throw "配置文件 JSON 校验失败（已中止安装，未停止现有服务）：$resolvedConfig；$($_.Exception.Message)"
+}
 
 $existing = Get-Service -Name $serviceName -ErrorAction SilentlyContinue
 if ($null -ne $existing -and $existing.Status -ne 'Stopped') {
@@ -61,7 +89,7 @@ if ($null -ne $existing -and $existing.Status -ne 'Stopped') {
     $existing.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
 }
 
-New-Item -ItemType Directory -Path $resolvedInstallRoot, $resolvedDataRoot -Force | Out-Null
+New-Item -ItemType Directory -Path $resolvedInstallRoot, $resolvedDataRoot, $transferRoot, $logRoot -Force | Out-Null
 
 $installAclArgs = @(
     $resolvedInstallRoot, '/inheritance:r', '/grant:r',
@@ -77,13 +105,16 @@ if ($LASTEXITCODE -ne 0) {
     throw "无法设置 Agent 服务程序目录 ACL：$resolvedInstallRoot"
 }
 
+# 数据根目录对 LocalService 仅授予遍历/新建权限（不含 DC/D），避免删除或替换只读配置文件；
+# 子目录与新建运行时文件（status/state/transfer/logs）通过 (OI)(CI)(IO)(M) 继承读写改删权限。
 $dataAclArgs = @(
     $resolvedDataRoot, '/inheritance:r', '/grant:r',
     '*S-1-5-18:(OI)(CI)(F)',
     '*S-1-5-32-544:(OI)(CI)(F)'
 )
 if (-not $AllowLocalSystem) {
-    $dataAclArgs += '*S-1-5-19:(OI)(CI)(M)'
+    $dataAclArgs += '*S-1-5-19:(RX,WD,AD)'
+    $dataAclArgs += '*S-1-5-19:(OI)(CI)(IO)(M)'
 }
 & icacls.exe @dataAclArgs | Out-Null
 if ($LASTEXITCODE -ne 0) {
@@ -103,7 +134,7 @@ $configAclArgs = @(
     '*S-1-5-32-544:(F)'
 )
 if (-not $AllowLocalSystem) {
-    $configAclArgs += '*S-1-5-19:(M)'
+    $configAclArgs += '*S-1-5-19:(R)'
 }
 & icacls.exe @configAclArgs | Out-Null
 if ($LASTEXITCODE -ne 0) {
@@ -143,6 +174,12 @@ $failureOutput = & sc.exe failure $serviceName reset= 86400 actions= restart/500
 $failureExitCode = $LASTEXITCODE
 if ($failureExitCode -ne 0) {
     throw "配置 Windows Service 故障恢复失败：$serviceName；sc.exe 返回码：$failureExitCode；$($failureOutput -join [Environment]::NewLine)"
+}
+
+$failureFlagOutput = & sc.exe failureflag $serviceName 1 2>&1
+$failureFlagExitCode = $LASTEXITCODE
+if ($failureFlagExitCode -ne 0) {
+    throw "配置 Windows Service 非零退出故障恢复标志失败：$serviceName；sc.exe 返回码：$failureFlagExitCode；$($failureFlagOutput -join [Environment]::NewLine)"
 }
 
 if ($StartService) {

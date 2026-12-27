@@ -28,7 +28,7 @@ pub struct HostCapability {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostServiceDescription {
-    /// 稳定服务类型，例如 grclient 或 udserver。
+    /// 稳定服务类型，例如 `client` 或 `server`。
     pub service_id: String,
     /// 宿主自身版本。
     pub service_version: String,
@@ -182,7 +182,7 @@ mod tests {
     impl HostBusinessProvider for Mock {
         fn describe(&self) -> HostServiceDescription {
             HostServiceDescription {
-                service_id: "grclient".into(),
+                service_id: "client".into(),
                 service_version: "1".into(),
                 instance_id: "instance-a".into(),
                 protocol_version: 1,

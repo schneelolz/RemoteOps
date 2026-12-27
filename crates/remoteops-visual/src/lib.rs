@@ -78,9 +78,29 @@ public static class RemoteOpsTarget {
  [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
  [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder text, int count);
  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT rect);
+ [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
+ [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+ [DllImport("user32.dll")] public static extern IntPtr MonitorFromRect(ref RECT lprc, uint dwFlags);
+ [DllImport("shcore.dll")] public static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+ public static void EnablePerMonitorDpiAwareness() {
+  try { if (SetProcessDpiAwarenessContext(new IntPtr(-4))) return; } catch {}
+  try { SetProcessDPIAware(); } catch {}
+ }
+ public static uint QueryRectDpi(int left, int top, int right, int bottom) {
+  try {
+   RECT rc = new RECT { Left = left, Top = top, Right = right, Bottom = bottom };
+   IntPtr mon = MonitorFromRect(ref rc, 2);
+   if (mon != IntPtr.Zero) {
+    uint dx = 96, dy = 96;
+    if (GetDpiForMonitor(mon, 0, out dx, out dy) == 0 && dx >= 72 && dx <= 960) return dx;
+   }
+  } catch {}
+  return 96;
+ }
 }
 '@
+[RemoteOpsTarget]::EnablePerMonitorDpiAwareness()
 function Get-RemoteOpsForeground {
  $handle=[RemoteOpsTarget]::GetForegroundWindow()
  if($handle -ne [IntPtr]::Zero){return [pscustomobject]@{handle=$handle; source='GetForegroundWindow'; gui_error=$null}}
@@ -132,6 +152,112 @@ function Assert-RemoteOpsTargetUnchanged([IntPtr]$initialHandle) {
  $current=[RemoteOpsTarget]::GetAncestor($current,2)
  if($current -ne $initialHandle){throw 'foreground_window_changed'}
 }
+"#;
+
+/// Win32 `SendInput` 统一辅助类，支持非密码控件的 Unicode 文本输入兜底与扩展键发送。
+#[cfg(windows)]
+const UNICODE_SENDINPUT_HELPER: &str = r#"
+if (-not ('RemoteOpsUnicodeInput' -as [type])) { Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class RemoteOpsUnicodeInput {
+  private const uint INPUT_KEYBOARD = 1;
+  private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
+  private const uint KEYEVENTF_KEYUP = 0x0002;
+  private const uint KEYEVENTF_UNICODE = 0x0004;
+  private const ushort VK_RETURN = 0x0D;
+  [StructLayout(LayoutKind.Sequential)]
+  public struct INPUT {
+    public uint type;
+    public InputUnion u;
+  }
+  [StructLayout(LayoutKind.Explicit)]
+  public struct InputUnion {
+    [FieldOffset(0)] public MOUSEINPUT mi;
+    [FieldOffset(0)] public KEYBDINPUT ki;
+    [FieldOffset(0)] public HARDWAREINPUT hi;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct MOUSEINPUT {
+    public int dx; public int dy; public uint mouseData; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct KEYBDINPUT {
+    public ushort wVk; public ushort wScan; public uint dwFlags; public uint time; public IntPtr dwExtraInfo;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct HARDWAREINPUT {
+    public uint uMsg; public ushort wParamL; public ushort wParamH;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct GUITHREADINFO {
+    public uint cbSize; public uint flags; public IntPtr hwndActive; public IntPtr hwndFocus;
+    public IntPtr hwndCapture; public IntPtr hwndMenuOwner; public IntPtr hwndMoveSize; public IntPtr hwndCaret; public RECT rcCaret;
+  }
+  [DllImport("user32.dll", SetLastError=true)]
+  private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+  [DllImport("user32.dll")]
+  private static extern IntPtr GetForegroundWindow();
+  [DllImport("user32.dll", SetLastError=true)]
+  private static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO info);
+  [DllImport("user32.dll")]
+  private static extern IntPtr GetAncestor(IntPtr h, uint flags);
+  private static void EnsureForegroundRoot(IntPtr expectedRoot) {
+    IntPtr current = GetForegroundWindow();
+    if (current == IntPtr.Zero) {
+      GUITHREADINFO info = new GUITHREADINFO();
+      info.cbSize = (uint)Marshal.SizeOf(typeof(GUITHREADINFO));
+      if (GetGUIThreadInfo(0, ref info)) { current = info.hwndActive; }
+    }
+    if (current == IntPtr.Zero) throw new InvalidOperationException("foreground_window_unavailable");
+    if (GetAncestor(current, 2) != expectedRoot) throw new InvalidOperationException("foreground_window_changed");
+  }
+  private static void Dispatch(INPUT[] inputs) {
+    int size = Marshal.SizeOf(typeof(INPUT));
+    uint sent = SendInput((uint)inputs.Length, inputs, size);
+    if (sent != (uint)inputs.Length) {
+      throw new InvalidOperationException("SendInput failed with Win32 error " + Marshal.GetLastWin32Error());
+    }
+  }
+  public static void SendVirtualKey(ushort vk, bool extended) {
+    uint baseFlags = extended ? KEYEVENTF_EXTENDEDKEY : 0;
+    INPUT[] inputs = new INPUT[2];
+    inputs[0].type = INPUT_KEYBOARD;
+    inputs[0].u.ki.wVk = vk;
+    inputs[0].u.ki.dwFlags = baseFlags;
+    inputs[1].type = INPUT_KEYBOARD;
+    inputs[1].u.ki.wVk = vk;
+    inputs[1].u.ki.dwFlags = baseFlags | KEYEVENTF_KEYUP;
+    Dispatch(inputs);
+  }
+  public static void SendUnicodeText(IntPtr expectedRoot, string text) {
+    if (string.IsNullOrEmpty(text)) return;
+    for (int i = 0; i < text.Length; i++) {
+      EnsureForegroundRoot(expectedRoot);
+      char ch = text[i];
+      if (char.IsControl(ch)) {
+        throw new InvalidOperationException("control_character_not_allowed");
+      }
+      if (char.IsHighSurrogate(ch) && i + 1 < text.Length && char.IsLowSurrogate(text[i + 1])) {
+        char low = text[++i];
+        INPUT[] pair = new INPUT[4];
+        pair[0].type = INPUT_KEYBOARD; pair[0].u.ki.wScan = ch; pair[0].u.ki.dwFlags = KEYEVENTF_UNICODE;
+        pair[1].type = INPUT_KEYBOARD; pair[1].u.ki.wScan = low; pair[1].u.ki.dwFlags = KEYEVENTF_UNICODE;
+        pair[2].type = INPUT_KEYBOARD; pair[2].u.ki.wScan = low; pair[2].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        pair[3].type = INPUT_KEYBOARD; pair[3].u.ki.wScan = ch; pair[3].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+        Dispatch(pair);
+        continue;
+      }
+      INPUT[] inputs = new INPUT[2];
+      inputs[0].type = INPUT_KEYBOARD; inputs[0].u.ki.wScan = ch; inputs[0].u.ki.dwFlags = KEYEVENTF_UNICODE;
+      inputs[1].type = INPUT_KEYBOARD; inputs[1].u.ki.wScan = ch; inputs[1].u.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
+      Dispatch(inputs);
+    }
+  }
+}
+'@ }
 "#;
 
 #[cfg(windows)]
@@ -215,14 +341,23 @@ pub enum VisualProviderError {
 /// 交互式 Windows 图形 Provider 的最小接口。
 #[async_trait]
 pub trait VisualProvider: Send + Sync {
-    /// 获取当前桌面状态。
+    /// 获取当前桌面状态；`display_id` 为 `None` 时默认截取主屏。
     async fn observe(
         &self,
         request_id: RequestId,
         session_id: SessionId,
         include_screenshot: bool,
         include_ui_tree: bool,
+        display_id: Option<&str>,
     ) -> Result<VisualObservation, VisualProviderError>;
+
+    /// 按已观察到的窗口指纹前置激活指定顶级窗口。
+    async fn focus_window(
+        &self,
+        request_id: RequestId,
+        session_id: SessionId,
+        window_fingerprint: &str,
+    ) -> Result<VisualActionResult, VisualProviderError>;
 
     /// 等待 Provider 内部状态条件满足。
     async fn wait_for(
@@ -430,7 +565,7 @@ impl WindowsVisualProvider {
             } => window_fingerprint,
         };
         let observation = self
-            .observe_desktop(request_id, session_id, false, true)
+            .observe_desktop(request_id, session_id, false, true, None)
             .await?;
         if observation.active_window_fingerprint.as_deref() != Some(expected.as_str()) {
             return Err(VisualProviderError::Rejected(
@@ -440,11 +575,150 @@ impl WindowsVisualProvider {
         Ok(observation)
     }
 
+    #[allow(clippy::too_many_lines)]
+    async fn focus_window_native(
+        &self,
+        window_fingerprint: &str,
+    ) -> Result<FocusedWindowIdentity, VisualProviderError> {
+        let fingerprint = window_fingerprint.trim();
+        if fingerprint.is_empty() {
+            return Err(VisualProviderError::Rejected(
+                "window_fingerprint 不能为空".into(),
+            ));
+        }
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+[Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$desktopContext = Get-RemoteOpsDesktopContext
+if (-not $desktopContext.interactive) { throw $desktopContext.reason }
+if (-not ('RemoteOpsFocus' -as [type])) { Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public static class RemoteOpsFocus {
+  public delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool EnumWindows(EnumWindowsProc cb, IntPtr lParam);
+  [DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool IsIconic(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+  [DllImport("user32.dll")] public static extern bool AllowSetForegroundWindow(uint dwProcessId);
+  [DllImport("user32.dll")] public static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+  [DllImport("user32.dll")] public static extern bool BringWindowToTop(IntPtr hWnd);
+  [DllImport("user32.dll")] public static extern bool SetForegroundWindow(IntPtr hWnd);
+}
+'@ }
+$script:foundHandle = [IntPtr]::Zero
+$script:foundPid = [uint32]0
+$targetFp = $env:REMOTEOPS_WINDOW_FINGERPRINT
+$callback = [RemoteOpsFocus+EnumWindowsProc]{ param($handle, $unused)
+  if (-not [RemoteOpsFocus]::IsWindowVisible($handle)) { return $true }
+  $text = New-Object Text.StringBuilder 512
+  [void][RemoteOpsTarget]::GetWindowText($handle, $text, $text.Capacity)
+  if ($text.Length -eq 0) { return $true }
+  $windowPid = [uint32]0
+  [void][RemoteOpsTarget]::GetWindowThreadProcessId($handle, [ref]$windowPid)
+  $rect = New-Object RemoteOpsTarget+RECT
+  if (-not [RemoteOpsTarget]::GetWindowRect($handle, [ref]$rect)) { return $true }
+  $hash = [Security.Cryptography.SHA256]::Create()
+  try {
+    $fp = [BitConverter]::ToString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes("$windowPid|$($text.ToString())|$($rect.Left)|$($rect.Top)|$($rect.Right)|$($rect.Bottom)"))).Replace('-','').ToLowerInvariant()
+  } finally { $hash.Dispose() }
+  if ($fp -ceq $targetFp) {
+    $script:foundHandle = $handle
+    $script:foundPid = $windowPid
+    return $false
+  }
+  return $true
+}
+[void][RemoteOpsFocus]::EnumWindows($callback, [IntPtr]::Zero)
+if ($script:foundHandle -eq [IntPtr]::Zero) { throw 'target_window_not_found' }
+$owner = Get-Process -Id $script:foundPid -ErrorAction Stop
+$currentSession = (Get-Process -Id $PID).SessionId
+if ($owner.SessionId -eq 0 -or $owner.SessionId -ne $currentSession) { throw 'interactive_session_mismatch' }
+$recheck = Get-RemoteOpsDesktopContext
+if (-not $recheck.interactive) { throw $recheck.reason }
+if ([RemoteOpsFocus]::IsIconic($script:foundHandle)) {
+  [void][RemoteOpsFocus]::ShowWindow($script:foundHandle, 9)
+}
+$fgHandle = (Get-RemoteOpsForeground).handle
+$fgPid = [uint32]0
+$fgThread = if ($fgHandle -ne [IntPtr]::Zero) { [RemoteOpsTarget]::GetWindowThreadProcessId($fgHandle, [ref]$fgPid) } else { [uint32]0 }
+$targetPidOut = [uint32]0
+$targetThread = [RemoteOpsTarget]::GetWindowThreadProcessId($script:foundHandle, [ref]$targetPidOut)
+$curThread = [RemoteOpsTarget]::GetCurrentThreadId()
+[void][RemoteOpsFocus]::AllowSetForegroundWindow([uint32]0xFFFFFFFF)
+$attachedFg = $false
+$attachedTarget = $false
+try {
+  if ($fgThread -ne 0 -and $fgThread -ne $curThread) {
+    $attachedFg = [RemoteOpsFocus]::AttachThreadInput($curThread, $fgThread, $true)
+  }
+  if ($targetThread -ne 0 -and $targetThread -ne $curThread -and $targetThread -ne $fgThread) {
+    $attachedTarget = [RemoteOpsFocus]::AttachThreadInput($curThread, $targetThread, $true)
+  }
+  [void][RemoteOpsFocus]::BringWindowToTop($script:foundHandle)
+  [void][RemoteOpsFocus]::SetForegroundWindow($script:foundHandle)
+} finally {
+  if ($attachedTarget) { [void][RemoteOpsFocus]::AttachThreadInput($curThread, $targetThread, $false) }
+  if ($attachedFg) { [void][RemoteOpsFocus]::AttachThreadInput($curThread, $fgThread, $false) }
+}
+Start-Sleep -Milliseconds 120
+[pscustomobject]@{
+  ok = $true
+  window_id = "0x$('{0:x}' -f $script:foundHandle.ToInt64())"
+  process_id = $script:foundPid
+  session_id = [string]$owner.SessionId
+} | ConvertTo-Json -Compress
+"#;
+        let script = format!("{TARGET_WINDOW_GUARD}\n{script}");
+        let mut command = hidden_powershell_command();
+        command.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ]);
+        command.env("REMOTEOPS_WINDOW_FINGERPRINT", fingerprint);
+        let output = run_desktop_command(command).await?;
+        if !output.status.success() {
+            return Err(VisualProviderError::Rejected(
+                String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+            ));
+        }
+        let parsed: serde_json::Value = serde_json::from_slice(&output.stdout)
+            .map_err(|e| VisualProviderError::Protocol(format!("窗口激活结果无效：{e}")))?;
+        let window_id = parsed
+            .get("window_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| VisualProviderError::Protocol("窗口激活结果缺少 window_id".into()))?
+            .to_owned();
+        let process_id = parsed
+            .get("process_id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|value| u32::try_from(value).ok())
+            .ok_or_else(|| VisualProviderError::Protocol("窗口激活结果缺少 process_id".into()))?;
+        let session_id = parsed
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .ok_or_else(|| VisualProviderError::Protocol("窗口激活结果缺少 session_id".into()))?
+            .to_owned();
+        Ok(FocusedWindowIdentity {
+            window_handle: window_id,
+            pid: process_id,
+            windows_session: session_id,
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
     async fn invoke_uia(
         &self,
         target: &VisualTarget,
         action: &str,
-    ) -> Result<(), VisualProviderError> {
+    ) -> Result<String, VisualProviderError> {
         let VisualTarget::Control {
             window_fingerprint,
             automation_id,
@@ -458,7 +732,7 @@ impl WindowsVisualProvider {
                 "坐标目标必须经过单独审批，当前拒绝回退输入".into(),
             ));
         };
-        if !matches!(action, "invoke" | "click" | "submit" | "press_enter") {
+        if !is_supported_uia_action(action) {
             return Err(VisualProviderError::Rejected(format!(
                 "不支持的 UIA 动作：{action}"
             )));
@@ -477,6 +751,7 @@ using System; using System.Runtime.InteropServices;
 public static class RemoteOpsUser32 { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }
 '@ }
 $comResult=[RemoteOpsCom]::CoInitializeEx([IntPtr]::Zero,0x2); if ($comResult -lt 0) { throw 'UIA COM initialization failed' }
+try {
 $targetHandle=Assert-RemoteOpsTarget
 $root=[System.Windows.Automation.AutomationElement]::FromHandle($targetHandle)
 if($null -eq $root){ throw '没有可验证的前台窗口' }
@@ -484,16 +759,75 @@ if(-not $env:REMOTEOPS_AUTOMATION_ID -and -not $env:REMOTEOPS_NAME){throw 'UIA �
 $element=Find-RemoteOpsControl $root 0
 if($null -eq $element){throw '前台窗口中未找到 UIA 目标'}
 $action=$env:REMOTEOPS_UIA_ACTION
+$usedPattern=''
 if($action -eq 'press_enter') {
-  Add-Type -AssemblyName System.Windows.Forms
-  [void]$element.SetFocus(); [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
-} elseif ($env:REMOTEOPS_VALIDATED_GFX_DLL) {
   [void](Assert-RemoteOpsTarget)
-  [RemoteOpsCrossDesk]::Act($targetHandle,$element.GetRuntimeId(),1,'')
+  Add-Type -AssemblyName System.Windows.Forms
+  [void]$element.SetFocus()
+  Assert-RemoteOpsTargetUnchanged $targetHandle
+  [System.Windows.Forms.SendKeys]::SendWait('{ENTER}')
+  $usedPattern='SendKeys(Enter)'
+} elseif($action -eq 'toggle') {
+  $pattern=$element.GetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern)
+  [void](Assert-RemoteOpsTarget)
+  $pattern.Toggle()
+  $usedPattern='TogglePattern'
+} elseif($action -eq 'select') {
+  $pattern=$element.GetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern)
+  [void](Assert-RemoteOpsTarget)
+  $pattern.Select()
+  $usedPattern='SelectionItemPattern'
+} elseif($action -eq 'expand') {
+  $pattern=$element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+  [void](Assert-RemoteOpsTarget)
+  $pattern.Expand()
+  $usedPattern='ExpandCollapsePattern.Expand'
+} elseif($action -eq 'collapse') {
+  $pattern=$element.GetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern)
+  [void](Assert-RemoteOpsTarget)
+  $pattern.Collapse()
+  $usedPattern='ExpandCollapsePattern.Collapse'
+} elseif($action -eq 'scroll_up' -or $action -eq 'scroll_down') {
+  $pattern=$element.GetCurrentPattern([System.Windows.Automation.ScrollPattern]::Pattern)
+  [void](Assert-RemoteOpsTarget)
+  $amount=if($action -eq 'scroll_up'){[System.Windows.Automation.ScrollAmount]::SmallDecrement}else{[System.Windows.Automation.ScrollAmount]::SmallIncrement}
+  $pattern.ScrollVertical($amount)
+  $usedPattern=if($action -eq 'scroll_up'){'ScrollPattern.SmallDecrement'}else{'ScrollPattern.SmallIncrement'}
+} elseif($action -in @('invoke','click','submit')) {
+  $invokePattern=$null
+  $supportsInvoke=$element.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern,[ref]$invokePattern)
+  if($supportsInvoke -and $env:REMOTEOPS_VALIDATED_GFX_DLL) {
+    [void](Assert-RemoteOpsTarget)
+    [RemoteOpsCrossDesk]::Act($targetHandle,$element.GetRuntimeId(),1,'')
+    $usedPattern='CrossDesk.InvokePattern'
+  } elseif($supportsInvoke) {
+    [void](Assert-RemoteOpsTarget)
+    $invokePattern.Invoke()
+    $usedPattern='InvokePattern'
+  } elseif($action -in @('click','invoke')) {
+    $fallback=$null
+    if($element.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern,[ref]$fallback)) {
+      [void](Assert-RemoteOpsTarget); $fallback.Toggle(); $usedPattern='TogglePattern'
+    } elseif($element.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern,[ref]$fallback)) {
+      [void](Assert-RemoteOpsTarget); $fallback.Select(); $usedPattern='SelectionItemPattern'
+    } elseif($element.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern,[ref]$fallback)) {
+      [void](Assert-RemoteOpsTarget)
+      if($fallback.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Expanded) {
+        $fallback.Collapse(); $usedPattern='ExpandCollapsePattern.Collapse'
+      } else {
+        $fallback.Expand(); $usedPattern='ExpandCollapsePattern.Expand'
+      }
+    } else {
+      throw 'UIA 控件不支持 InvokePattern、TogglePattern、SelectionItemPattern 或 ExpandCollapsePattern'
+    }
+  } else {
+    throw 'UIA 控件不支持 InvokePattern'
+  }
 } else {
-  $pattern=$element.GetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern); [void](Assert-RemoteOpsTarget); $pattern.Invoke()
+  throw ('不支持的 UIA 动作：' + $action)
 }
-if($comResult -ge 0){[RemoteOpsCom]::CoUninitialize()}; [pscustomobject]@{ok=$true}|ConvertTo-Json -Compress
+[pscustomobject]@{ok=$true; pattern=$usedPattern}|ConvertTo-Json -Compress
+} finally { if($comResult -ge 0){[RemoteOpsCom]::CoUninitialize()} }
 "#;
         let script = format!(
             "{TARGET_WINDOW_GUARD}
@@ -532,14 +866,24 @@ if($comResult -ge 0){[RemoteOpsCom]::CoUninitialize()}; [pscustomobject]@{ok=$tr
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),
             ));
         }
-        Ok(())
+        let pattern = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("pattern")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "InvokePattern".to_owned());
+        Ok(pattern)
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn type_text_uia(
         &self,
         target: &VisualTarget,
         text: &str,
-    ) -> Result<(), VisualProviderError> {
+    ) -> Result<TextInputMethod, VisualProviderError> {
         let VisualTarget::Control {
             window_fingerprint,
             automation_id,
@@ -572,15 +916,44 @@ using System; using System.Runtime.InteropServices;
 public static class RemoteOpsUser32 { [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow(); }
 '@ }
 $comResult=[RemoteOpsCom]::CoInitializeEx([IntPtr]::Zero,0x2); if ($comResult -lt 0) { throw 'UIA COM initialization failed' }
+try {
 $targetHandle=Assert-RemoteOpsTarget
 $root=[System.Windows.Automation.AutomationElement]::FromHandle($targetHandle)
 if($null -eq $root){ throw '没有可验证的前台窗口' }
 $element=Find-RemoteOpsControl $root 0
 if($null -eq $element){throw '前台窗口中未找到 UIA 文本目标'}
-$pattern=$element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern); if($pattern.Current.IsReadOnly){throw 'UIA 文本控件为只读'}; [void](Assert-RemoteOpsTarget); if($env:REMOTEOPS_VALIDATED_GFX_DLL){[RemoteOpsCrossDesk]::Act($targetHandle,$element.GetRuntimeId(),2,$env:REMOTEOPS_TEXT)}else{$pattern.SetValue($env:REMOTEOPS_TEXT)}; if($pattern.Current.Value -cne $env:REMOTEOPS_TEXT){throw 'UIA value verification failed'}; if($comResult -ge 0){[RemoteOpsCom]::CoUninitialize()}; [pscustomobject]@{ok=$true}|ConvertTo-Json -Compress
+if($element.Current.IsPassword){throw '密码框禁止使用 type_text，请使用专用安全输入通道'}
+$pattern=$null
+$supportsValue=$element.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern,[ref]$pattern)
+$method='value_pattern'
+if($supportsValue) {
+  if($pattern.Current.IsReadOnly){throw 'UIA 文本控件为只读'}
+  [void](Assert-RemoteOpsTarget)
+  if($env:REMOTEOPS_VALIDATED_GFX_DLL){[RemoteOpsCrossDesk]::Act($targetHandle,$element.GetRuntimeId(),2,$env:REMOTEOPS_TEXT)}else{$pattern.SetValue($env:REMOTEOPS_TEXT)}
+  if($pattern.Current.Value -cne $env:REMOTEOPS_TEXT){throw 'UIA value verification failed'}
+} else {
+  if(-not $element.Current.IsEnabled){throw 'UIA 文本控件已禁用'}
+  if(-not $element.Current.IsKeyboardFocusable){throw 'UIA 控件不支持 ValuePattern 且不可键盘聚焦'}
+  if($env:REMOTEOPS_TEXT -match '[\x00-\x1F\x7F]'){throw 'Win32 SendInput 兜底文本输入禁止包含回车或控制字符，避免意外提交表单'}
+  [void](Assert-RemoteOpsTarget)
+  [void]$element.SetFocus()
+  Start-Sleep -Milliseconds 50
+  Assert-RemoteOpsTargetUnchanged $targetHandle
+  $focused=[System.Windows.Automation.AutomationElement]::FocusedElement
+  if($null -eq $focused){throw '焦点控件不可验证，拒绝使用 Win32 SendInput 兜底输入'}
+  if($focused.Current.IsPassword){throw '密码框禁止使用 type_text，请使用专用安全输入通道'}
+  $focusedHwnd=[IntPtr]$focused.Current.NativeWindowHandle
+  if($focusedHwnd -ne [IntPtr]::Zero -and [RemoteOpsTarget]::GetAncestor($focusedHwnd,2) -ne $targetHandle){throw '焦点控件不在目标前台窗口内，拒绝输入'}
+  [RemoteOpsUnicodeInput]::SendUnicodeText($targetHandle,$env:REMOTEOPS_TEXT)
+  Assert-RemoteOpsTargetUnchanged $targetHandle
+  $method='unicode_send_input'
+}
+[pscustomobject]@{ok=$true; method=$method}|ConvertTo-Json -Compress
+} finally { if($comResult -ge 0){[RemoteOpsCom]::CoUninitialize()} }
 "#;
         let script = format!(
             "{TARGET_WINDOW_GUARD}
+{UNICODE_SENDINPUT_HELPER}
 {UIA_CONTROL_HELPERS}
 {UIA_CLIENT_INITIALIZATION}
 {CROSSDESK_UIA}
@@ -616,7 +989,19 @@ $pattern=$element.GetCurrentPattern([System.Windows.Automation.ValuePattern]::Pa
                 String::from_utf8_lossy(&output.stderr).trim().to_owned(),
             ));
         }
-        Ok(())
+        let method = serde_json::from_slice::<serde_json::Value>(&output.stdout)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("method")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+            });
+        Ok(if method.as_deref() == Some("unicode_send_input") {
+            TextInputMethod::UnicodeSendInput
+        } else {
+            TextInputMethod::ValuePattern
+        })
     }
 
     #[allow(clippy::too_many_lines)]
@@ -688,49 +1073,84 @@ public static class RemoteOpsInput {
 }
 '@ }
 $targetHandle=Assert-RemoteOpsTarget
-if($env:REMOTEOPS_VALIDATED_GFX_DLL -and $env:REMOTEOPS_INPUT -notlike 'key:*') {
+$inputName=$env:REMOTEOPS_INPUT
+if($env:REMOTEOPS_VALIDATED_GFX_DLL -and $inputName -notlike 'key:*' -and $inputName -notlike 'text:*') {
  $actions=@{move=0;click=1;left_click=1;double_click=2;right_click=3;middle_click=4;wheel_up=5;wheel_down=6;drag=7;drag_left=7}
- if(-not $actions.ContainsKey($env:REMOTEOPS_INPUT)){throw '不支持的坐标操作'}
- [RemoteOpsCrossDesk]::Pointer($targetHandle,[int]$env:REMOTEOPS_X,[int]$env:REMOTEOPS_Y,[int]$env:REMOTEOPS_END_X,[int]$env:REMOTEOPS_END_Y,$actions[$env:REMOTEOPS_INPUT])
+ if(-not $actions.ContainsKey($inputName)){throw '不支持的坐标操作'}
+ [RemoteOpsCrossDesk]::Pointer($targetHandle,[int]$env:REMOTEOPS_X,[int]$env:REMOTEOPS_Y,[int]$env:REMOTEOPS_END_X,[int]$env:REMOTEOPS_END_Y,$actions[$inputName])
  Assert-RemoteOpsTargetUnchanged $targetHandle
  [pscustomobject]@{ok=$true}|ConvertTo-Json -Compress
  exit 0
 }
-if(-not [RemoteOpsInput]::SetCursorPos([int]$env:REMOTEOPS_X,[int]$env:REMOTEOPS_Y)){throw '无法定位鼠标'}
-$targetHandle=Assert-RemoteOpsTarget
-$inputName=$env:REMOTEOPS_INPUT
-switch -Regex ($inputName) {
- '^move$' { break }
- '^(click|left_click)$' { [RemoteOpsInput]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero); [RemoteOpsInput]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero); break }
- '^double_click$' { 1..2 | ForEach-Object { [RemoteOpsInput]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero); [RemoteOpsInput]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero); if($_ -eq 1){Start-Sleep -Milliseconds 80} }; break }
- '^right_click$' { [RemoteOpsInput]::mouse_event(0x0008,0,0,0,[UIntPtr]::Zero); [RemoteOpsInput]::mouse_event(0x0010,0,0,0,[UIntPtr]::Zero); break }
- '^middle_click$' { [RemoteOpsInput]::mouse_event(0x0020,0,0,0,[UIntPtr]::Zero); [RemoteOpsInput]::mouse_event(0x0040,0,0,0,[UIntPtr]::Zero); break }
- '^wheel_up$' { [RemoteOpsInput]::mouse_event(0x0800,0,0,120,[UIntPtr]::Zero); break }
- '^wheel_down$' { [RemoteOpsInput]::mouse_event(0x0800,0,0,-120,[UIntPtr]::Zero); break }
- '^drag(_left)?$' {
-   if($null -eq $env:REMOTEOPS_END_X -or $null -eq $env:REMOTEOPS_END_Y){throw '拖拽终点缺失'}
-   [RemoteOpsInput]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
-   $sx=[int]$env:REMOTEOPS_X; $sy=[int]$env:REMOTEOPS_Y; $ex=[int]$env:REMOTEOPS_END_X; $ey=[int]$env:REMOTEOPS_END_Y
-   1..8 | ForEach-Object { $t=$_ / 8.0; $nx=[int][math]::Round($sx + (($ex-$sx)*$t)); $ny=[int][math]::Round($sy + (($ey-$sy)*$t)); if(-not [RemoteOpsInput]::SetCursorPos($nx,$ny)){throw '无法移动拖拽指针'}; Start-Sleep -Milliseconds 15 }
-   [RemoteOpsInput]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero); break
+$allowForegroundSwitch=$false
+if($inputName.StartsWith('text:')) {
+ Add-Type -AssemblyName UIAutomationClient
+ Add-Type -AssemblyName UIAutomationTypes
+ if (-not ('RemoteOpsCom' -as [type])) { Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class RemoteOpsCom { [DllImport("ole32.dll")] public static extern int CoInitializeEx(IntPtr p, uint f); [DllImport("ole32.dll")] public static extern void CoUninitialize(); }
+'@ }
+ $comResult=[RemoteOpsCom]::CoInitializeEx([IntPtr]::Zero,0x2)
+ if ($comResult -lt 0) { throw 'UIA COM initialization failed' }
+ try {
+   $focused=[System.Windows.Automation.AutomationElement]::FocusedElement
+   if($null -ne $focused -and $focused.Current.IsPassword){throw '密码框禁止使用 send_input text 输入，请使用专用安全输入通道'}
+ } finally {
+   if($comResult -ge 0){[RemoteOpsCom]::CoUninitialize()}
  }
- '^key:(.+)$' {
-   Add-Type -AssemblyName System.Windows.Forms
-   $key=$inputName.Substring(4); $upper=$key.ToUpperInvariant()
-   $sendKey=switch ($upper) {
-     'ENTER' {'{ENTER}'} 'TAB' {'{TAB}'} 'SHIFT+TAB' {'+{TAB}'} 'ESC' {'{ESC}'} 'ESCAPE' {'{ESC}'} 'BACKSPACE' {'{BACKSPACE}'} 'DELETE' {'{DELETE}'} 'UP' {'{UP}'} 'DOWN' {'{DOWN}'} 'LEFT' {'{LEFT}'} 'RIGHT' {'{RIGHT}'} 'HOME' {'{HOME}'} 'END' {'{END}'} 'SPACE' {' '}
-     'CTRL+L' {'^l'} 'CTRL+C' {'^c'} 'CTRL+V' {'^v'} 'CTRL+A' {'^a'} 'CTRL+Z' {'^z'} 'CTRL+Y' {'^y'} 'CTRL+W' {'^w'} 'CTRL+TAB' {'^{TAB}'} 'ALT+F4' {'%{F4}'} 'ALT+TAB' {'%{TAB}'}
-     default { if($key.Length -eq 1 -and $key -match '^[A-Za-z0-9]$'){ $key } elseif($upper -match '^F([1-9]|1[0-2])$'){ '{' + $upper + '}' } else { throw '不支持的键盘输入' } }
-   }
-   [System.Windows.Forms.SendKeys]::SendWait($sendKey); break
+ $targetHandle=Assert-RemoteOpsTarget
+ [RemoteOpsUnicodeInput]::SendUnicodeText($targetHandle,$inputName.Substring(5))
+} else {
+ if($inputName -notlike 'key:*') {
+   if(-not [RemoteOpsInput]::SetCursorPos([int]$env:REMOTEOPS_X,[int]$env:REMOTEOPS_Y)){throw '无法定位鼠标'}
  }
- default { throw '不支持的图形输入' }
+ $targetHandle=Assert-RemoteOpsTarget
+ switch -Regex ($inputName) {
+  '^move$' { break }
+  '^(click|left_click)$' { [RemoteOpsInput]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero); [RemoteOpsInput]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero); break }
+  '^double_click$' { 1..2 | ForEach-Object { [RemoteOpsInput]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero); [RemoteOpsInput]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero); if($_ -eq 1){Start-Sleep -Milliseconds 80} }; break }
+  '^right_click$' { [RemoteOpsInput]::mouse_event(0x0008,0,0,0,[UIntPtr]::Zero); [RemoteOpsInput]::mouse_event(0x0010,0,0,0,[UIntPtr]::Zero); break }
+  '^middle_click$' { [RemoteOpsInput]::mouse_event(0x0020,0,0,0,[UIntPtr]::Zero); [RemoteOpsInput]::mouse_event(0x0040,0,0,0,[UIntPtr]::Zero); break }
+  '^wheel_up$' { [RemoteOpsInput]::mouse_event(0x0800,0,0,120,[UIntPtr]::Zero); break }
+  '^wheel_down$' { [RemoteOpsInput]::mouse_event(0x0800,0,0,-120,[UIntPtr]::Zero); break }
+  '^drag(_left)?$' {
+    if($null -eq $env:REMOTEOPS_END_X -or $null -eq $env:REMOTEOPS_END_Y){throw '拖拽终点缺失'}
+    [RemoteOpsInput]::mouse_event(0x0002,0,0,0,[UIntPtr]::Zero)
+    $sx=[int]$env:REMOTEOPS_X; $sy=[int]$env:REMOTEOPS_Y; $ex=[int]$env:REMOTEOPS_END_X; $ey=[int]$env:REMOTEOPS_END_Y
+    1..8 | ForEach-Object { $t=$_ / 8.0; $nx=[int][math]::Round($sx + (($ex-$sx)*$t)); $ny=[int][math]::Round($sy + (($ey-$sy)*$t)); if(-not [RemoteOpsInput]::SetCursorPos($nx,$ny)){throw '无法移动拖拽指针'}; Start-Sleep -Milliseconds 15 }
+    [RemoteOpsInput]::mouse_event(0x0004,0,0,0,[UIntPtr]::Zero); break
+  }
+  '^key:(.+)$' {
+    $key=$inputName.Substring(4); $upper=$key.ToUpperInvariant()
+    if($upper -in @('WIN','LWIN')) {
+      $allowForegroundSwitch=$true
+      [RemoteOpsUnicodeInput]::SendVirtualKey(0x5B,$true)
+      break
+    }
+    if($upper -in @('ALT+TAB','ALT+F4')) { $allowForegroundSwitch=$true }
+    Add-Type -AssemblyName System.Windows.Forms
+    $sendKey=switch ($upper) {
+      'ENTER' {'{ENTER}'} 'TAB' {'{TAB}'} 'SHIFT+TAB' {'+{TAB}'} 'ESC' {'{ESC}'} 'ESCAPE' {'{ESC}'} 'BACKSPACE' {'{BACKSPACE}'} 'DELETE' {'{DELETE}'} 'UP' {'{UP}'} 'DOWN' {'{DOWN}'} 'LEFT' {'{LEFT}'} 'RIGHT' {'{RIGHT}'} 'HOME' {'{HOME}'} 'END' {'{END}'} 'SPACE' {' '}
+      'PGUP' {'{PGUP}'} 'PAGEUP' {'{PGUP}'} 'PGDN' {'{PGDN}'} 'PAGEDOWN' {'{PGDN}'} 'INSERT' {'{INSERT}'} 'INS' {'{INSERT}'}
+      'CTRL+L' {'^l'} 'CTRL+C' {'^c'} 'CTRL+V' {'^v'} 'CTRL+X' {'^x'} 'CTRL+A' {'^a'} 'CTRL+Z' {'^z'} 'CTRL+Y' {'^y'} 'CTRL+W' {'^w'} 'CTRL+TAB' {'^{TAB}'}
+      'CTRL+S' {'^s'} 'CTRL+F' {'^f'} 'CTRL+N' {'^n'} 'CTRL+T' {'^t'} 'CTRL+P' {'^p'} 'CTRL+R' {'^r'} 'CTRL+H' {'^h'} 'CTRL+O' {'^o'} 'CTRL+K' {'^k'} 'CTRL+D' {'^d'} 'CTRL+B' {'^b'}
+      'CTRL+ENTER' {'^{ENTER}'} 'SHIFT+ENTER' {'+{ENTER}'}
+      'CTRL+SHIFT+S' {'^+s'} 'CTRL+SHIFT+Z' {'^+z'} 'CTRL+SHIFT+T' {'^+t'} 'CTRL+SHIFT+N' {'^+n'} 'CTRL+SHIFT+P' {'^+p'} 'CTRL+SHIFT+F' {'^+f'} 'CTRL+SHIFT+TAB' {'^+{TAB}'}
+      'ALT+F4' {'%{F4}'} 'ALT+TAB' {'%{TAB}'} 'ALT+LEFT' {'%{LEFT}'} 'ALT+RIGHT' {'%{RIGHT}'} 'ALT+UP' {'%{UP}'} 'ALT+ENTER' {'%{ENTER}'} 'ALT+D' {'%d'}
+      default { if($key.Length -eq 1 -and $key -match '^[A-Za-z0-9]$'){ $key } elseif($upper -match '^F([1-9]|1[0-2])$'){ '{' + $upper + '}' } else { throw '不支持的键盘输入' } }
+    }
+    [System.Windows.Forms.SendKeys]::SendWait($sendKey); break
+  }
+  default { throw '不支持的图形输入' }
+ }
 }
-Assert-RemoteOpsTargetUnchanged $targetHandle
+if(-not $allowForegroundSwitch){ Assert-RemoteOpsTargetUnchanged $targetHandle }
 [pscustomobject]@{ok=$true}|ConvertTo-Json -Compress
 "#;
         let script = format!(
             "{TARGET_WINDOW_GUARD}
+{UNICODE_SENDINPUT_HELPER}
+{UIA_CLIENT_INITIALIZATION}
 {CROSSDESK_UIA}
 {script}"
         );
@@ -770,8 +1190,10 @@ Assert-RemoteOpsTargetUnchanged $targetHandle
         session_id: SessionId,
         include_screenshot: bool,
         include_ui_tree: bool,
+        display_id: Option<&str>,
     ) -> Result<VisualObservation, VisualProviderError> {
         self.ensure_mcp_started().await?;
+        let requested_display = display_id.map(str::trim).filter(|value| !value.is_empty());
         // 上游文本仅用于状态证据；安全窗口指纹仍由下方原生句柄采集产生。
         let upstream_snapshot = if self.stdio_config.is_some() {
             let mut client = self.stdio_mcp.lock().await;
@@ -790,9 +1212,10 @@ Assert-RemoteOpsTargetUnchanged $targetHandle
         } else {
             None
         };
-        if let Some(observation) = self
-            .observe_external_mcp(request_id, session_id, include_screenshot, include_ui_tree)
-            .await?
+        if requested_display.is_none()
+            && let Some(observation) = self
+                .observe_external_mcp(request_id, session_id, include_screenshot, include_ui_tree)
+                .await?
         {
             return Ok(observation);
         }
@@ -836,7 +1259,10 @@ public static class RemoteOpsUser32 {
 if ($env:REMOTEOPS_INCLUDE_SCREENSHOT -eq '1') { Add-Type -AssemblyName System.Drawing }
 $screens = [System.Windows.Forms.Screen]::AllScreens
 $displays = @($screens | ForEach-Object {
-  [pscustomobject]@{ display_id=$_.DeviceName; physical_width=$_.Bounds.Width; physical_height=$_.Bounds.Height; logical_width=$_.Bounds.Width; logical_height=$_.Bounds.Height; dpi=96; scale_percent=100; origin_x=$_.Bounds.X; origin_y=$_.Bounds.Y; physical_origin_x=$_.Bounds.X; physical_origin_y=$_.Bounds.Y }
+  $b = $_.Bounds
+  $dpi = [int][RemoteOpsTarget]::QueryRectDpi($b.Left, $b.Top, $b.Right, $b.Bottom)
+  $scalePct = [int][math]::Max(100, [math]::Round($dpi * 100.0 / 96.0))
+  [pscustomobject]@{ display_id=$_.DeviceName; physical_width=$b.Width; physical_height=$b.Height; logical_width=$b.Width; logical_height=$b.Height; dpi=$dpi; scale_percent=$scalePct; origin_x=$b.X; origin_y=$b.Y; physical_origin_x=$b.X; physical_origin_y=$b.Y }
 })
 $windows = [System.Collections.Generic.List[object]]::new(); $foreground = (Get-RemoteOpsForeground).handle; $activeFingerprint = $null
 if($foreground -ne [IntPtr]::Zero){$foreground=[RemoteOpsUser32]::GetAncestor($foreground,2)}
@@ -901,26 +1327,58 @@ if ($env:REMOTEOPS_INCLUDE_UI_TREE -eq '1') {
   finally { if ($comResult -ge 0) { [RemoteOpsCom]::CoUninitialize() } }
   }
 }
-$shot = $null; $w = $null; $h = $null; $screenshotError = $null
+$shot = $null; $w = $null; $h = $null; $shotScale = $null; $screenshotError = $null
 if ($env:REMOTEOPS_INCLUDE_SCREENSHOT -eq '1' -and $screens.Count -gt 0) {
+  $g = $null; $bmp = $null; $ms = $null
   try {
-    $b = $screens[0].Bounds; $w=$b.Width; $h=$b.Height
-    $bmp = New-Object System.Drawing.Bitmap($w,$h)
-    if($env:REMOTEOPS_VALIDATED_GFX_DLL -and $screens[0].Primary -and $w%2 -eq 0 -and $h%2 -eq 0) {
-      $bytes=[RemoteOpsCrossDesk]::Capture($w,$h)
-      $rect=[System.Drawing.Rectangle]::new(0,0,$w,$h)
-      $surface=$bmp.LockBits($rect,[Drawing.Imaging.ImageLockMode]::WriteOnly,[Drawing.Imaging.PixelFormat]::Format32bppRgb)
-      try {
-        if($surface.Stride -ne $w*4){throw '图形缓冲区行宽不匹配'}
-        [Runtime.InteropServices.Marshal]::Copy($bytes,0,$surface.Scan0,$bytes.Length)
-      } finally {$bmp.UnlockBits($surface)}
+    $targetScreen = if (-not [string]::IsNullOrEmpty($env:REMOTEOPS_DISPLAY_ID)) {
+      $screens | Where-Object { $_.DeviceName -ceq $env:REMOTEOPS_DISPLAY_ID } | Select-Object -First 1
     } else {
-      $g=[System.Drawing.Graphics]::FromImage($bmp)
-      $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size)
+      $primary = $screens | Where-Object { $_.Primary } | Select-Object -First 1
+      if ($null -ne $primary) { $primary } else { $screens[0] }
     }
-    $ms=New-Object System.IO.MemoryStream
-    $bmp.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png); $shot=[Convert]::ToBase64String($ms.ToArray())
-  } catch { $screenshotError = (Safe-Text $_.Exception.Message); $shot = $null; $w = $null; $h = $null }
+    if ($null -eq $targetScreen) {
+      $screenshotError = ('display_not_found:' + $env:REMOTEOPS_DISPLAY_ID)
+    } else {
+      $b = $targetScreen.Bounds; $w=$b.Width; $h=$b.Height
+      $bmp = New-Object System.Drawing.Bitmap($w,$h)
+      # 仅主屏允许走 CrossDesk 加速捕获，副屏统一走原生 CopyFromScreen，避免 CrossDesk 仅截主屏冲突。
+      if($env:REMOTEOPS_VALIDATED_GFX_DLL -and $targetScreen.Primary -and $w%2 -eq 0 -and $h%2 -eq 0) {
+        $bytes=[RemoteOpsCrossDesk]::Capture($w,$h)
+        $rect=[System.Drawing.Rectangle]::new(0,0,$w,$h)
+        $surface=$bmp.LockBits($rect,[Drawing.Imaging.ImageLockMode]::WriteOnly,[Drawing.Imaging.PixelFormat]::Format32bppRgb)
+        try {
+          if($surface.Stride -ne $w*4){throw '图形缓冲区行宽不匹配'}
+          [Runtime.InteropServices.Marshal]::Copy($bytes,0,$surface.Scan0,$bytes.Length)
+        } finally {$bmp.UnlockBits($surface)}
+      } else {
+        $g=[System.Drawing.Graphics]::FromImage($bmp)
+        $g.CopyFromScreen($b.Location,[System.Drawing.Point]::Empty,$b.Size)
+      }
+      $shotScale = 100
+      $maxEdge = [math]::Max($w, $h)
+      if ($maxEdge -gt 1600) {
+        $shotScale = [int][math]::Max(1, [math]::Floor(1600.0 * 100.0 / $maxEdge))
+        $sw = [int][math]::Max(1, [math]::Round($w * $shotScale / 100.0))
+        $sh = [int][math]::Max(1, [math]::Round($h * $shotScale / 100.0))
+        $scaledBmp = New-Object System.Drawing.Bitmap($sw, $sh)
+        $sg = $null
+        try {
+          $sg = [System.Drawing.Graphics]::FromImage($scaledBmp)
+          $sg.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+          $sg.DrawImage($bmp, 0, 0, $sw, $sh)
+        } finally {
+          if ($null -ne $sg) { $sg.Dispose() }
+        }
+        $bmp.Dispose()
+        $bmp = $scaledBmp
+        $w = $sw
+        $h = $sh
+      }
+      $ms=New-Object System.IO.MemoryStream
+      $bmp.Save($ms,[System.Drawing.Imaging.ImageFormat]::Png); $shot=[Convert]::ToBase64String($ms.ToArray())
+    }
+  } catch { $screenshotError = (Safe-Text $_.Exception.Message); $shot = $null; $w = $null; $h = $null; $shotScale = $null }
   finally { if ($null -ne $g) { $g.Dispose() }; if ($null -ne $bmp) { $bmp.Dispose() }; if ($null -ne $ms) { $ms.Dispose() } }
 }
 # 右键菜单等弹出层不在前台窗口的 UIA 子树里，也不带标题，单独枚举无标题的顶级窗口。
@@ -957,7 +1415,7 @@ if ($env:REMOTEOPS_VALIDATED_GFX_DLL -and $ui -and $env:REMOTEOPS_INCLUDE_UI_TRE
  }
 }
 # UIA 树通常有 6 层，JSON 深度不足会让 ListItem 等深层节点退化成字符串，控制器将无法定位文件项目。
-[pscustomobject]@{ state=$state; state_reason=$stateReason; displays=$displays; windows=$windows; active_window_fingerprint=$script:activeFingerprint; screenshot_base64=$shot; screenshot_width=$w; screenshot_height=$h; cursor=$cursor; ui_tree=$ui } | ConvertTo-Json -Compress -Depth 32
+[pscustomobject]@{ state=$state; state_reason=$stateReason; displays=$displays; windows=$windows; active_window_fingerprint=$script:activeFingerprint; screenshot_base64=$shot; screenshot_width=$w; screenshot_height=$h; screenshot_scale_percent=$shotScale; cursor=$cursor; ui_tree=$ui } | ConvertTo-Json -Compress -Depth 32
 "#;
         let script = format!(
             "{TARGET_WINDOW_GUARD}
@@ -986,6 +1444,10 @@ if ($env:REMOTEOPS_VALIDATED_GFX_DLL -and $ui -and $env:REMOTEOPS_INCLUDE_UI_TRE
             "REMOTEOPS_INCLUDE_UI_TREE",
             if include_ui_tree { "1" } else { "0" },
         );
+        command.env(
+            "REMOTEOPS_DISPLAY_ID",
+            requested_display.unwrap_or_default(),
+        );
         let output = run_desktop_command(command).await?;
         if !output.status.success() {
             return Err(VisualProviderError::Protocol(
@@ -995,10 +1457,10 @@ if ($env:REMOTEOPS_VALIDATED_GFX_DLL -and $ui -and $env:REMOTEOPS_INCLUDE_UI_TRE
         let output_text = String::from_utf8_lossy(&output.stdout);
         let value: serde_json::Value = serde_json::from_str(&output_text)
             .map_err(|e| VisualProviderError::Protocol(format!("桌面采集结果无效：{e}")))?;
-        let displays = serde_json::from_value(value.get("displays").cloned().unwrap_or_default())
-            .map_err(|error| {
-            VisualProviderError::Protocol(format!("显示器采集结构无效：{error}"))
-        })?;
+        let displays: Vec<remoteops_domain::VisualDisplay> = serde_json::from_value(
+            value.get("displays").cloned().unwrap_or_default(),
+        )
+        .map_err(|error| VisualProviderError::Protocol(format!("显示器采集结构无效：{error}")))?;
         let windows = serde_json::from_value(value.get("windows").cloned().unwrap_or_default())
             .map_err(|error| VisualProviderError::Protocol(format!("窗口采集结构无效：{error}")))?;
         let active_window_fingerprint = value
@@ -1017,6 +1479,10 @@ if ($env:REMOTEOPS_VALIDATED_GFX_DLL -and $ui -and $env:REMOTEOPS_INCLUDE_UI_TRE
             .get("screenshot_height")
             .and_then(serde_json::Value::as_u64)
             .and_then(|v| u32::try_from(v).ok());
+        let screenshot_scale_percent = value
+            .get("screenshot_scale_percent")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
         let cursor_x = value
             .get("cursor")
             .and_then(|v| v.get("x"))
@@ -1032,6 +1498,16 @@ if ($env:REMOTEOPS_VALIDATED_GFX_DLL -and $ui -and $env:REMOTEOPS_INCLUDE_UI_TRE
             .cloned()
             .and_then(|state| serde_json::from_value(state).ok())
             .unwrap_or(remoteops_domain::VisualSessionState::NoInteractiveDesktop);
+        if state == remoteops_domain::VisualSessionState::Ready
+            && let Some(requested) = requested_display
+            && !displays
+                .iter()
+                .any(|display| display.display_id == requested)
+        {
+            return Err(VisualProviderError::Rejected(format!(
+                "目标显示器不存在：{requested}"
+            )));
+        }
         let mut ui_tree = value.get("ui_tree").cloned().filter(|v| !v.is_null());
         if let Some(tree) = ui_tree.as_mut().and_then(serde_json::Value::as_object_mut) {
             tree.insert(
@@ -1063,11 +1539,26 @@ if ($env:REMOTEOPS_VALIDATED_GFX_DLL -and $ui -and $env:REMOTEOPS_INCLUDE_UI_TRE
             screenshot_base64,
             screenshot_width,
             screenshot_height,
+            screenshot_scale_percent,
             cursor_x,
             cursor_y,
             redacted: false,
         })
     }
+}
+
+#[cfg(windows)]
+struct FocusedWindowIdentity {
+    window_handle: String,
+    pid: u32,
+    windows_session: String,
+}
+
+#[cfg(windows)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TextInputMethod {
+    ValuePattern,
+    UnicodeSendInput,
 }
 
 #[cfg(windows)]
@@ -1079,9 +1570,47 @@ impl VisualProvider for WindowsVisualProvider {
         session_id: SessionId,
         include_screenshot: bool,
         include_ui_tree: bool,
+        display_id: Option<&str>,
     ) -> Result<VisualObservation, VisualProviderError> {
-        self.observe_desktop(request_id, session_id, include_screenshot, include_ui_tree)
-            .await
+        self.observe_desktop(
+            request_id,
+            session_id,
+            include_screenshot,
+            include_ui_tree,
+            display_id,
+        )
+        .await
+    }
+    async fn focus_window(
+        &self,
+        request_id: RequestId,
+        session_id: SessionId,
+        window_fingerprint: &str,
+    ) -> Result<VisualActionResult, VisualProviderError> {
+        let focused = self.focus_window_native(window_fingerprint).await?;
+        let observation = self
+            .observe_desktop(request_id, session_id, false, true, None)
+            .await?;
+        let effect_verified = focus_window_verified(
+            &observation,
+            &focused.window_handle,
+            focused.pid,
+            &focused.windows_session,
+            window_fingerprint,
+        );
+        Ok(VisualActionResult {
+            request_id,
+            session_id,
+            action_sent: true,
+            effect_verified,
+            observation: Some(observation),
+            error_code: (!effect_verified).then(|| "window_focus_not_verified".to_owned()),
+            message: if effect_verified {
+                "目标窗口已前置激活并验证为当前前台窗口".into()
+            } else {
+                "已发送窗口前置激活请求，但后置观察未确认前台窗口已切换至目标窗口".into()
+            },
+        })
     }
     async fn wait_for(
         &self,
@@ -1102,7 +1631,7 @@ impl VisualProvider for WindowsVisualProvider {
             tokio::time::Instant::now() + std::time::Duration::from_millis(timeout_millis);
         loop {
             let observation = self
-                .observe_desktop(request_id, session_id, include_screenshot, true)
+                .observe_desktop(request_id, session_id, include_screenshot, true, None)
                 .await?;
             if condition.matches(&observation) {
                 return Ok(observation);
@@ -1130,18 +1659,22 @@ impl VisualProvider for WindowsVisualProvider {
         let before = self
             .verify_foreground_target(request_id, session_id, target)
             .await?;
-        self.invoke_uia(target, action).await?;
+        let used_pattern = self.invoke_uia(target, action).await?;
         let observation = self
-            .observe_desktop(request_id, session_id, false, true)
+            .observe_desktop(request_id, session_id, false, true, None)
             .await?;
+        let effect_verified = observed_uia_change(&before, &observation)
+            || foreground_window_switched(&before, &observation);
         Ok(VisualActionResult {
             request_id,
             session_id,
             action_sent: true,
-            effect_verified: observed_uia_change(&before, &observation),
+            effect_verified,
             observation: Some(observation),
             error_code: None,
-            message: "UIA Invoke 已发送；效果状态依据同一前台窗口的 UIA 变化判定".into(),
+            message: format!(
+                "UIA 控件动作（{action}，经 {used_pattern}）已发送；效果状态依据 UIA 变化或前台切换判定"
+            ),
         })
     }
     async fn type_text(
@@ -1151,20 +1684,32 @@ impl VisualProvider for WindowsVisualProvider {
         target: &VisualTarget,
         text: &str,
     ) -> Result<VisualActionResult, VisualProviderError> {
-        self.verify_foreground_target(request_id, session_id, target)
+        let before = self
+            .verify_foreground_target(request_id, session_id, target)
             .await?;
-        self.type_text_uia(target, text).await?;
+        let method = self.type_text_uia(target, text).await?;
         let observation = self
-            .observe_desktop(request_id, session_id, false, true)
+            .observe_desktop(request_id, session_id, false, true, None)
             .await?;
+        let (effect_verified, message) = match method {
+            TextInputMethod::ValuePattern => (
+                true,
+                "已通过 UIA ValuePattern 完成文本输入并完成后置观察".to_owned(),
+            ),
+            TextInputMethod::UnicodeSendInput => (
+                text.is_empty() || observed_uia_change(&before, &observation),
+                "控件不支持 ValuePattern，已通过 Win32 Unicode SendInput 兜底发送文本并完成后置观察"
+                    .to_owned(),
+            ),
+        };
         Ok(VisualActionResult {
             request_id,
             session_id,
             action_sent: true,
-            effect_verified: true,
+            effect_verified,
             observation: Some(observation),
             error_code: None,
-            message: "UIA ValuePattern 输入已发送并完成后置观察".into(),
+            message,
         })
     }
     async fn send_input(
@@ -1199,7 +1744,7 @@ impl VisualProvider for WindowsVisualProvider {
         self.send_coordinate_input(&effective_target, action, &before)
             .await?;
         let observation = self
-            .observe_desktop(request_id, session_id, false, true)
+            .observe_desktop(request_id, session_id, false, true, None)
             .await?;
         let effect_verified = if matches!(action, "move" | "drag" | "drag_left") {
             cursor_effect_verified(&effective_target, action, display, &observation)
@@ -1207,6 +1752,7 @@ impl VisualProvider for WindowsVisualProvider {
             observed_uia_change(&before, &observation)
                 || foreground_window_switched(&before, &observation)
         };
+        let is_text = action.starts_with("text:");
         Ok(VisualActionResult {
             request_id,
             session_id,
@@ -1215,9 +1761,15 @@ impl VisualProvider for WindowsVisualProvider {
             observation: Some(observation),
             error_code: (!effect_verified).then(|| "effect_not_observable".to_owned()),
             message: if effect_verified {
-                "坐标回退输入已发送并完成 UIA 后置观察".into()
+                if is_text {
+                    "受控 Unicode 文本输入已发送并完成 UIA 后置观察".into()
+                } else {
+                    "坐标或快捷键输入已发送并完成 UIA 后置观察".into()
+                }
+            } else if is_text {
+                "受控 Unicode 文本输入已发送；当前 Provider 未取得可证明的界面变化".into()
             } else {
-                "坐标回退输入已发送；当前 Provider 未取得可证明的界面变化".into()
+                "坐标或快捷键输入已发送；当前 Provider 未取得可证明的界面变化".into()
             },
         })
     }
@@ -1291,6 +1843,106 @@ fn target_with_drag_endpoint(
 }
 
 #[cfg(windows)]
+fn is_supported_uia_action(action: &str) -> bool {
+    matches!(
+        action,
+        "invoke"
+            | "click"
+            | "submit"
+            | "press_enter"
+            | "toggle"
+            | "select"
+            | "expand"
+            | "collapse"
+            | "scroll_up"
+            | "scroll_down"
+    )
+}
+
+#[cfg(windows)]
+fn is_supported_key(key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    if key.len() == 1 && key.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return true;
+    }
+    let upper = key.to_ascii_uppercase();
+    if let Some(num) = upper.strip_prefix('F')
+        && let Ok(index) = num.parse::<u8>()
+        && (1..=12).contains(&index)
+    {
+        return true;
+    }
+    matches!(
+        upper.as_str(),
+        "ENTER"
+            | "TAB"
+            | "SHIFT+TAB"
+            | "ESC"
+            | "ESCAPE"
+            | "BACKSPACE"
+            | "DELETE"
+            | "UP"
+            | "DOWN"
+            | "LEFT"
+            | "RIGHT"
+            | "HOME"
+            | "END"
+            | "SPACE"
+            | "PGUP"
+            | "PAGEUP"
+            | "PGDN"
+            | "PAGEDOWN"
+            | "INSERT"
+            | "INS"
+            | "WIN"
+            | "LWIN"
+            | "CTRL+L"
+            | "CTRL+C"
+            | "CTRL+V"
+            | "CTRL+X"
+            | "CTRL+A"
+            | "CTRL+Z"
+            | "CTRL+Y"
+            | "CTRL+W"
+            | "CTRL+TAB"
+            | "CTRL+S"
+            | "CTRL+F"
+            | "CTRL+N"
+            | "CTRL+T"
+            | "CTRL+P"
+            | "CTRL+R"
+            | "CTRL+H"
+            | "CTRL+O"
+            | "CTRL+K"
+            | "CTRL+D"
+            | "CTRL+B"
+            | "CTRL+ENTER"
+            | "SHIFT+ENTER"
+            | "CTRL+SHIFT+S"
+            | "CTRL+SHIFT+Z"
+            | "CTRL+SHIFT+T"
+            | "CTRL+SHIFT+N"
+            | "CTRL+SHIFT+P"
+            | "CTRL+SHIFT+F"
+            | "CTRL+SHIFT+TAB"
+            | "ALT+F4"
+            | "ALT+TAB"
+            | "ALT+LEFT"
+            | "ALT+RIGHT"
+            | "ALT+UP"
+            | "ALT+ENTER"
+            | "ALT+D"
+    )
+}
+
+#[cfg(windows)]
+fn is_supported_text_input(text: &str) -> bool {
+    !text.is_empty() && text.chars().count() <= 4_096 && !text.chars().any(char::is_control)
+}
+
+#[cfg(windows)]
 fn is_supported_input(input: &str) -> bool {
     matches!(
         input,
@@ -1304,9 +1956,36 @@ fn is_supported_input(input: &str) -> bool {
             | "wheel_down"
             | "drag"
             | "drag_left"
-    ) || input
-        .strip_prefix("key:")
-        .is_some_and(|key| !key.is_empty())
+    ) || input.strip_prefix("key:").is_some_and(is_supported_key)
+        || input
+            .strip_prefix("text:")
+            .is_some_and(is_supported_text_input)
+}
+
+/// 校验窗口前置激活后当前前台窗口是否为预期窗口（句柄/进程一致，兼容最小化还原后指纹变化）。
+#[cfg(windows)]
+fn focus_window_verified(
+    observation: &VisualObservation,
+    target_window_id: &str,
+    target_pid: u32,
+    target_session_id: &str,
+    requested_fingerprint: &str,
+) -> bool {
+    if observation.state != remoteops_domain::VisualSessionState::Ready {
+        return false;
+    }
+    let Some(active_fp) = observation.active_window_fingerprint.as_deref() else {
+        return false;
+    };
+    if active_fp == requested_fingerprint {
+        return true;
+    }
+    observation.windows.iter().any(|window| {
+        window.fingerprint == active_fp
+            && window.window_id.eq_ignore_ascii_case(target_window_id)
+            && window.process_id == target_pid
+            && window.session_id == target_session_id
+    })
 }
 
 #[cfg(windows)]
@@ -1479,7 +2158,16 @@ impl VisualProvider for UnavailableVisualProvider {
         _session_id: SessionId,
         _include_screenshot: bool,
         _include_ui_tree: bool,
+        _display_id: Option<&str>,
     ) -> Result<VisualObservation, VisualProviderError> {
+        Err(VisualProviderError::Unavailable)
+    }
+    async fn focus_window(
+        &self,
+        _request_id: RequestId,
+        _session_id: SessionId,
+        _window_fingerprint: &str,
+    ) -> Result<VisualActionResult, VisualProviderError> {
         Err(VisualProviderError::Unavailable)
     }
     async fn wait_for(
@@ -1535,6 +2223,7 @@ impl VisualProvider for MockVisualProvider {
         session_id: SessionId,
         include_screenshot: bool,
         include_ui_tree: bool,
+        _display_id: Option<&str>,
     ) -> Result<VisualObservation, VisualProviderError> {
         Ok(VisualObservation {
             request_id,
@@ -1548,9 +2237,30 @@ impl VisualProvider for MockVisualProvider {
             screenshot_base64: include_screenshot.then(|| "mock".to_owned()),
             screenshot_width: include_screenshot.then_some(1),
             screenshot_height: include_screenshot.then_some(1),
+            screenshot_scale_percent: include_screenshot.then_some(100),
             cursor_x: None,
             cursor_y: None,
             redacted: true,
+        })
+    }
+
+    async fn focus_window(
+        &self,
+        request_id: RequestId,
+        session_id: SessionId,
+        _window_fingerprint: &str,
+    ) -> Result<VisualActionResult, VisualProviderError> {
+        Ok(VisualActionResult {
+            request_id,
+            session_id,
+            action_sent: true,
+            effect_verified: true,
+            observation: Some(
+                self.observe(request_id, session_id, false, true, None)
+                    .await?,
+            ),
+            error_code: None,
+            message: "mock focus_window completed".to_owned(),
         })
     }
 
@@ -1561,7 +2271,8 @@ impl VisualProvider for MockVisualProvider {
         _condition: &str,
         _timeout_millis: u64,
     ) -> Result<VisualObservation, VisualProviderError> {
-        self.observe(request_id, session_id, false, true).await
+        self.observe(request_id, session_id, false, true, None)
+            .await
     }
 
     async fn invoke(
@@ -1576,7 +2287,10 @@ impl VisualProvider for MockVisualProvider {
             session_id,
             action_sent: true,
             effect_verified: true,
-            observation: Some(self.observe(request_id, session_id, false, true).await?),
+            observation: Some(
+                self.observe(request_id, session_id, false, true, None)
+                    .await?,
+            ),
             error_code: None,
             message: "mock invoke completed".to_owned(),
         })
@@ -1641,8 +2355,137 @@ mod tests {
     fn keyboard_input_requires_non_empty_key_name() {
         assert!(is_supported_input("key:ENTER"));
         assert!(is_supported_input("key:CTRL+A"));
+        assert!(is_supported_input("key:PGUP"));
+        assert!(is_supported_input("key:PAGEUP"));
+        assert!(is_supported_input("key:PGDN"));
+        assert!(is_supported_input("key:PAGEDOWN"));
+        assert!(is_supported_input("key:INSERT"));
+        assert!(is_supported_input("key:WIN"));
+        assert!(is_supported_input("key:LWIN"));
+        assert!(is_supported_input("key:CTRL+S"));
+        assert!(is_supported_input("key:CTRL+F"));
+        assert!(is_supported_input("key:CTRL+N"));
+        assert!(is_supported_input("key:CTRL+T"));
+        assert!(is_supported_input("key:CTRL+P"));
+        assert!(is_supported_input("key:CTRL+R"));
+        assert!(is_supported_input("key:CTRL+H"));
+        assert!(is_supported_input("key:CTRL+O"));
+        assert!(is_supported_input("key:CTRL+ENTER"));
+        assert!(is_supported_input("key:SHIFT+ENTER"));
+        assert!(is_supported_input("key:CTRL+SHIFT+S"));
+        assert!(is_supported_input("key:CTRL+SHIFT+Z"));
+        assert!(is_supported_input("key:CTRL+SHIFT+T"));
+        assert!(is_supported_input("key:ALT+LEFT"));
+        assert!(is_supported_input("key:ALT+RIGHT"));
+        assert!(is_supported_input("key:F12"));
+        assert!(is_supported_input("key:a"));
+        assert!(is_supported_input("text:你好 RemoteOps! 123"));
         assert!(!is_supported_input("key:"));
+        assert!(!is_supported_input("key:CTRL+ALT+DEL"));
+        assert!(!is_supported_input("key:F13"));
         assert!(!is_supported_input("keyboard:ENTER"));
+        assert!(!is_supported_input("text:"));
+        assert!(!is_supported_input("text:line1\nline2"));
+        assert!(!is_supported_input("text:bad\x00char"));
+        assert!(!is_supported_input(&format!("text:{}", "a".repeat(4_097))));
+        assert!(is_supported_input(&format!("text:{}", "中".repeat(4_096))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn uia_actions_cover_all_standard_patterns() {
+        for action in [
+            "invoke",
+            "click",
+            "submit",
+            "press_enter",
+            "toggle",
+            "select",
+            "expand",
+            "collapse",
+            "scroll_up",
+            "scroll_down",
+        ] {
+            assert!(is_supported_uia_action(action), "{action}");
+        }
+        assert!(!is_supported_uia_action("delete"));
+        assert!(!is_supported_uia_action(""));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unicode_sendinput_struct_matches_win32_abi_size() {
+        let script = format!(
+            r"$ErrorActionPreference='Stop'
+{UNICODE_SENDINPUT_HELPER}
+$size=[Runtime.InteropServices.Marshal]::SizeOf([type][RemoteOpsUnicodeInput+INPUT])
+[pscustomobject]@{{size=$size; ptr=[IntPtr]::Size}} | ConvertTo-Json -Compress
+"
+        );
+        let mut command = hidden_powershell_command();
+        command.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script]);
+        let output = run_desktop_command(command).await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let expected = if value["ptr"].as_u64() == Some(8) {
+            40
+        } else {
+            28
+        };
+        assert_eq!(value["size"].as_u64(), Some(expected));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn focus_window_verification_handles_restored_window_fingerprint_change() {
+        let window = remoteops_domain::VisualWindow {
+            window_id: "0x12ab".to_owned(),
+            process_id: 4242,
+            process_name: "notepad".to_owned(),
+            title: "记事本".to_owned(),
+            automation_id: None,
+            session_id: "1".to_owned(),
+            left: 100,
+            top: 100,
+            width: 800,
+            height: 600,
+            fingerprint: "restored-fingerprint".to_owned(),
+        };
+        let observation = VisualObservation {
+            request_id: RequestId::new(),
+            session_id: SessionId::new(),
+            provider_instance_id: "test".to_owned(),
+            state: remoteops_domain::VisualSessionState::Ready,
+            windows: vec![window],
+            displays: Vec::new(),
+            active_window_fingerprint: Some("restored-fingerprint".to_owned()),
+            ui_tree: None,
+            screenshot_base64: None,
+            screenshot_width: None,
+            screenshot_height: None,
+            screenshot_scale_percent: None,
+            cursor_x: None,
+            cursor_y: None,
+            redacted: false,
+        };
+        assert!(focus_window_verified(
+            &observation,
+            "0x12AB",
+            4242,
+            "1",
+            "minimized-old-fingerprint"
+        ));
+        assert!(!focus_window_verified(
+            &observation,
+            "0x9999",
+            4242,
+            "1",
+            "minimized-old-fingerprint"
+        ));
     }
 
     #[cfg(windows)]
@@ -1724,7 +2567,7 @@ $foreground=Get-RemoteOpsForeground
             mcp_configuration_error: None,
         };
         let observation = provider
-            .observe(RequestId::new(), SessionId::new(), false, true)
+            .observe(RequestId::new(), SessionId::new(), false, true, None)
             .await
             .unwrap();
         assert_eq!(
@@ -1752,7 +2595,7 @@ $foreground=Get-RemoteOpsForeground
     #[tokio::test]
     async fn effect_verification_rejects_noop_failed_tree_and_changed_window() {
         let mut before = MockVisualProvider
-            .observe(RequestId::new(), SessionId::new(), false, true)
+            .observe(RequestId::new(), SessionId::new(), false, true, None)
             .await
             .expect("测试观察应成功");
         before.active_window_fingerprint = Some("target".into());
@@ -1782,12 +2625,19 @@ $foreground=Get-RemoteOpsForeground
         let provider = MockVisualProvider;
         let session_id = SessionId::new();
         let observation = provider
-            .observe(RequestId::new(), session_id, true, true)
+            .observe(RequestId::new(), session_id, true, true, None)
             .await
             .expect("mock observation should succeed");
         assert!(observation.redacted);
         assert!(observation.screenshot_base64.is_some());
         assert!(observation.ui_tree.is_some());
+
+        let focused = provider
+            .focus_window(RequestId::new(), session_id, "window")
+            .await
+            .expect("mock focus_window should succeed");
+        assert!(focused.action_sent);
+        assert!(focused.effect_verified);
 
         let target = VisualTarget::Control {
             window_fingerprint: "window".to_owned(),
@@ -1859,6 +2709,7 @@ $offscreen=[pscustomobject]@{{Current=[pscustomobject]@{{BoundingRectangle=[pscu
                 screenshot_base64: None,
                 screenshot_width: None,
                 screenshot_height: None,
+                screenshot_scale_percent: None,
                 cursor_x: None,
                 cursor_y: None,
                 redacted: false,
@@ -1907,6 +2758,7 @@ $offscreen=[pscustomobject]@{{Current=[pscustomobject]@{{BoundingRectangle=[pscu
             screenshot_base64: None,
             screenshot_width: None,
             screenshot_height: None,
+            screenshot_scale_percent: None,
             cursor_x: None,
             cursor_y: None,
             redacted: false,
@@ -1931,5 +2783,36 @@ $offscreen=[pscustomobject]@{{Current=[pscustomobject]@{{BoundingRectangle=[pscu
             TARGET_WINDOW_GUARD
                 .contains("if($current -ne $initialHandle){throw 'foreground_window_changed'}")
         );
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn dpi_awareness_helper_queries_valid_monitor_dpi_and_sendinput_rejects_control_chars() {
+        let script = format!(
+            r#"$ErrorActionPreference='Stop'
+{TARGET_WINDOW_GUARD}
+{UNICODE_SENDINPUT_HELPER}
+$dpi=[RemoteOpsTarget]::QueryRectDpi(0,0,100,100)
+$rejected=$false
+try {{
+  [RemoteOpsUnicodeInput]::SendUnicodeText([IntPtr]::Zero, "a`nb")
+}} catch {{
+  if ($_.Exception.Message -match 'control_character_not_allowed|foreground_window_') {{ $rejected=$true }}
+}}
+[pscustomobject]@{{dpi=$dpi; rejected=$rejected}} | ConvertTo-Json -Compress
+"#
+        );
+        let mut command = hidden_powershell_command();
+        command.args(["-NoProfile", "-NonInteractive", "-STA", "-Command", &script]);
+        let output = run_desktop_command(command).await.unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let value: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let dpi = value["dpi"].as_u64().unwrap();
+        assert!((72..=960).contains(&dpi), "unexpected dpi: {dpi}");
+        assert_eq!(value["rejected"], true);
     }
 }

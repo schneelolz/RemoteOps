@@ -1,4 +1,4 @@
-import { toRaw, nextTick } from "vue";
+import { reactive, toRaw, nextTick } from "vue";
 import { state } from "./store.js";
 import {
   apiFetch,
@@ -8,6 +8,7 @@ import {
   navigateTo,
 } from "./core.js";
 import { finishMcpOperation, isMcpContext, refreshMcpData } from "./mcp.js";
+import { t, onLocaleChange, translateBackendMessage } from "../i18n/index.js";
 function toolsContext(epoch) {
   return (
     state.isLoggedIn &&
@@ -25,6 +26,11 @@ function invalidateToolsView() {
   state.toolCenter.error = "";
   state.toolCenter.guideDraft = null;
   state.toolCenter.guideError = "";
+  state.toolCenter.insightsLoading = false;
+  state.toolCenter.insightsError = "";
+  state.toolCenter.feedbackLoading = false;
+  state.toolCenter.feedbackError = "";
+  state.toolCenter.feedbackUpdatingId = null;
   state.toolCenter.returnToDetails = false;
   state.toolCenter.selected = null;
   if (
@@ -49,19 +55,23 @@ async function refreshToolsData() {
     const response = state.demoMode
       ? { data: { revision: 0, enabled: false, tools: [], audit: [] } }
       : await apiFetch("/api/admin/tools");
-    if (response.error) throw new Error(response.error.message);
+    if (response.error)
+      throw new Error(translateBackendMessage(response.error.message));
     if (
       !response.data ||
       !Array.isArray(response.data.tools) ||
       !Number.isSafeInteger(response.data.revision)
     )
-      throw new Error("工具目录响应无效");
+      throw new Error(t("tools.errors.catalogInvalid"));
     if (!toolsContext(epoch) || sequence !== tc.sequence) return false;
     tc.snapshot = response.data;
+    if (tc.page === "insights") {
+      void refreshToolInsights();
+    }
     return true;
   } catch (_) {
     if (toolsContext(epoch) && sequence === tc.sequence)
-      tc.error = "工具中心读取失败，请检查管理会话与网络后刷新。";
+      tc.error = t("tools.errors.loadFailed");
     return false;
   } finally {
     if (toolsContext(epoch) && sequence === tc.sequence) {
@@ -84,7 +94,7 @@ function toolsRequestId() {
 async function toolCenterCommand(command) {
   const tc = state.toolCenter;
   if (state.demoMode || !state.isLoggedIn || !tc.snapshot)
-    throw new Error("请先读取工具目录");
+    throw new Error(t("tools.errors.loadFirst"));
   const epoch = tc.epoch;
   const request = {
     request_id: toolsRequestId(),
@@ -100,20 +110,21 @@ async function toolCenterCommand(command) {
     });
   } catch (_) {
     throw new Error(
-      `提交结果尚未确认，请刷新核对，勿重复提交。请求标识：${request.request_id}`,
+      t("tools.errors.submitUnconfirmed", { requestId: request.request_id }),
     );
   }
   if (
     response.request_id !== request.request_id ||
     !Number.isSafeInteger(response.revision)
   )
-    throw new Error("结果无法确认，请刷新核对");
-  if (!toolsContext(epoch)) throw new Error("管理会话已变化，请重新读取目录");
+    throw new Error(t("tools.errors.resultUnconfirmed"));
+  if (!toolsContext(epoch))
+    throw new Error(t("tools.errors.sessionChangedReload"));
   if (response.error)
     throw new Error(
-      response.error.message +
+      translateBackendMessage(response.error.message) +
         (response.error.code.includes("revision")
-          ? "；请刷新后合并修改。"
+          ? t("tools.errors.revisionMergeHint")
           : ""),
     );
   tc.snapshot.revision = response.revision;
@@ -159,17 +170,20 @@ async function saveToolManagementPermission(id, enabled) {
         body: JSON.stringify({ enabled }),
       },
     );
-    if (result.tool_management !== enabled) throw new Error("授权结果不一致");
+    if (result.tool_management !== enabled)
+      throw new Error(t("mcp.errors.toolPermMismatch"));
     if (isMcpContext(epoch)) {
       client.tool_management = enabled;
       showToast(
-        enabled ? "已授予工具管理权限" : "已撤销工具管理权限",
+        enabled
+          ? t("mcp.toasts.toolPermGranted")
+          : t("mcp.toasts.toolPermRevoked"),
         "success",
       );
     }
   } catch (_) {
     if (isMcpContext(epoch))
-      state.mcp.error = "权限变更结果尚未确认，请刷新客户端列表核对。";
+      state.mcp.error = t("mcp.errors.toolPermUnconfirmed");
   } finally {
     state.mcp.revoking.delete(key);
     finishMcpOperation(epoch);
@@ -191,22 +205,7 @@ function selectManagedTool(id) {
   openModal("toolDetails");
 }
 
-const TOOL_GUIDE_TEMPLATE = `# 工具中心
-填写本工具中心提供的能力与适用任务。
-
-## 工具选择
-- A：填写适用条件、优势与限制。
-- B：填写与 A 不同的适用条件。
-- C：填写备用场景与前置条件。
-
-## 优先与备用顺序
-按任务场景填写首选工具、选择理由和可使用备用工具的条件。
-只选择已启用且通过当前平台验证的固定版本。
-
-## 失败处理
-启动前失败可核实原因后选择兼容候选。
-操作结果未知时先核实实际状态，禁止自动换工具或重复执行。
-本说明不能改变现场授权或工具管理权限。`;
+const TOOL_GUIDE_TEMPLATE = t("tools.guideTemplate");
 
 function editToolGuide() {
   const tc = state.toolCenter;
@@ -228,7 +227,7 @@ function cancelToolGuide() {
 function useToolGuideTemplate() {
   const tc = state.toolCenter;
   if (tc.busy || tc.guideDraft !== "") return;
-  tc.guideDraft = TOOL_GUIDE_TEMPLATE;
+  tc.guideDraft = t("tools.guideTemplate");
 
   document.getElementById("tool-guide-input")?.focus();
 }
@@ -253,7 +252,7 @@ async function saveToolGuide(event) {
   const guide = tc.guideDraft,
     epoch = tc.epoch;
   if (new TextEncoder().encode(guide).length > 32768 || guide.includes("\0")) {
-    tc.guideError = "全局说明最多 32 KiB，且不能包含 NUL 字符。";
+    tc.guideError = t("tools.settings.guideLimitError");
 
     return;
   }
@@ -266,11 +265,11 @@ async function saveToolGuide(event) {
       guide_markdown: guide,
     });
     if (result.guide_markdown !== guide)
-      throw new Error("保存结果无法确认，请刷新核对。");
+      throw new Error(t("tools.settings.guideSaveUnconfirmed"));
     if (toolsContext(epoch)) {
       tc.snapshot.guide_markdown = guide;
       tc.guideDraft = null;
-      showToast("全局说明已保存", "success");
+      showToast(t("tools.settings.guideSavedToast"), "success");
     }
   } catch (error) {
     if (toolsContext(epoch)) tc.guideError = error.message;
@@ -284,21 +283,362 @@ async function saveToolGuide(event) {
   }
 }
 
-/** @type {[string,string][]} */
-const TOOL_SECTIONS = [
-  ["settings", "全局设置"],
-  ["list", "工具列表"],
-  ["sync", "节点同步状态"],
-];
+const TOOL_SECTION_KEYS = ["settings", "list", "sync", "insights"];
 
-const TOOL_SYNC_LABELS = {
-  synced: "已同步",
-  pending: "等待确认",
-  update_pending: "目录待更新",
-  apply_failed: "应用失败",
-  offline: "节点离线",
-  upgrade_required: "需要升级 Agent",
-};
+/** @type {[string,string][]} */
+const TOOL_SECTIONS = reactive(
+  TOOL_SECTION_KEYS.map((key) => [key, t(`tools.sections.${key}`)]),
+);
+
+function refreshToolSections() {
+  TOOL_SECTIONS.forEach((entry, index) => {
+    entry[1] = t(`tools.sections.${TOOL_SECTION_KEYS[index]}`);
+  });
+}
+
+onLocaleChange(refreshToolSections);
+
+function makeLocalizedMap(prefix, keys) {
+  const target = {};
+  for (const key of keys) {
+    Object.defineProperty(target, key, {
+      enumerable: true,
+      get() {
+        return t(`${prefix}.${key}`);
+      },
+    });
+  }
+  return target;
+}
+
+const TOOL_PROBLEM_LABELS = makeLocalizedMap("tools.insights.problems", [
+  "runtime_error",
+  "timeout",
+  "missing_field",
+  "doc_misleading",
+  "compatibility",
+  "fallback_needed",
+]);
+
+const TOOL_FEEDBACK_STATUS_LABELS = makeLocalizedMap(
+  "tools.insights.feedbackStatus",
+  ["open", "resolved", "ignored"],
+);
+
+const TOOL_OP_KIND_LABELS = makeLocalizedMap("tools.insights.opKinds", [
+  "start",
+  "call",
+  "validate",
+]);
+
+function demoInsightsData() {
+  const now = new Date();
+  const ago = (minutes) =>
+    new Date(now.getTime() - minutes * 60_000).toISOString();
+  return {
+    stats: {
+      summary: {
+        days: state.toolCenter.insightsDays,
+        total_invocations: 148,
+        executed_count: 142,
+        success_count: 131,
+        failed_count: 11,
+        rejected_count: 6,
+        success_rate: 131 / 142,
+        avg_duration_ms: 428,
+        open_feedback_count: 2,
+      },
+      by_tool: [
+        {
+          tool_id: "db-query",
+          version: "1.2.0",
+          start_count: 24,
+          call_count: 62,
+          validate_count: 0,
+          success_count: 78,
+          failed_count: 6,
+          rejected_count: 2,
+          success_rate: 78 / 84,
+          avg_duration_ms: 512,
+          open_feedback_count: 1,
+          last_used_at: ago(8),
+        },
+        {
+          tool_id: "host-diag",
+          version: "1.1.0",
+          start_count: 16,
+          call_count: 28,
+          validate_count: 2,
+          success_count: 42,
+          failed_count: 3,
+          rejected_count: 1,
+          success_rate: 42 / 45,
+          avg_duration_ms: 295,
+          open_feedback_count: 1,
+          last_used_at: ago(26),
+        },
+        {
+          tool_id: "agent-browser",
+          version: "0.41.2",
+          start_count: 7,
+          call_count: 9,
+          validate_count: 0,
+          success_count: 11,
+          failed_count: 2,
+          rejected_count: 3,
+          success_rate: 11 / 13,
+          avg_duration_ms: 860,
+          open_feedback_count: 0,
+          last_used_at: ago(95),
+        },
+      ],
+      error_distribution: [
+        { error_code: "tool_exit_nonzero", outcome: "failed", count: 5 },
+        { error_code: "tool_disabled", outcome: "rejected", count: 4 },
+        { error_code: "startup_timeout", outcome: "failed", count: 3 },
+        { error_code: "tool_mcp_error", outcome: "failed", count: 2 },
+        { error_code: "tool_center_disabled", outcome: "rejected", count: 2 },
+        { error_code: "agent_disconnected", outcome: "failed", count: 1 },
+      ],
+      platform_failures: [
+        {
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 19045,
+          executed_count: 88,
+          failed_count: 7,
+        },
+        {
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 22631,
+          executed_count: 44,
+          failed_count: 3,
+        },
+        {
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 14393,
+          executed_count: 10,
+          failed_count: 1,
+        },
+      ],
+      recent_failures: [
+        {
+          id: 901,
+          occurred_at: ago(14),
+          tool_id: "db-query",
+          version: "1.2.0",
+          tool_name: "run_readonly",
+          op_kind: "call",
+          outcome: "failed",
+          error_code: "tool_exit_nonzero",
+          error_summary: t("tools.insights.demoFailure1"),
+          duration_ms: 740,
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 19045,
+        },
+        {
+          id: 900,
+          occurred_at: ago(42),
+          tool_id: "host-diag",
+          version: "1.1.0",
+          tool_name: "",
+          op_kind: "start",
+          outcome: "failed",
+          error_code: "startup_timeout",
+          error_summary: t("tools.insights.demoFailure2"),
+          duration_ms: 15020,
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 22631,
+        },
+      ],
+    },
+    feedback: {
+      total: 2,
+      open_count: 2,
+      items: [
+        {
+          id: 12,
+          created_at: ago(18),
+          tool_id: "host-diag",
+          version: "1.1.0",
+          tool_name: "network_summary",
+          problem_type: "missing_field",
+          summary: t("tools.insights.demoFeedback1Summary"),
+          sanitized_error: "",
+          suggested_fix: t("tools.insights.demoFeedback1Fix"),
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 19045,
+          reporter_tag: "mcp:4f8a12c0",
+          status: "open",
+        },
+        {
+          id: 11,
+          created_at: ago(130),
+          tool_id: "db-query",
+          version: "1.2.0",
+          tool_name: "schema_inspect",
+          problem_type: "doc_misleading",
+          summary: t("tools.insights.demoFeedback2Summary"),
+          sanitized_error: "timeout after 30s on metadata query",
+          suggested_fix: t("tools.insights.demoFeedback2Fix"),
+          os_family: "windows",
+          arch: "x86_64",
+          windows_build: 22631,
+          reporter_tag: "mcp:91bc7e03",
+          status: "open",
+        },
+      ],
+    },
+  };
+}
+
+async function refreshToolInsights() {
+  await Promise.all([refreshToolStats(), refreshToolFeedback()]);
+}
+
+async function refreshToolStats() {
+  const tc = state.toolCenter;
+  if (!state.isLoggedIn || state.currentTab !== "tools") return false;
+  const epoch = tc.epoch;
+  tc.insightsLoading = true;
+  tc.insightsError = "";
+  try {
+    if (state.demoMode) {
+      tc.stats = demoInsightsData().stats;
+      return true;
+    }
+    const params = new URLSearchParams();
+    params.set("days", String(tc.insightsDays || 7));
+    if (tc.insightsToolId) params.set("tool_id", tc.insightsToolId);
+    const data = await apiFetch(`/api/admin/tools/stats?${params.toString()}`);
+    if (!toolsContext(epoch)) return false;
+    tc.stats = data;
+    return true;
+  } catch (error) {
+    if (toolsContext(epoch)) {
+      tc.insightsError = error?.message || t("tools.insights.statsLoadFailed");
+    }
+    return false;
+  } finally {
+    if (toolsContext(epoch)) {
+      tc.insightsLoading = false;
+    }
+  }
+}
+
+async function refreshToolFeedback() {
+  const tc = state.toolCenter;
+  if (!state.isLoggedIn || state.currentTab !== "tools") return false;
+  const epoch = tc.epoch;
+  tc.feedbackLoading = true;
+  tc.feedbackError = "";
+  try {
+    if (state.demoMode) {
+      const demo = demoInsightsData().feedback;
+      const items = demo.items.filter(
+        (item) =>
+          (!tc.insightsToolId || item.tool_id === tc.insightsToolId) &&
+          (!tc.feedbackStatus ||
+            tc.feedbackStatus === "all" ||
+            item.status === tc.feedbackStatus) &&
+          (!tc.feedbackProblemType ||
+            item.problem_type === tc.feedbackProblemType),
+      );
+      tc.feedback = {
+        total: items.length,
+        open_count: demo.items.filter((i) => i.status === "open").length,
+        items,
+      };
+      return true;
+    }
+    const params = new URLSearchParams();
+    params.set("limit", "50");
+    if (tc.insightsToolId) params.set("tool_id", tc.insightsToolId);
+    if (tc.feedbackStatus && tc.feedbackStatus !== "all") {
+      params.set("status", tc.feedbackStatus);
+    }
+    if (tc.feedbackProblemType) {
+      params.set("problem_type", tc.feedbackProblemType);
+    }
+    const data = await apiFetch(
+      `/api/admin/tools/feedback?${params.toString()}`,
+    );
+    if (!toolsContext(epoch)) return false;
+    tc.feedback = data;
+    return true;
+  } catch (error) {
+    if (toolsContext(epoch)) {
+      tc.feedbackError =
+        error?.message || t("tools.insights.feedbackLoadFailed");
+    }
+    return false;
+  } finally {
+    if (toolsContext(epoch)) {
+      tc.feedbackLoading = false;
+    }
+  }
+}
+
+async function updateToolFeedbackStatus(id, status) {
+  const tc = state.toolCenter;
+  if (!state.isLoggedIn || tc.feedbackUpdatingId !== null) return;
+  const epoch = tc.epoch;
+  tc.feedbackUpdatingId = id;
+  tc.feedbackError = "";
+  try {
+    if (state.demoMode) {
+      const item = tc.feedback?.items.find((entry) => entry.id === id);
+      if (item) item.status = status;
+      showToast(
+        t("tools.insights.feedbackMarkedToast", {
+          status: TOOL_FEEDBACK_STATUS_LABELS[status] || status,
+        }),
+        "success",
+      );
+      return;
+    }
+    await apiFetch(
+      `/api/admin/tools/feedback/${encodeURIComponent(id)}/status`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ status }),
+      },
+    );
+    if (toolsContext(epoch)) {
+      showToast(
+        t("tools.insights.feedbackMarkedToast", {
+          status: TOOL_FEEDBACK_STATUS_LABELS[status] || status,
+        }),
+        "success",
+      );
+      await refreshToolInsights();
+    }
+  } catch (error) {
+    if (toolsContext(epoch)) {
+      tc.feedbackError =
+        error?.message || t("tools.insights.feedbackUpdateFailed");
+    }
+  } finally {
+    if (toolsContext(epoch)) {
+      tc.feedbackUpdatingId = null;
+    }
+  }
+}
+
+const TOOL_SYNC_LABELS = makeLocalizedMap("tools.sync.status", [
+  "synced",
+  "pending",
+  "update_pending",
+  "apply_failed",
+  "offline",
+  "upgrade_required",
+]);
 
 /** @param {import("../models").SyncNode} node @param {number|undefined} revision */
 function toolNodeStatus(node, revision) {
@@ -313,23 +653,27 @@ function toolNodeStatus(node, revision) {
 function browserAdapterFacts(startup) {
   if (startup.interface !== "stdio_mcp")
     return {
-      registered: "不适用",
+      registered: t("tools.adapter.notApplicable"),
       effective:
         startup.interface === "agent_browser_cli"
           ? "agent-browser CLI"
-          : "通用 CLI",
-      source: "独立 CLI",
+          : t("tools.adapter.genericCli"),
+      source: t("tools.adapter.standaloneCli"),
       legacy: false,
     };
   const explicit = startup.browser_adapter != null;
   return {
-    registered: explicit ? startup.browser_adapter : "未指定",
+    registered: explicit
+      ? startup.browser_adapter
+      : t("tools.adapter.unspecified"),
     effective: explicit
       ? startup.browser_adapter
       : startup.browser_executable
         ? "playwright"
         : "none",
-    source: explicit ? "显式配置" : "旧默认规则",
+    source: explicit
+      ? t("tools.adapter.explicitConfig")
+      : t("tools.adapter.legacyDefault"),
     legacy: !explicit && Boolean(startup.browser_executable),
   };
 }
@@ -384,20 +728,20 @@ function packageDefinitionTemplate() {
           tool: {
             id: "my-tool",
             version: "1.0.0",
-            description: "工具的具体用途",
+            description: t("tools.template.description"),
             capabilities: ["utility"],
             documentation_url: "https://example.com/docs",
-            publisher: "工具发布者",
+            publisher: t("tools.template.publisher"),
             license: "MIT",
             limitations: [],
-            release_notes: "首次登记",
+            release_notes: t("tools.template.releaseNotes"),
             permissions: ["execute"],
             requires_desktop: false,
             platforms: [
               {
                 os: "windows",
                 arch: "x86_64",
-                os_versions: "实际测试的系统版本",
+                os_versions: t("tools.template.osVersions"),
                 status: "pending",
                 min_windows_build: 0,
                 max_windows_build: 0,
@@ -420,7 +764,7 @@ function packageDefinitionTemplate() {
               operations: [
                 {
                   name: "version",
-                  description: "读取版本",
+                  description: t("tools.template.opVersionDesc"),
                   input_schema: {
                     type: "object",
                     properties: {},
@@ -574,8 +918,7 @@ async function saveManagedTool(event) {
           startup.browser_adapter == null &&
           (!previous || !sameStartup(previous.tool.startup, startup))
         ) {
-          tc.error =
-            "浏览器 MCP 新增或启动配置变更必须显式设置 browser_adapter 为 playwright 或 agent_browser。";
+          tc.error = t("tools.errors.browserAdapterRequired");
 
           return;
         }
@@ -604,8 +947,7 @@ async function saveManagedTool(event) {
     )
       throw new Error();
   } catch (_) {
-    tc.error =
-      "请填写完整资料，并检查版本与平台包 JSON；工具标识仅允许字母、数字、点、下划线、加减号。";
+    tc.error = t("tools.errors.toolFormInvalid");
 
     document.getElementById("tool-form-error")?.focus();
     return;
@@ -614,7 +956,7 @@ async function saveManagedTool(event) {
     await toolCenterCommand({ action: "put_tool", tool });
     tc.busy = false;
     closeModal();
-    showToast("工具资料已保存；启用状态请单独设置", "success");
+    showToast(t("tools.errors.toolSavedToast"), "success");
   });
 }
 
@@ -628,7 +970,7 @@ async function saveToolPlatformTest(event) {
     !record.result.trim() ||
     Number.isNaN(Date.parse(record.tested_at))
   ) {
-    tc.error = "请填写实际环境、验证结果与有效时间。";
+    tc.error = t("tools.errors.testFormInvalid");
 
     return;
   }
@@ -642,7 +984,7 @@ async function saveToolPlatformTest(event) {
     });
     tc.busy = false;
     closeModal();
-    showToast("测试记录已保存", "success");
+    showToast(t("tools.errors.testSavedToast"), "success");
   });
 }
 
@@ -655,7 +997,7 @@ async function importToolPackage(event) {
     d.source === "hosted" &&
     (!file || file.size < 1 || file.size > 1024 * 1024 * 1024)
   ) {
-    tc.error = "请选择 1 字节至 1 GiB 的 ZIP 文件。";
+    tc.error = t("tools.errors.zipSizeInvalid");
 
     return;
   }
@@ -667,8 +1009,7 @@ async function importToolPackage(event) {
       if (d.expected_sha256 && !/^[0-9a-f]{64}$/.test(d.expected_sha256))
         throw new Error();
     } catch (_) {
-      tc.error =
-        "请填写不含用户信息与片段的 HTTPS 地址，以及有效的小写 SHA-256。";
+      tc.error = t("tools.errors.externalUrlInvalid");
 
       return;
     }
@@ -676,7 +1017,7 @@ async function importToolPackage(event) {
   const epoch = tc.epoch;
   await toolFormRun(async () => {
     if (d.source === "external") {
-      tc.progress = "正在临时读取并校验 HTTPS 包…";
+      tc.progress = t("tools.errors.progressExternal");
 
       tc.receipt = await toolCenterCommand({
         action: "import_external",
@@ -684,11 +1025,12 @@ async function importToolPackage(event) {
         expected_sha256: d.expected_sha256 || null,
       });
     } else {
-      tc.progress = "正在计算文件 SHA-256…";
+      tc.progress = t("tools.errors.progressHash");
 
       const hash = new ToolPackageSha256();
       for (let offset = 0; offset < file.size; offset += 256 * 1024) {
-        if (!toolsContext(epoch)) throw new Error("管理会话已变化");
+        if (!toolsContext(epoch))
+          throw new Error(t("tools.errors.sessionChanged"));
         hash.update(
           new Uint8Array(
             await file.slice(offset, offset + 256 * 1024).arrayBuffer(),
@@ -705,7 +1047,8 @@ async function importToolPackage(event) {
       let offset = 0;
       try {
         while (offset < file.size) {
-          if (!toolsContext(epoch)) throw new Error("管理会话已变化");
+          if (!toolsContext(epoch))
+            throw new Error(t("tools.errors.sessionChanged"));
           const bytes = new Uint8Array(
             await file.slice(offset, offset + 256 * 1024).arrayBuffer(),
           );
@@ -720,10 +1063,12 @@ async function importToolPackage(event) {
           });
           offset += bytes.length;
           if (acknowledgement.offset !== offset)
-            throw new Error("上传偏移未确认，已停止传输");
-          tc.progress = `正在上传 ${Math.floor((offset / file.size) * 100)}%（每块独立确认）`;
+            throw new Error(t("tools.errors.uploadOffsetError"));
+          tc.progress = t("tools.errors.progressUpload", {
+            percent: Math.floor((offset / file.size) * 100),
+          });
         }
-        tc.progress = "正在校验 ZIP 与完整摘要…";
+        tc.progress = t("tools.errors.progressVerify");
 
         tc.receipt = await toolCenterCommand({
           action: "finish_upload",
@@ -741,7 +1086,7 @@ async function importToolPackage(event) {
         throw error;
       }
     }
-    tc.progress = "文件校验完成；请登记资料与实际测试后再启用。";
+    tc.progress = t("tools.errors.progressDone");
   });
 }
 
@@ -890,7 +1235,14 @@ export {
   updateToolGuide,
   saveToolGuide,
   TOOL_SECTIONS,
+  TOOL_PROBLEM_LABELS,
+  TOOL_FEEDBACK_STATUS_LABELS,
+  TOOL_OP_KIND_LABELS,
   TOOL_SYNC_LABELS,
+  refreshToolInsights,
+  refreshToolStats,
+  refreshToolFeedback,
+  updateToolFeedbackStatus,
   toolNodeStatus,
   browserAdapterFacts,
   browserStartupExample,

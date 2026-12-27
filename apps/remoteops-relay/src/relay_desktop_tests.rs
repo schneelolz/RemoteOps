@@ -350,13 +350,19 @@ async fn verify_paired_desktop(native: bool) {
     let click = || test_remote_request(session, RemoteOperation::VisualInvoke {
         target: target.clone(), action: "invoke".into(),
     });
+    let focus = || test_remote_request(session, RemoteOperation::VisualFocusWindow {
+        window_fingerprint: "before-takeover".into(),
+    });
     for ready in [false, true] {
         while ie.try_recv().is_ok() {}
+        relay.forward_controller_request(ai, ig, focus(), &ais).await;
+        let Ok(WireMessage::Error { code, .. }) = ie.try_recv() else {panic!("缺少窗口前置激活拒绝回执")};
+        assert_eq!(code, "fresh_visual_observation_required");
         relay.forward_controller_request(ai, ig, click(), &ais).await;
         let Ok(WireMessage::Error { code, .. }) = ie.try_recv() else {panic!("缺少图形操作拒绝回执")};
         assert_eq!(code, "fresh_visual_observation_required");
         let observe = test_remote_request(session, RemoteOperation::VisualObserve {
-            include_screenshot: false, include_ui_tree: true,
+            include_screenshot: false, include_ui_tree: true, display_id: None,
         });
         let request_id = observe.request_id;
         relay.forward_controller_request(ai, ig, observe, &ais).await;

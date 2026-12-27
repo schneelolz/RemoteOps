@@ -26,6 +26,7 @@ async function main(){
     for(const url of ['/','/index.html','/app.js','/style.css']){assert.equal((await fetch(api+url)).status,404,'backend is API-only');checks++;}
     assert.equal((await fetch(origin+'/api/admin/session')).status,401);checks++;
     browser=await chromium.launch({channel:'chrome',headless:true});const page=await browser.newPage({viewport:{width:1440,height:900}});page.setDefaultTimeout(30000);
+    await page.addInitScript(()=>{if(!localStorage.getItem('remoteops_relay_admin_locale'))localStorage.setItem('remoteops_relay_admin_locale','zh-CN');});
     page.on('pageerror',e=>errors.push(e.message));page.on('requestfailed',r=>console.error('request failed',new URL(r.url()).pathname,r.failure()?.errorText));page.on('request',r=>assert.equal(new URL(r.url()).origin,origin,'requests remain same-origin'));
     await page.goto(origin,{waitUntil:'domcontentloaded',timeout:60000});await page.getByLabel('管理员账号 (Username)').fill(username);await page.getByLabel('管理密码 (Password)').fill(password);await page.getByRole('button',{name:'登录管理控制台',exact:true}).click();await page.getByRole('heading',{name:'系统概览',exact:true}).waitFor();checks++;
     const go=async hash=>{await page.goto(origin+'/#/'+hash);await page.waitForTimeout(200);};
@@ -43,14 +44,14 @@ async function main(){
     await go('tcp-forward');
     await page.getByText('当前没有已批准目标，所有新 TCP 转发都会被拒绝。添加一条规则后保存即可批准访问。',{exact:true}).waitFor();
     await page.getByRole('button',{name:'添加目标规则',exact:true}).click();
-    await page.getByLabel('目标主机或网段',{exact:true}).fill('192.168.10.254');
+    await page.getByLabel('目标主机或网段',{exact:true}).fill('192.0.2.10');
     await page.getByLabel('目标端口',{exact:true}).fill('80');
     await page.getByLabel('用途',{exact:true}).fill('隔离策略页面验收');
     await page.getByRole('button',{name:'保存并立即生效',exact:true}).click();
     await page.getByText('策略已生效。撤销或到期的目标转发会关闭，其余会话继续运行。',{exact:true}).waitFor();
     const tcpResponse=await page.request.get(origin+'/api/admin/tcp-forward-policy');
     assert.equal(tcpResponse.headers()['cache-control'],'no-store');
-    const tcpPolicy=await tcpResponse.json();assert.equal(tcpPolicy.rules[0].host,'192.168.10.254');
+    const tcpPolicy=await tcpResponse.json();assert.equal(tcpPolicy.rules[0].host,'192.0.2.10');
     const external={...tcpPolicy,approval_contact:'隔离管理员修订了申请说明'};
     assert.equal((await page.request.put(origin+'/api/admin/tcp-forward-policy',{data:{expected_revision:tcpPolicy.revision,policy:external}})).status(),200);
     await page.getByLabel('用途',{exact:true}).fill('并发冲突保留的草稿');

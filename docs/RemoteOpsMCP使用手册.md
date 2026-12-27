@@ -14,7 +14,7 @@
 
 ## 一、推荐安装方式
 
-Windows x64 的 MCP 与 Skill 分别安装；首次部署可使用组合包。版本、Y 盘目录、只更新 Skill 的方式及生效要求见 [MCP 与 Skill 独立发布规范](mcp-skill-release.md)。MCP 安装器不再代为安装或覆盖 Skill。
+Windows x64 的 MCP 与 Skill 分别安装；首次部署可使用组合包。版本、交付目录布局、只更新 Skill 的方式及生效要求见 [MCP 与 Skill 独立发布规范](mcp-skill-release.md)。MCP 安装器不再代为安装或覆盖 Skill。
 
 Windows x64 MCP 安装包：
 
@@ -189,7 +189,7 @@ Get-NetIPAddress -AddressFamily IPv4
 例如查看 `%LOCALAPPDATA%` 下的应用目录，应先单独调用 `$env:LOCALAPPDATA`，再将返回的实际路径作为字面量用于下一次调用：
 
 ```powershell
-Get-ChildItem -LiteralPath 'C:\Users\example\AppData\Local\A HUB' -Recurse -Depth 2 -ErrorAction SilentlyContinue
+Get-ChildItem -LiteralPath '<USER_LOCAL_APPDATA>\ExampleApp' -Recurse -Depth 2 -ErrorAction SilentlyContinue
 ```
 
 上述路径仅为示例，必须使用目标主机查询返回的路径。多个目录分别调用；名称过滤、字段选择和输出格式化在控制端完成，不拼接 `Where-Object`、`Select-Object`、`Format-Table` 或 `Out-String` 管道。只读查询被拒绝时按限制改写或拆分，不要仅因此自动改走审批命令或切换完全控制。

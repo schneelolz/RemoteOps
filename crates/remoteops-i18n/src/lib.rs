@@ -74,7 +74,9 @@ impl FromStr for Language {
         } else if normalized.starts_with("en") {
             Ok(Self::EnUs)
         } else {
-            Err(format!("不支持的语言：{value}，可选值为 zh-CN 或 en-US"))
+            Err(format!(
+                "Unsupported language: {value}. Supported values: zh-CN, en-US"
+            ))
         }
     }
 }
@@ -83,13 +85,13 @@ impl FromStr for Language {
 #[derive(Debug, Error)]
 pub enum I18nError {
     /// 文件读取失败。
-    #[error("无法读取语言包：{0}")]
+    #[error("failed to read language pack: {0}")]
     Io(#[from] std::io::Error),
     /// JSON 格式无效。
-    #[error("语言包 JSON 无效：{0}")]
+    #[error("invalid language pack JSON: {0}")]
     Json(#[from] serde_json::Error),
     /// 语言包包含空键或空值。
-    #[error("语言包包含空键或空文案")]
+    #[error("language pack contains an empty key or value")]
     InvalidEntry,
 }
 
@@ -223,6 +225,26 @@ mod tests {
             en.keys().collect::<Vec<_>>(),
             "内置中英文语言包必须保持相同键集合"
         );
+        for (lang, entries) in [(Language::ZhCn, &zh), (Language::EnUs, &en)] {
+            for (key, value) in entries {
+                assert!(
+                    !key.trim().is_empty() && !value.trim().is_empty(),
+                    "{lang} 语言包存在空键或空值: {key:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn language_parsing_and_errors_are_clear_english() {
+        let err = "fr-FR".parse::<Language>().unwrap_err();
+        assert!(err.contains("Unsupported language: fr-FR"));
+        assert!(err.contains("zh-CN"));
+        assert!(err.contains("en-US"));
+        assert_eq!(
+            I18nError::InvalidEntry.to_string(),
+            "language pack contains an empty key or value"
+        );
     }
 
     #[test]
@@ -232,5 +254,194 @@ mod tests {
             translator.text_with("controller.session_id", &[("id", "session-1")]),
             "会话 ID：session-1"
         );
+    }
+
+    #[test]
+    fn gui_sources_reference_only_existing_i18n_keys() {
+        let zh = builtin_entries(Language::ZhCn);
+        let en = builtin_entries(Language::EnUs);
+        let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crate should live under crates/");
+        let mut checked_files = 0usize;
+        let mut checked_keys = 0usize;
+        let mut missing = Vec::new();
+        for relative in [
+            "apps/remoteops-agent-gui/src",
+            "apps/remoteops-controller-gui/src",
+        ] {
+            let root = workspace_root.join(relative);
+            let mut files = Vec::new();
+            collect_rs_files(&root, &mut files);
+            for file in files {
+                checked_files += 1;
+                let source = fs::read_to_string(&file).expect("GUI source file should be readable");
+                // 只扫描正式代码，跳过文末单元测试模块里的占位测试字符串。
+                let prod = source
+                    .split_once("\nmod tests {")
+                    .map_or(source.as_str(), |(before, _)| before);
+                for (line, key) in extract_i18n_keys(prod) {
+                    checked_keys += 1;
+                    if !zh.contains_key(&key) || !en.contains_key(&key) {
+                        missing.push(format!("{}:{line}: {key}", file.display()));
+                    }
+                }
+            }
+        }
+        assert!(checked_files > 0, "expected to scan GUI Rust source files");
+        assert!(checked_keys > 50, "expected to find GUI i18n keys");
+        assert!(
+            missing.is_empty(),
+            "Found missing i18n keys referenced by GUI sources:\n{}",
+            missing.join("\n")
+        );
+    }
+
+    fn collect_rs_files(dir: &Path, output: &mut Vec<std::path::PathBuf>) {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                collect_rs_files(&path, output);
+            } else if path.extension().and_then(|ext| ext.to_str()) == Some("rs") {
+                output.push(path);
+            }
+        }
+    }
+
+    fn is_non_key_file_name(literal: &str) -> bool {
+        Path::new(literal).extension().is_some_and(|ext| {
+            ["json", "ron", "exe", "log", "toml"]
+                .iter()
+                .any(|suffix| ext.eq_ignore_ascii_case(suffix))
+        })
+    }
+
+    fn skip_raw_string(bytes: &[u8], start: usize, line: &mut usize) -> Option<usize> {
+        let mut hashes = 0usize;
+        let mut probe = start + 1;
+        while bytes.get(probe) == Some(&b'#') {
+            hashes += 1;
+            probe += 1;
+        }
+        if bytes.get(probe) != Some(&b'"') {
+            return None;
+        }
+        let mut index = probe + 1;
+        while index < bytes.len() {
+            if bytes[index] == b'\n' {
+                *line += 1;
+            }
+            if bytes[index] == b'"'
+                && bytes
+                    .get(index + 1..index + 1 + hashes)
+                    .is_some_and(|slice| slice.iter().all(|ch| *ch == b'#'))
+            {
+                return Some(index + 1 + hashes);
+            }
+            index += 1;
+        }
+        Some(bytes.len())
+    }
+
+    fn is_i18n_key_literal(literal: &str, from_translator_call: bool) -> bool {
+        const KEY_PREFIXES: [&str; 7] = [
+            "agent.",
+            "controller.",
+            "serial.",
+            "status.",
+            "control.",
+            "app.",
+            "language.",
+        ];
+        let is_key_chars = !literal.is_empty()
+            && literal.bytes().all(|ch| {
+                ch.is_ascii_lowercase()
+                    || ch.is_ascii_uppercase()
+                    || ch.is_ascii_digit()
+                    || matches!(ch, b'.' | b'_' | b'-')
+            });
+        let has_known_prefix = KEY_PREFIXES
+            .iter()
+            .any(|prefix| literal.starts_with(prefix));
+        is_key_chars
+            && ((from_translator_call && literal.contains('.'))
+                || (has_known_prefix && !is_non_key_file_name(literal)))
+    }
+
+    fn extract_i18n_keys(source: &str) -> Vec<(usize, String)> {
+        const CALL_MARKERS: [&str; 4] = [".text(", ".text_with(", "self.t(", " t("];
+
+        let mut results = Vec::new();
+        let bytes = source.as_bytes();
+        let mut index = 0usize;
+        let mut line = 1usize;
+        let mut in_line_comment = false;
+        let mut in_block_comment = false;
+
+        while index < bytes.len() {
+            let byte = bytes[index];
+            if byte == b'\n' {
+                line += 1;
+                in_line_comment = false;
+                index += 1;
+            } else if in_line_comment {
+                index += 1;
+            } else if in_block_comment {
+                if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
+                    in_block_comment = false;
+                    index += 2;
+                } else {
+                    index += 1;
+                }
+            } else if byte == b'/' && bytes.get(index + 1) == Some(&b'/') {
+                in_line_comment = true;
+                index += 2;
+            } else if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
+                in_block_comment = true;
+                index += 2;
+            } else if byte == b'r'
+                && let Some(next_index) = skip_raw_string(bytes, index, &mut line)
+            {
+                index = next_index;
+            } else if byte == b'"' {
+                let quote_line = line;
+                let mut window_start = index.saturating_sub(32);
+                while window_start < index && !source.is_char_boundary(window_start) {
+                    window_start += 1;
+                }
+                let from_translator_call = CALL_MARKERS
+                    .iter()
+                    .any(|marker| source[window_start..index].trim_end().ends_with(marker));
+                let start = index + 1;
+                index += 1;
+                let mut escaped = false;
+                while index < bytes.len() {
+                    let current = bytes[index];
+                    if current == b'\n' {
+                        line += 1;
+                    }
+                    if escaped {
+                        escaped = false;
+                    } else if current == b'\\' {
+                        escaped = true;
+                    } else if current == b'"' {
+                        break;
+                    }
+                    index += 1;
+                }
+                let literal = &source[start..index];
+                index = (index + 1).min(bytes.len());
+                if is_i18n_key_literal(literal, from_translator_call) {
+                    results.push((quote_line, literal.to_owned()));
+                }
+            } else {
+                index += 1;
+            }
+        }
+        results
     }
 }

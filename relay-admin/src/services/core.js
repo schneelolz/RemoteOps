@@ -9,40 +9,46 @@ import {
 } from "./store.js";
 import { invalidateMcpView, refreshMcpData, clearMcpSecret } from "./mcp.js";
 import { invalidateToolsView, refreshToolsData } from "./tools.js";
+import {
+  t,
+  locale,
+  onLocaleChange,
+  formatDateTime,
+  formatUptimeDuration,
+  translateBackendMessage,
+} from "../i18n/index.js";
 let navigation = { push: (_path) => {}, replace: (_path) => {} };
 export function configureNavigation(router) {
   navigation = router;
 }
 function formatApiDate(value) {
+  return formatDateTime(value);
+}
+
+function formatApiTime(value) {
   if (!value) return "-";
   const date = new Date(value);
   return Number.isNaN(date.getTime())
     ? String(value)
-    : date.toLocaleString("zh-CN", { hour12: false });
+    : date.toLocaleTimeString(locale.value, { hour12: false });
 }
 
 function formatUptime(seconds) {
-  if (seconds === undefined || seconds === null || Number.isNaN(seconds))
-    return "-";
-  const sec = Number(seconds);
-  const d = Math.floor(sec / 86400);
-  const h = Math.floor((sec % 86400) / 3600);
-  const m = Math.floor((sec % 3600) / 60);
-  const s = sec % 60;
-  if (d > 0) return `${d}天 ${h}小时 ${m}分`;
-  if (h > 0) return `${h}小时 ${m}分 ${s}秒`;
-  return `${m}分 ${s}秒`;
+  return formatUptimeDuration(seconds);
 }
 
 function formatLeaseRemaining(value) {
-  if (!value) return "未配置";
+  if (!value) return t("time.leaseUnconfigured");
   const expire = new Date(value).getTime();
   if (Number.isNaN(expire)) return String(value);
   const diff = Math.floor((expire - Date.now()) / 1000);
-  if (diff <= 0) return "已到期";
+  if (diff <= 0) return t("time.leaseExpired");
   const m = Math.floor(diff / 60);
   const s = diff % 60;
-  return `剩余 ${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+  return t("time.leaseRemaining", {
+    minutes: String(m).padStart(2, "0"),
+    seconds: String(s).padStart(2, "0"),
+  });
 }
 
 function isLeaseActive(value) {
@@ -66,56 +72,66 @@ function truncate(str, head = 8, tail = 6) {
 }
 
 function permissionLabel(value) {
-  const labels = {
-    full_access: "完全控制",
-    read_only: "只读",
-    approval_required: "需审批",
-    controller_approved: "Controller 已批准",
+  const keys = {
+    full_access: "common.permission.full_access",
+    read_only: "common.permission.read_only",
+    approval_required: "common.permission.approval_required",
+    controller_approved: "common.permission.controller_approved",
   };
-  return labels[value] || "未知";
+  return t(keys[value] || "common.permission.unknown");
 }
 
 function mcpControlModeLabel(value) {
-  const labels = {
-    full_access: "完全控制",
-    step_by_step: "逐项确认",
-    read_only: "只读",
-    external_approval: "外部审批",
-    expired: "已过期",
+  const keys = {
+    full_access: "common.mcpControlMode.full_access",
+    step_by_step: "common.mcpControlMode.step_by_step",
+    read_only: "common.mcpControlMode.read_only",
+    external_approval: "common.mcpControlMode.external_approval",
+    expired: "common.mcpControlMode.expired",
   };
-  return labels[value] || "未知/已失联";
+  return t(keys[value] || "common.mcpControlMode.unknown");
 }
 
-const sessionColumnDefinitions = [
-  { key: "connectionStatus", label: "连接状态" },
-  { key: "agentHostname", label: "Agent 计算机名" },
-  { key: "agentMacAddress", label: "Agent MAC 地址" },
-  { key: "controller", label: "控制端" },
-  { key: "controllerMacAddress", label: "MCP MAC 地址" },
-  { key: "controlMode", label: "控制权限" },
-  { key: "lastHeartbeat", label: "最后心跳" },
-  { key: "sessionId", label: "Session ID" },
-  { key: "agentId", label: "Agent ID" },
-  { key: "humanController", label: "Human Controller" },
-  { key: "ownerUuid", label: "Owner UUID" },
-  { key: "connectTime", label: "连接时间" },
-  { key: "activity", label: "活动" },
-];
+/** @param {string} scope @param {string[]} keys @returns {{ key: string; label: string }[]} */
+function makeColumnDefinitions(scope, keys) {
+  return keys.map((key) => ({
+    key,
+    get label() {
+      return t(`columns.${scope}.${key}`);
+    },
+  }));
+}
 
-const agentColumnDefinitions = [
-  { key: "connectionStatus", label: "连接状态" },
-  { key: "hostname", label: "计算机名" },
-  { key: "macAddress", label: "MAC 地址" },
-  { key: "controlCode", label: "控制码" },
-  { key: "session", label: "当前 Session" },
-  { key: "lastHeartbeat", label: "最后心跳" },
-  { key: "controlMode", label: "控制权限" },
-  { key: "ready", label: "就绪状态" },
-  { key: "agentId", label: "Agent ID" },
-  { key: "os", label: "操作系统" },
-  { key: "lease", label: "租约到期" },
-  { key: "paired", label: "配对记录" },
-];
+const sessionColumnDefinitions = makeColumnDefinitions("sessions", [
+  "connectionStatus",
+  "agentHostname",
+  "agentMacAddress",
+  "controller",
+  "controllerMacAddress",
+  "controlMode",
+  "lastHeartbeat",
+  "sessionId",
+  "agentId",
+  "humanController",
+  "ownerUuid",
+  "connectTime",
+  "activity",
+]);
+
+const agentColumnDefinitions = makeColumnDefinitions("agents", [
+  "connectionStatus",
+  "hostname",
+  "macAddress",
+  "controlCode",
+  "session",
+  "lastHeartbeat",
+  "controlMode",
+  "ready",
+  "agentId",
+  "os",
+  "lease",
+  "paired",
+]);
 
 function toggleVisibleColumn(scope, key, checked) {
   const columns = state.visibleColumns[scope] || [];
@@ -157,7 +173,7 @@ async function apiFetch(path, options = {}) {
       const body = await response.json();
       message = body.error || body.message || message;
     } catch (_) {}
-    throw new Error(message);
+    throw new Error(translateBackendMessage(message));
   }
 
   const contentType = response.headers.get("content-type") || "";
@@ -231,12 +247,13 @@ function applyApiData(overview, identity, rawAgents, rawSessions, rawAudit) {
       status: normalizeConnectionState(agent.state),
       sessionId: agent.session_id ? String(String(agent.session_id)) : "None",
       codeStatus: agent.pairing_code_configured
-        ? "控制码已生成"
-        : "控制码未生成",
+        ? t("agents.codeConfigured")
+        : t("agents.codeUnconfigured"),
       codeConfigured: Boolean(agent.pairing_code_configured),
       lease: formatApiDate(agent.lease_expires_at),
       leaseExpiresAt: agent.lease_expires_at || "",
       heartbeat: formatApiDate(agent.last_seen),
+      lastSeenRaw: agent.last_seen || "",
       everPaired: Boolean(agent.ever_paired),
       ready: Boolean(agent.ready),
       permissionMode: agent.permission_mode,
@@ -331,10 +348,12 @@ function applyApiData(overview, identity, rawAgents, rawSessions, rawAudit) {
           agent?.connection_generation || session.connection_generation || 0,
         connectTime: formatApiDate(session.last_seen),
         lastHeartbeat: formatApiDate(session.last_seen),
+        lastSeenRaw: session.last_seen || "",
         pendingApprovals: session.pending_approvals || 0,
         inflightRequests: session.in_flight_requests || 0,
         generation: session.connection_generation || 0,
         leaseExpire: formatApiDate(session.lease_expires_at),
+        leaseExpiresAtRaw: session.lease_expires_at || "",
         isClosed: bindings.length === 0 && sessionState === "offline",
         status:
           bindings.length === 0
@@ -352,31 +371,94 @@ function applyApiData(overview, identity, rawAgents, rawSessions, rawAudit) {
   auditLogs.splice(
     0,
     auditLogs.length,
-    ...(rawAudit || []).map((event) => ({
-      id: event.id,
-      time: formatApiDate(event.timestamp),
-      operator: String(event.source || "admin_api"),
-      action: String(String(event.action || "").toUpperCase()),
-      target: String(event.target || "-"),
-      result: event.success ? "SUCCESS" : "FAILED",
-      ip: String(
-        event.source && event.source.includes(".") ? event.source : "127.0.0.1",
-      ),
-      details: String(event.summary || "-"),
-    })),
+    ...(rawAudit || []).map((event) => {
+      const rawSummary = String(event.summary || "-");
+      return {
+        id: event.id,
+        time: formatApiDate(event.timestamp),
+        timestampRaw: event.timestamp || "",
+        operator: String(event.source || "admin_api"),
+        action: String(String(event.action || "").toUpperCase()),
+        target: String(event.target || "-"),
+        result: event.success ? "SUCCESS" : "FAILED",
+        ip: String(
+          event.source && event.source.includes(".")
+            ? event.source
+            : "127.0.0.1",
+        ),
+        rawDetails: rawSummary,
+        details: translateBackendMessage(rawSummary),
+      };
+    }),
   );
 
   recentEvents.splice(
     0,
     recentEvents.length,
-    ...(rawAudit || []).slice(0, 5).map((event) => ({
-      time: formatApiDate(event.timestamp).slice(11, 19),
-      type: String(String(event.action || "SYSTEM").toUpperCase()),
-      desc: String(event.summary || String(event.action || "系统事件")),
-      badge: event.success ? "online" : "danger",
-    })),
+    ...(rawAudit || []).slice(0, 5).map((event) => {
+      const rawDesc = event.summary
+        ? String(event.summary)
+        : event.action
+          ? String(event.action)
+          : "";
+      return {
+        time: formatApiTime(event.timestamp),
+        timestampRaw: event.timestamp || "",
+        type: String(String(event.action || "SYSTEM").toUpperCase()),
+        rawDesc,
+        desc: rawDesc
+          ? translateBackendMessage(rawDesc)
+          : t("common.systemEvent"),
+        badge: event.success ? "online" : "danger",
+      };
+    }),
   );
 }
+
+function refreshLocalizedCoreData() {
+  if (relayInfo.uptime !== "-") {
+    relayInfo.uptime = formatUptime(relayInfo.uptimeSeconds);
+  }
+  for (const agent of agents) {
+    agent.codeStatus = agent.codeConfigured
+      ? t("agents.codeConfigured")
+      : t("agents.codeUnconfigured");
+    if (agent.leaseExpiresAt) agent.lease = formatApiDate(agent.leaseExpiresAt);
+    if (agent.lastSeenRaw) agent.heartbeat = formatApiDate(agent.lastSeenRaw);
+    agent.permissionLabel = String(permissionLabel(agent.permissionMode));
+    agent.mcpControlLabel = String(mcpControlModeLabel(agent.mcpControlMode));
+  }
+  for (const session of sessions) {
+    session.permissionLabel = String(permissionLabel(session.permissionMode));
+    session.relayPermissionLabel = String(
+      permissionLabel(session.permissionMode),
+    );
+    session.mcpControlLabel = String(
+      mcpControlModeLabel(session.mcpControlMode),
+    );
+    if (session.lastSeenRaw) {
+      session.connectTime = formatApiDate(session.lastSeenRaw);
+      session.lastHeartbeat = formatApiDate(session.lastSeenRaw);
+    }
+    if (session.leaseExpiresAtRaw) {
+      session.leaseExpire = formatApiDate(session.leaseExpiresAtRaw);
+    }
+  }
+  for (const item of auditLogs) {
+    if (item.timestampRaw) item.time = formatApiDate(item.timestampRaw);
+    if (item.rawDetails !== undefined) {
+      item.details = translateBackendMessage(item.rawDetails);
+    }
+  }
+  for (const item of recentEvents) {
+    if (item.timestampRaw) item.time = formatApiTime(item.timestampRaw);
+    item.desc = item.rawDesc
+      ? translateBackendMessage(item.rawDesc)
+      : t("common.systemEvent");
+  }
+}
+
+onLocaleChange(refreshLocalizedCoreData);
 
 async function refreshRealData() {
   state.api.loading = true;
@@ -459,7 +541,7 @@ function openModal(modalName, data = null) {
       !canShutdownAgent(agent) ||
       Number(agent.generation) !== Number(data.generation)
     ) {
-      showToast("节点连接已变化，请刷新后重试", "error");
+      showToast(t("agents.connectionChangedToast"), "error");
       return;
     }
     data = { targets: [snapshotAgent(agent)], results: null };
@@ -508,10 +590,16 @@ async function confirmTerminateSession() {
         session.inflightRequests = 0;
       }
     }
-    showToast(`会话 ${truncate(sessionId, 6, 4)} 已安全关闭`, "success");
+    showToast(
+      t("sessions.closedToast", { id: truncate(sessionId, 6, 4) }),
+      "success",
+    );
     closeDrawer();
   } catch (error) {
-    showToast(`关闭会话失败：${error.message}`, "error");
+    showToast(
+      t("sessions.closeFailedToast", { error: error.message }),
+      "error",
+    );
   }
 }
 
@@ -527,13 +615,16 @@ async function confirmEmergencyStop() {
       );
     }
     showToast(
-      `🛑 紧急停止信号已发送至会话 ${truncate(sessionId, 6, 4)}`,
+      t("sessions.emergencySentToast", { id: truncate(sessionId, 6, 4) }),
       "error",
     );
     closeDrawer();
     await refreshRealData();
   } catch (error) {
-    showToast(`紧急停止失败：${error.message}`, "error");
+    showToast(
+      t("sessions.emergencyFailedToast", { error: error.message }),
+      "error",
+    );
   }
 }
 
@@ -637,22 +728,21 @@ function isControllerWaitingForPairing() {
 function sessionEmptyState(considerFilters = true) {
   if (considerFilters && hasActiveSessionFilters()) {
     return {
-      title: "暂无匹配会话",
-      description: "当前搜索或筛选条件未命中会话，可清除筛选查看全部记录。",
+      title: t("sessions.emptyFilteredTitle"),
+      description: t("sessions.emptyFilteredDesc"),
       showClearFilters: true,
     };
   }
   if (isControllerWaitingForPairing()) {
     return {
-      title: "控制端已连接，等待配对设备",
-      description:
-        "当前已有控制端接入 Relay，待现场 Agent 配对后将显示对应会话。",
+      title: t("sessions.emptyWaitingTitle"),
+      description: t("sessions.emptyWaitingDesc"),
       showClearFilters: false,
     };
   }
   return {
-    title: "暂无匹配会话",
-    description: "调整筛选条件或等待 Agent 与 Controller 建立连接。",
+    title: t("sessions.emptyDefaultTitle"),
+    description: t("sessions.emptyDefaultDesc"),
     showClearFilters: false,
   };
 }
@@ -705,7 +795,7 @@ async function confirmShutdownAgent() {
           !canShutdownAgent(current) ||
           Number(current.generation) !== target.generation
         )
-          throw new Error("连接已变化或离线，请刷新后重新选择");
+          throw new Error(t("agents.shutdownStaleError"));
         if (!state.demoMode) {
           await apiFetch(
             `/api/admin/agents/${encodeURIComponent(target.id)}/shutdown`,
@@ -722,7 +812,11 @@ async function confirmShutdownAgent() {
           current.status = "offline";
         }
         state.selectedAgents.delete(target.id);
-        data.results.push({ ...target, ok: true, message: "关闭指令已接受" });
+        data.results.push({
+          ...target,
+          ok: true,
+          message: t("agents.shutdownAccepted"),
+        });
       } catch (error) {
         data.results.push({ ...target, ok: false, message: error.message });
       }
@@ -746,7 +840,7 @@ async function confirmPurgeClosedSessions() {
   );
   if (clearable.length === 0) {
     closeModal();
-    showToast("没有可清除的已关闭会话", "info");
+    showToast(t("sessions.purgeEmptyToast"), "info");
     return;
   }
 
@@ -762,9 +856,15 @@ async function confirmPurgeClosedSessions() {
       await apiFetch("/api/admin/sessions/closed/clear", { method: "POST" });
       await refreshRealData();
     }
-    showToast(`已清除 ${clearable.length} 条已关闭会话记录`, "success");
+    showToast(
+      t("sessions.purgeSuccessToast", { count: clearable.length }),
+      "success",
+    );
   } catch (error) {
-    showToast(`清除已关闭会话失败：${error.message}`, "error");
+    showToast(
+      t("sessions.purgeFailedToast", { error: error.message }),
+      "error",
+    );
   }
 }
 
@@ -799,12 +899,12 @@ function showToast(message, type = "success") {
   }, 4500);
 }
 
-async function copyToClipboard(text, label = "内容") {
+async function copyToClipboard(text, label = t("common.content")) {
   try {
     await navigator.clipboard.writeText(String(text));
-    showToast(`${label}已复制`);
+    showToast(t("common.copiedToast", { label }));
   } catch {
-    showToast("复制失败，请手动复制", "error");
+    showToast(t("common.copyFailedToast"), "error");
   }
 }
 
@@ -824,7 +924,7 @@ async function refreshCurrent() {
     if (state.currentTab === "tools") await refreshToolsData();
     if (state.currentTab === "mcp") await refreshMcpData();
   } catch {
-    showToast("读取失败，请检查连接后重试", "error");
+    showToast(t("common.readFailedToast"), "error");
   }
 }
 
@@ -895,11 +995,12 @@ async function changePassword(
   state.activeModal = null;
   state.modalTargetData = null;
   state.api.connected = false;
-  showToast("密码修改成功，请重新登录");
+  showToast(t("settings.changedToast"));
 }
 
 export {
   formatApiDate,
+  formatApiTime,
   formatUptime,
   formatLeaseRemaining,
   isLeaseActive,

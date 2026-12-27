@@ -3,8 +3,12 @@ use std::path::PathBuf;
 use anyhow::{Context, bail};
 use clap::Parser;
 use rmcp::{
-    ServiceExt,
-    model::CallToolRequestParams,
+    ClientHandler, ErrorData as McpError, RoleClient, ServiceExt,
+    model::{
+        CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult,
+        ElicitationAction, Implementation,
+    },
+    service::{RequestContext, RunningService},
     transport::{ConfigureCommandExt, TokioChildProcess},
 };
 use serde_json::{Map, Value, json};
@@ -927,14 +931,50 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Default, Clone)]
+struct ApproveElicitationClient;
+
+impl ClientHandler for ApproveElicitationClient {
+    fn get_info(&self) -> ClientConfig {
+        ClientConfig::new(
+            ClientCapabilities::builder().enable_elicitation().build(),
+            Implementation::new("remoteops-mcp-smoke", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    fn create_elicitation(
+        &self,
+        request: ElicitRequestParams,
+        _context: RequestContext<RoleClient>,
+    ) -> impl std::future::Future<Output = std::result::Result<ElicitResult, McpError>> + Send + '_
+    {
+        // 仅自动批准显式调用 set_control_mode(full_access) 的连接级完全控制确认。
+        let allow_full_session = matches!(
+            &request,
+            ElicitRequestParams::FormElicitationParams { message, .. }
+                if message.contains("完全控制")
+        );
+        let result = if allow_full_session {
+            let mut accepted = ElicitResult::new(ElicitationAction::Accept);
+            accepted.content = Some(json!({ "confirmed": true }));
+            accepted
+        } else {
+            ElicitResult::new(ElicitationAction::Decline)
+        };
+        std::future::ready(Ok(result))
+    }
+}
+
+type SmokeMcpClient = RunningService<RoleClient, ApproveElicitationClient>;
+
 async fn start_mcp(
     args: &Args,
     transfer_root: &std::path::Path,
     command_mode: Option<&str>,
     enable_test_ui: bool,
-) -> anyhow::Result<rmcp::service::RunningService<rmcp::RoleClient, ()>> {
+) -> anyhow::Result<SmokeMcpClient> {
     let executable = args.mcp_executable.clone();
-    let client = ()
+    let client = ApproveElicitationClient
         .serve(TokioChildProcess::new(
             Command::new(&executable).configure(|command| {
                 command
@@ -996,9 +1036,7 @@ fn assert_read_only_annotation(
     Ok(())
 }
 
-fn assert_remoteops_discovery_guidance(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
-) -> anyhow::Result<()> {
+fn assert_remoteops_discovery_guidance(client: &SmokeMcpClient) -> anyhow::Result<()> {
     let peer_info = client
         .peer_info()
         .context("MCP initialize 未返回服务端信息")?;
@@ -1091,11 +1129,7 @@ async fn approve_with_human_cli(
     Ok(result)
 }
 
-async fn call(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
-    name: &str,
-    arguments: Value,
-) -> anyhow::Result<Value> {
+async fn call(client: &SmokeMcpClient, name: &str, arguments: Value) -> anyhow::Result<Value> {
     let arguments: Map<String, Value> = arguments
         .as_object()
         .cloned()
@@ -1113,7 +1147,7 @@ async fn call(
 
 // 审批拒绝是 MCP 工具错误；要求明确错误码，避免把其他失败当作授权校验通过。
 async fn call_approval_rejected(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    client: &SmokeMcpClient,
     name: &str,
     arguments: Value,
 ) -> anyhow::Result<Value> {
@@ -1132,7 +1166,7 @@ async fn call_approval_rejected(
 }
 
 async fn call_expect_error(
-    client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
+    client: &SmokeMcpClient,
     name: &str,
     arguments: Value,
     expectation: &str,

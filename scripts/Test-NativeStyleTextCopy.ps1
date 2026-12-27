@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <# .SYNOPSIS 验证自启只读 EDIT 的原生复制；完整保留可安全克隆的剪贴板格式，不记录个人内容。 #>
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Executable,[Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedHash,[Parameter(Mandatory)][string]$OutputDirectory)
@@ -44,7 +44,7 @@ try{
     Check 'clipboard_backup_stable_before_write' ($sequence -eq [StyleCopyNative]::GetClipboardSequenceNumber())
     $start=[Diagnostics.ProcessStartInfo]::new($exe);$start.UseShellExecute=$false;$start.WorkingDirectory=$output
     foreach($name in @('APPDATA','LOCALAPPDATA','TEMP','TMP')){$dir=Join-Path $output $name.ToLowerInvariant();New-Item -ItemType Directory -Path $dir|Out-Null;$start.Environment[$name]=$dir}
-    foreach($key in @($start.Environment.Keys)){if($key -match '^(REMOTEOPS_|JLAI_)'){$null=$start.Environment.Remove($key)}}
+    foreach($key in @($start.Environment.Keys)){if($key -match '^REMOTEOPS_'){$null=$start.Environment.Remove($key)}}
     Assert-NativeStyleDesktopUnlocked
     $app=[Diagnostics.Process]::Start($start);$identity=$app.StartTime.ToUniversalTime().ToString('o');$null=$app.WaitForInputIdle(5000)
     $null=Client 'Invoke' 338;$state=Client;$row=@($state.windows.controls|Where-Object id -eq 202)[0];$handle=[IntPtr]([long]$row.hwnd)

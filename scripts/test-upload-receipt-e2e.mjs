@@ -155,7 +155,7 @@ async function main(options) {
   const numbers = { file_cases: 0, uploaded_bytes: 0, unexpected_prompt_requests: 0 };
   const tempParent = path.resolve(os.tmpdir());
   const output = path.resolve(options.output);
-  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(REMOTEOPS_|JLAI_)/i.test(key)));
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^REMOTEOPS_/i.test(key)));
   let fixture;
   let mcp;
   let sid;

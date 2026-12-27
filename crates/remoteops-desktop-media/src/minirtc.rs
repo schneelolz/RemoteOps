@@ -105,8 +105,14 @@ impl Peer {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()?;
-        let mut input = child.stdin.take().unwrap();
-        let mut output = child.stdout.take().unwrap();
+        let mut input = child
+            .stdin
+            .take()
+            .ok_or_else(|| io::Error::other("MiniRTC 子进程缺少标准输入管道"))?;
+        let mut output = child
+            .stdout
+            .take()
+            .ok_or_else(|| io::Error::other("MiniRTC 子进程缺少标准输出管道"))?;
         let (tx, writes) = mpsc::sync_channel::<(u8, Vec<u8>)>(3);
         let (events, rx) = mpsc::sync_channel(8);
         thread::spawn(move || {
@@ -130,7 +136,7 @@ impl Peer {
                 if output.read_exact(&mut header).is_err() {
                     break;
                 }
-                let n = u32::from_le_bytes(header[1..].try_into().unwrap()) as usize;
+                let n = u32::from_le_bytes([header[1], header[2], header[3], header[4]]) as usize;
                 let bound = match header[0] {
                     b'S' => 131_072,
                     b'V' => 2_097_152,

@@ -176,6 +176,9 @@ pub struct VisualObservation {
     pub screenshot_base64: Option<String>,
     pub screenshot_width: Option<u32>,
     pub screenshot_height: Option<u32>,
+    /// 截图相对显示器坐标的等比缩放百分比（例如未缩放为 `100`，长边压缩至 ≤1600px 时为真实整数百分比）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_scale_percent: Option<u32>,
     #[serde(default)]
     pub cursor_x: Option<i32>,
     #[serde(default)]

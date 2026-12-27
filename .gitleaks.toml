@@ -1,3 +1,8 @@
+title = "RemoteOps Gitleaks Configuration"
+
+[extend]
+useDefault = true
+
 # The Relay admin prototype originally contained a deterministic SHA-256
 # display fixture. It is test data, not a credential, but older history is
 # scanned by the scheduled secret check and the generic-api-key rule flags it.
@@ -5,3 +10,63 @@
 description = "Allow the historical deterministic admin-console fingerprint fixture"
 commits = ["519ba519a91538f796c9c71e7898de9b819d5109"]
 paths = ["relay-admin-prototype/app.js"]
+
+[[rules]]
+id = "personal-windows-user-path"
+description = "Detect personal Windows user profile directory paths"
+regex = '''(?i)C:\\Users\\[^\\\s"'<>|]+'''
+[rules.allowlist]
+description = "Allow synthetic placeholder Windows user paths in unit tests and gitleaks config"
+paths = [
+  '''^\.gitleaks\.toml$''',
+  '''^apps/remoteops-agent-gui/src/lib\.rs$''',
+  '''^crates/remoteops-domain/src/target_context\.rs$''',
+  '''^crates/remoteops-policy/src/lib\.rs$''',
+]
+regexes = [
+  '''(?i)C:\\Users\\(?:example|user|username|field|operator|<[^>]+>)''',
+]
+
+[[rules]]
+id = "personal-unix-home-path"
+description = "Detect personal macOS or Linux home directory paths"
+regex = '''(?:/Users/|/home/)[^/\s"'<>|]+'''
+[rules.allowlist]
+description = "Allow synthetic placeholder Unix home paths in diagnostics tests, lab containers, and scripts"
+paths = [
+  '''^\.gitleaks\.toml$''',
+  '''^crates/remoteops-resources/src/diagnostics\.rs$''',
+  '''^deploy/lab-ssh/''',
+  '''^scripts/Invoke-LabE2E\.ps1$''',
+]
+regexes = [
+  '''(?:/Users/|/home/)(?:example|user|username|remoteops|\$[A-Za-z_][A-Za-z0-9_]*|<[^>]+>)''',
+]
+
+[[rules]]
+id = "intranet-share-drive-path"
+description = "Detect internal network share drive paths (Y:/Z:)"
+regex = '''(?i)\b[YZ]:\\(?:MCP|RemoteOps)'''
+[rules.allowlist]
+description = "Allow rule definition in gitleaks config"
+paths = [
+  '''^\.gitleaks\.toml$''',
+]
+
+[[rules]]
+id = "private-ipv4-address"
+description = "Detect RFC 1918 private IPv4 addresses (192.168.x.x and 172.16-31.x.x)"
+regex = '''\b(?:192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})\b'''
+[rules.allowlist]
+description = "Allow TURN template denied ranges, SSRF/serialization/relay tests, and admin UI examples"
+paths = [
+  '''^\.gitleaks\.toml$''',
+  '''^deploy/turn/turnserver\.conf\.template$''',
+  '''^crates/remoteops-tool-center/src/tests\.rs$''',
+  '''^crates/remoteops-protocol/src/tcp_forward\.rs$''',
+  '''^apps/remoteops-relay/src/relay_desktop_tests\.rs$''',
+  '''^relay-admin/src/views/TcpForwardView\.vue$''',
+  '''^relay-admin/src/i18n/''',
+  '''^relay-admin/tests/actions\.test\.mjs$''',
+  '''^scripts/test-relay-vue-browser\.cjs$''',
+]

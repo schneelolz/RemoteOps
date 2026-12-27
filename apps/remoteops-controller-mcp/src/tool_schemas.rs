@@ -205,6 +205,20 @@ mod tests {
                     json!({})
                 );
             }
+            let feedback_tool = report
+                .tools
+                .iter()
+                .find(|tool| tool.name == "report_tool_issue")
+                .expect("工具目录应包含 report_tool_issue");
+            assert_eq!(
+                feedback_tool.output_schema.as_ref().unwrap()["type"],
+                "object"
+            );
+            assert!(
+                feedback_tool.input_schema["properties"]
+                    .get("problem_type")
+                    .is_some()
+            );
         }
     }
 

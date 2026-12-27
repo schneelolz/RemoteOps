@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick } from "vue";
 import * as c from "../services/operations";
+import { t } from "../i18n";
 import ModalShell from "./ModalShell.vue";
 const tc = c.state.toolCenter;
 const tool = computed(() =>
@@ -11,47 +12,60 @@ const version = computed(
     tool.value?.versions.find((item) => item.version === tc.detailVersion) ||
     tool.value?.versions[0],
 );
-const tabs = [
-  ["guide", "使用指南"],
-  ["packages", "版本与平台包"],
-  ["tests", "测试记录"],
-];
-const statusLabels: Record<string, string> = {
-  passed: "通过",
-  failed: "失败",
-  pending: "待测试",
-  unsupported: "明确不支持",
-};
+const tabs = computed(() => [
+  ["guide", t("tools.details.tabGuide")],
+  ["packages", t("tools.details.tabPackages")],
+  ["tests", t("tools.details.tabTests")],
+]);
+const statusLabels = computed<Record<string, string>>(() => ({
+  passed: t("tools.details.testStatus.passed"),
+  failed: t("tools.details.testStatus.failed"),
+  pending: t("tools.details.testStatus.pending"),
+  unsupported: t("tools.details.testStatus.unsupported"),
+}));
 async function tabKey(event: KeyboardEvent, index: number) {
+  const list = tabs.value;
   const next =
     event.key === "ArrowRight"
-      ? (index + 1) % tabs.length
+      ? (index + 1) % list.length
       : event.key === "ArrowLeft"
-        ? (index + tabs.length - 1) % tabs.length
+        ? (index + list.length - 1) % list.length
         : event.key === "Home"
           ? 0
           : event.key === "End"
-            ? tabs.length - 1
+            ? list.length - 1
             : null;
   if (next === null) return;
   event.preventDefault();
-  tc.detailTab = tabs[next][0];
+  tc.detailTab = list[next][0];
   await nextTick();
   document.getElementById("tool-detail-tab-" + tc.detailTab)?.focus();
 }
 </script>
 <template>
-  <ModalShell :title="tool?.name || '工具详情'" wide @close="c.closeModal()">
+  <ModalShell
+    :title="tool?.name || t('tools.details.defaultTitle')"
+    wide
+    @close="c.closeModal()"
+  >
     <template v-if="tool">
       <div class="tool-details-subtitle">
         <span class="font-mono">{{ tool.id }}</span
         ><span
           class="badge"
           :class="tool.enabled ? 'badge-online' : 'badge-info'"
-          >{{ tool.enabled ? "已启用" : "未启用" }}</span
+          >{{
+            tool.enabled
+              ? t("common.status.enabled")
+              : t("common.status.disabled")
+          }}</span
         >
       </div>
-      <div class="tools-editor-tabs" role="tablist" aria-label="工具详情分组">
+      <div
+        class="tools-editor-tabs"
+        role="tablist"
+        :aria-label="t('tools.details.tabsAriaLabel')"
+      >
         <button
           v-for="(tab, index) in tabs"
           :id="'tool-detail-tab-' + tab[0]"
@@ -68,7 +82,9 @@ async function tabKey(event: KeyboardEvent, index: number) {
         </button>
       </div>
       <div v-if="tc.detailTab !== 'guide'" class="tool-details-version">
-        <label for="tool-detail-version" class="input-label">工具版本</label
+        <label for="tool-detail-version" class="input-label">{{
+          t("tools.details.versionLabel")
+        }}</label
         ><select
           id="tool-detail-version"
           v-model="tc.detailVersion"
@@ -91,30 +107,32 @@ async function tabKey(event: KeyboardEvent, index: number) {
       >
         <template v-if="tc.detailTab === 'guide'"
           ><section>
-            <h3>用途</h3>
+            <h3>{{ t("tools.details.purposeHeading") }}</h3>
             <p class="tools-prose">{{ tool.purpose }}</p>
           </section>
           <section>
-            <h3>使用说明</h3>
+            <h3>{{ t("tools.details.instructionsHeading") }}</h3>
             <p class="tools-prose">{{ tool.instructions }}</p>
           </section>
           <section>
-            <h3>使用示例</h3>
+            <h3>{{ t("tools.details.examplesHeading") }}</h3>
             <ul v-if="tool.examples.length">
               <li v-for="(example, index) in tool.examples" :key="index">
                 <code>{{ example }}</code>
               </li>
             </ul>
-            <p v-else class="mcp-note">尚未填写使用示例。</p>
+            <p v-else class="mcp-note">{{ t("tools.details.noExamples") }}</p>
           </section>
           <section>
-            <h3>依赖</h3>
+            <h3>{{ t("tools.details.dependenciesHeading") }}</h3>
             <ul v-if="tool.dependencies.length">
               <li v-for="(dependency, index) in tool.dependencies" :key="index">
                 {{ dependency }}
               </li>
             </ul>
-            <p v-else class="mcp-note">未登记额外依赖。</p>
+            <p v-else class="mcp-note">
+              {{ t("tools.details.noDependencies") }}
+            </p>
           </section></template
         >
         <template v-else-if="version"
@@ -123,51 +141,68 @@ async function tabKey(event: KeyboardEvent, index: number) {
             :key="index"
             class="tool-details-package"
           >
-            <h3>平台包 {{ index + 1 }}</h3>
+            <h3>
+              {{ t("tools.details.packageHeading", { index: index + 1 }) }}
+            </h3>
             <template v-if="tc.detailTab === 'packages'"
               ><dl class="tools-facts">
-                <dt>平台范围</dt>
+                <dt>{{ t("tools.details.platformRange") }}</dt>
                 <dd>
                   <div v-for="(platform, i) in pkg.tool.platforms" :key="i">
                     {{ platform.os }} / {{ platform.arch }}
                     {{ platform.os_versions || "" }}
                   </div>
                 </dd>
-                <dt>文件摘要</dt>
+                <dt>{{ t("tools.details.fileDigest") }}</dt>
                 <dd class="font-mono">{{ pkg.tool.package.sha256 }}</dd>
-                <dt>文件大小</dt>
-                <dd>{{ pkg.tool.package.size.toLocaleString() }} 字节</dd>
-                <dt>文件校验</dt>
+                <dt>{{ t("tools.details.fileSize") }}</dt>
+                <dd>
+                  {{
+                    t("tools.details.bytesUnit", {
+                      size: pkg.tool.package.size.toLocaleString(),
+                    })
+                  }}
+                </dd>
+                <dt>{{ t("tools.details.fileVerification") }}</dt>
                 <dd>
                   <span
                     class="badge"
                     :class="pkg.file_verified ? 'badge-online' : 'badge-info'"
-                    >{{ pkg.file_verified ? "校验通过" : "待校验" }}</span
+                    >{{
+                      pkg.file_verified
+                        ? t("tools.list.verified")
+                        : t("tools.list.pendingVerify")
+                    }}</span
                   >
                 </dd>
-                <dt>执行接口</dt>
+                <dt>{{ t("tools.details.execInterface") }}</dt>
                 <dd>{{ pkg.tool.startup.interface }}</dd>
-                <dt>适配模式</dt>
+                <dt>{{ t("tools.details.adapterMode") }}</dt>
                 <dd>
-                  {{ c.browserAdapterFacts(pkg.tool.startup).effective }}（{{
-                    c.browserAdapterFacts(pkg.tool.startup).source
-                  }}）
+                  {{
+                    t("tools.details.adapterValue", {
+                      effective: c.browserAdapterFacts(pkg.tool.startup)
+                        .effective,
+                      source: c.browserAdapterFacts(pkg.tool.startup).source,
+                    })
+                  }}
                 </dd>
               </dl>
               <p
                 v-if="c.browserAdapterFacts(pkg.tool.startup).legacy"
                 class="mcp-error"
               >
-                旧登记未指定适配模式，当前按 Playwright 追加 --browser
-                等参数；agent-browser MCP 请显式设置 browser_adapter。
+                {{ t("tools.details.legacyAdapterWarning") }}
               </p></template
             ><template v-else
               ><p class="mcp-note">
                 {{
-                  pkg.tool.platforms
-                    .map((platform) => platform.os + " / " + platform.arch)
-                    .join("、")
-                }}；测试仅覆盖记录中的实际环境及接口。
+                  t("tools.details.testCoverageNote", {
+                    platforms: pkg.tool.platforms
+                      .map((platform) => platform.os + " / " + platform.arch)
+                      .join(", "),
+                  })
+                }}
               </p>
               <article
                 v-for="(test, i) in pkg.tests"
@@ -186,7 +221,11 @@ async function tabKey(event: KeyboardEvent, index: number) {
                           : 'badge-info'
                     "
                     >{{ statusLabels[test.status] || test.status }}</span
-                  ><span>{{ test.desktop ? "交互桌面" : "无头" }}</span>
+                  ><span>{{
+                    test.desktop
+                      ? t("tools.details.desktopInteractive")
+                      : t("tools.details.headless")
+                  }}</span>
                 </div>
                 <p class="tools-prose">{{ test.environment }}</p>
                 <p class="tools-prose">{{ test.result }}</p>
@@ -195,7 +234,7 @@ async function tabKey(event: KeyboardEvent, index: number) {
                 }}</time>
               </article>
               <p v-if="!pkg.tests.length" class="mcp-note">
-                尚未验证。文件校验通过不代表当前平台可正常运行。
+                {{ t("tools.details.noTestsNote") }}
               </p>
               <button
                 class="btn btn-secondary"
@@ -208,29 +247,31 @@ async function tabKey(event: KeyboardEvent, index: number) {
                   )
                 "
               >
-                登记实际环境测试
+                {{ t("tools.details.registerTestBtn") }}
               </button></template
             >
           </section>
           <p v-if="!version.packages.length" class="mcp-note">
-            该版本尚未登记平台包。
+            {{ t("tools.details.noPackagesNote") }}
           </p></template
         >
-        <p v-else class="mcp-note">尚未登记工具版本。</p>
+        <p v-else class="mcp-note">{{ t("tools.details.noVersionsNote") }}</p>
       </div>
       <footer class="modal-footer">
         <button type="button" class="btn btn-secondary" @click="c.closeModal()">
-          关闭</button
+          {{ t("common.close") }}</button
         ><button
           type="button"
           class="btn btn-primary"
           :disabled="tc.busy || tc.loading"
           @click="c.openToolCenterEditor(tool.id)"
         >
-          编辑工具资料
+          {{ t("tools.details.editToolBtn") }}
         </button>
       </footer>
     </template>
-    <div v-else class="modal-body"><p>工具已不存在，请关闭后刷新列表。</p></div>
+    <div v-else class="modal-body">
+      <p>{{ t("tools.details.missingToolNote") }}</p>
+    </div>
   </ModalShell>
 </template>

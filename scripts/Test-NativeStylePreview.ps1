@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <# .SYNOPSIS 只操作本脚本启动或精确指定的 Win32 样式预览，截图不包含其他程序。 #>
 [CmdletBinding()]
 param(
@@ -217,7 +217,7 @@ if((Get-FileHash -LiteralPath $exe).Hash -ine $ExpectedHash -or [Diagnostics.Fil
 New-Item -ItemType Directory -Path $output|Out-Null
 $start=[Diagnostics.ProcessStartInfo]::new($exe);$start.UseShellExecute=$false;$start.WorkingDirectory=$output;$start.RedirectStandardError=$true
 foreach($key in @('APPDATA','LOCALAPPDATA','TEMP','TMP')){$directory=Join-Path $output $key.ToLowerInvariant();New-Item -ItemType Directory -Path $directory|Out-Null;$start.Environment[$key]=$directory}
-foreach($key in @($start.Environment.Keys)){if($key -match '^(REMOTEOPS_|JLAI_)'){$start.Environment.Remove($key)|Out-Null}}
+foreach($key in @($start.Environment.Keys)){if($key -match '^REMOTEOPS_'){$start.Environment.Remove($key)|Out-Null}}
 $app=[Diagnostics.Process]::Start($start);$applicationError=$app.StandardError.ReadToEndAsync();$identity=$app.StartTime.ToUniversalTime().ToString('o')
 $checks=[Collections.Generic.List[object]]::new();$failure=$null;$step='startup'
 function Client([string]$Operation='Snapshot',[int]$Id=0,[string]$Text,[string]$Capture){

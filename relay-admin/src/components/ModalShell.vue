@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { nextTick, onBeforeUnmount, onMounted, ref } from "vue";
 import { rememberModalTrigger, restoreModalTrigger } from "./modal-focus";
+import { t } from "../i18n";
 const props = defineProps<{ title: string; wide?: boolean; busy?: boolean }>();
 const emit = defineEmits<{ close: [] }>();
 const panel = ref<HTMLElement>();
@@ -56,7 +57,7 @@ onBeforeUnmount(() => {
           <button
             type="button"
             class="btn btn-ghost"
-            aria-label="关闭弹窗"
+            :aria-label="t('common.closeDialog')"
             :disabled="busy"
             @click="emit('close')"
           >

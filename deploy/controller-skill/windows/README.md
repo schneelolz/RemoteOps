@@ -15,7 +15,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Install-RemoteOpsSkill
 默认安装到用户标准 `.agents\skills\remoteops` 及 Codex `.codex\skills\remoteops` 兼容目录。设置 `CODEX_HOME` 或显式 `-CodexHome` 时，安装到该目录下的 `skills\remoteops`；自定义目录不会写其他用户目录。
 
 ```powershell
-.\Install-RemoteOpsSkill.ps1 -CodexHome 'D:\CodexData'
+.\Install-RemoteOpsSkill.ps1 -CodexHome 'C:\path\to\codex'
 .\Install-RemoteOpsSkill.ps1 -SkillDirectory "$env:USERPROFILE\.pi\agent\skills\remoteops"
 ```
 

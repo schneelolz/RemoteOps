@@ -164,8 +164,8 @@ def main():
                 assert uuid.UUID(bridge.code).version == 4
                 return bridge, round((time.monotonic() - started) * 1000, 2)
 
-            first, _ = start('grclient', 'client-a')
-            second, _ = start('udserver', 'server-a')
+            first, _ = start('client', 'client-a')
+            second, _ = start('server', 'server-a')
             assert first.code != second.code
             mcp_env = dict(env, REMOTEOPS_CONTROLLER_TOKEN=env['REMOTEOPS_AI_CONTROLLER_TOKEN'])
             (root/'mcp.json').write_text('{}', encoding='utf-8')
@@ -229,14 +229,14 @@ def main():
                 samples = []
                 for number in range(5):
                     instance = f'perf-{number}' if mode == 'cold' else 'perf-warm'
-                    bridge, elapsed = start('grclient', instance)
+                    bridge, elapsed = start('client', instance)
                     samples.append(elapsed)
                     bridge.request('shutdown', {})
                     bridge.close()
                     children.remove(bridge)
                 report['startup'][mode] = dict(samples_ms=samples, median_ms=statistics.median(samples), slowest_ms=max(samples), definition='全新实例目录' if mode == 'cold' else '复用实例身份目录的新进程')
 
-            slow, _ = start('grclient', 'timeout-test')
+            slow, _ = start('client', 'timeout-test')
             slow_session = pair_when_ready(slow.code)['session_id']
             timeout_result = mcp.request('tools/call', dict(name='query_host_capability', arguments=dict(session_id=slow_session, instance_id='timeout-test', capability_id='user.current', version='1', arguments={})), timeout=40)
             encoded = json.dumps(timeout_result, ensure_ascii=False)
@@ -247,7 +247,7 @@ def main():
             children.remove(slow)
             report['host_timeout_no_replay'] = True
 
-            for framework, role in itertools.product(('net462', 'net10.0'), ('grclient', 'udserver')):
+            for framework, role in itertools.product(('net462', 'net10.0'), ('client', 'server')):
                 config = configuration(role, 'csharp-' + framework.replace('.', '') + '-' + role)
                 config['allowedCapabilities'].append('cmd')
                 config_path = root / (framework + '-' + role + '.json')
@@ -277,7 +277,7 @@ def main():
                         raise RuntimeError('csharp_registration_timeout:' + framework + ':' + stdout.decode('utf-8', errors='replace')[-1000:] + stderr.decode('utf-8', errors='replace')[-1000:])
                     paired = pair_when_ready(records[0]['lease']['pairing_code'])
                     session = paired['session_id']
-                    capability = 'client.currentUser' if role == 'grclient' else 'store.summary'
+                    capability = 'client.currentUser' if role == 'client' else 'store.summary'
                     result = tool('query_host_capability', dict(session_id=session, instance_id=config['instanceId'], capability_id=capability, version='1', arguments={}))
                     assert result['details']['simulated'] is True
                     ips = tool('query_host_capability', dict(session_id=session, instance_id=config['instanceId'], capability_id='system.ipAddresses', version='1', arguments={}))
@@ -298,14 +298,14 @@ def main():
             # 同一实例第二进程不得替换已有连接。
             duplicate = Rpc([binary('RemoteOpsBridge')], env, root)
             children.append(duplicate)
-            duplicate.request('initialize', configuration('grclient', 'client-a'))
+            duplicate.request('initialize', configuration('client', 'client-a'))
             time.sleep(.5)
             assert not duplicate.ready.is_set()
             assert first.request('status', {})['state'] == 'ready'
             report['duplicate_instance_rejected'] = True
             report['certificate_failures'] = {}
             for case in ('wrong-name', 'wrong-pin', 'untrusted'):
-                config = configuration('grclient', 'certificate-' + case)
+                config = configuration('client', 'certificate-' + case)
                 if case == 'wrong-name':
                     config['serverName'] = 'not-the-relay.invalid'
                 else:
@@ -354,7 +354,7 @@ $rsa.Dispose()
                                 break
                         except OSError:
                             time.sleep(.05)
-                    config = configuration('grclient', 'certificate-expired')
+                    config = configuration('client', 'certificate-expired')
                     config.update(relay=expired_endpoint, caCert=None, tlsFingerprint=hashlib.sha256(ssl.PEM_cert_to_DER_cert((root/'expired-cert.pem').read_text())).hexdigest())
                     bridge = Rpc([binary('RemoteOpsBridge')], env, root)
                     children.append(bridge)

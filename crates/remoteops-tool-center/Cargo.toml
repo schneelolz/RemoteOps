@@ -13,6 +13,8 @@ json-schema = ["dep:schemars", "remoteops-resources/json-schema"]
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
+regex.workspace = true
+remoteops-audit = { path = "../remoteops-audit" }
 remoteops-resources = { path = "../remoteops-resources" }
 reqwest.workspace = true
 rusqlite.workspace = true

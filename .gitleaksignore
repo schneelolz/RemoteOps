@@ -1,0 +1,2 @@
+# Synthetic truncated PEM unit-test fixture in audit redactor tests (subsequently replaced with low-entropy concat fixture)
+813264397e3c64d2d314284f421cfa88092d7f90:crates/remoteops-audit/src/lib.rs:private-key:599

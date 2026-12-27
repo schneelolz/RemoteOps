@@ -101,6 +101,17 @@ const state = reactive({
     sequence: 0,
     guideDraft: null,
     guideError: "",
+    insightsDays: 7,
+    insightsToolId: "",
+    insightsLoading: false,
+    insightsError: "",
+    stats: null,
+    feedbackStatus: "open",
+    feedbackProblemType: "",
+    feedbackLoading: false,
+    feedbackError: "",
+    feedbackUpdatingId: null,
+    feedback: null,
   },
 });
 

@@ -18,7 +18,7 @@ use std::{
 
 use base64::Engine as _;
 use chrono::Utc;
-use remoteops_audit::{JsonlAuditStore, sha256_bytes};
+use remoteops_audit::{JsonlAuditStore, Redactor, sha256_bytes};
 use remoteops_domain::{
     AccessCode, ApprovalId, ApprovalState, AuditEvent, ConnectionDescriptor, ConnectionState,
     ControllerOwnerId, DomainError, EventPayload, EventSource, PermissionMode, RemoteEvent,
@@ -47,6 +47,37 @@ use tracing::warn;
 
 const CONTROLLER_CONNECT_TIMEOUT: TokioDuration = TokioDuration::from_secs(20);
 const CONTROLLER_HEARTBEAT_TIMEOUT: TokioDuration = TokioDuration::from_secs(45);
+
+/// 默认远程操作等待预算（3 分钟）。
+pub const DEFAULT_OPERATION_WAIT_BUDGET: TokioDuration = TokioDuration::from_mins(3);
+/// 外部资源工具调用（`call_resource_tool`）等待预算：覆盖 Agent 侧 `ResourceTool.timeout_secs` 上限 300 秒 + 15 秒传输缓冲。
+pub const RESOURCE_TOOL_CALL_WAIT_BUDGET: TokioDuration = TokioDuration::from_secs(315);
+/// 单次命令或持久 Shell 命令默认执行超时（秒）。
+pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
+/// 单次命令或持久 Shell 命令允许的最大执行超时（秒）。
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
+/// 命令等待预算在 Agent 执行超时之上叠加的传输缓冲（秒）。
+pub const COMMAND_WAIT_BUFFER_SECS: u64 = 30;
+
+/// 按远程操作类型与声明超时计算 Controller/MCP 侧等待预算。
+///
+/// - `CallResourceTool` 使用 315 秒（300 秒工具执行上限 + 15 秒传输缓冲）；
+/// - `RunCommand` / `RunShellCommand` 按 `timeout_secs.unwrap_or(120).clamp(1, 600) + 30` 动态计算（最长 630 秒，在 915 秒硬上限内）；
+/// - 其余普通操作保持默认 3 分钟（180 秒）。
+#[must_use]
+pub fn operation_wait_budget(operation: &RemoteOperation) -> TokioDuration {
+    match operation {
+        RemoteOperation::CallResourceTool { .. } => RESOURCE_TOOL_CALL_WAIT_BUDGET,
+        RemoteOperation::RunCommand { timeout_secs, .. }
+        | RemoteOperation::RunShellCommand { timeout_secs, .. } => {
+            let effective_timeout = timeout_secs
+                .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+                .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
+            TokioDuration::from_secs(effective_timeout + COMMAND_WAIT_BUFFER_SECS)
+        }
+        _ => DEFAULT_OPERATION_WAIT_BUDGET,
+    }
+}
 
 /// 应用服务错误。
 #[derive(Debug, Error)]
@@ -335,7 +366,7 @@ pub struct PendingOperation {
 impl PendingOperation {
     /// 等待远程操作完成。超时或放弃等待只清理本地注册，不代表远端已取消。
     pub async fn wait(self) -> Result<OperationResult, ApplicationError> {
-        self.wait_for(TokioDuration::from_mins(3)).await
+        self.wait_for(DEFAULT_OPERATION_WAIT_BUDGET).await
     }
 
     /// 以明确预算等待同一远端请求，不创建或重放任务。
@@ -1247,6 +1278,7 @@ impl RelayClient {
                 "RemoteOps 协议不允许传递远端秘密".to_owned(),
             ));
         }
+        let wait_budget = operation_wait_budget(&operation);
         self.start_execute(
             target,
             source,
@@ -1256,7 +1288,7 @@ impl RelayClient {
             secret,
         )
         .await?
-        .wait()
+        .wait_for(wait_budget)
         .await
     }
 
@@ -1299,6 +1331,7 @@ impl RelayClient {
         secret: Option<String>,
         control_proof: Option<ControlProof>,
     ) -> Result<OperationResult, ApplicationError> {
+        let wait_budget = operation_wait_budget(&operation);
         self.start_execute_with_control(
             target,
             source,
@@ -1309,7 +1342,7 @@ impl RelayClient {
             control_proof,
         )
         .await?
-        .wait()
+        .wait_for(wait_budget)
         .await
     }
 
@@ -1833,6 +1866,7 @@ where
             protocol_version,
             resource_tools_schema_version,
             tool_center_schema_version,
+            tool_feedback_schema_version,
             global_guide,
             release_catalog,
         } if protocol_version == PROTOCOL_VERSION => {
@@ -1858,6 +1892,9 @@ where
                 Ordering::Release,
             );
             inner.tool_center.set_capability(tool_center_schema_version);
+            inner
+                .tool_center
+                .set_feedback_capability(tool_feedback_schema_version);
             inner.resource_tools_schema_version.store(
                 u64::from(resource_tools_schema_version.unwrap_or(0)),
                 Ordering::Release,
@@ -1872,7 +1909,8 @@ where
         }
         WireMessage::Error { code, message, .. } => Err(ApplicationError::Remote { code, message }),
         other => Err(ApplicationError::Transport(format!(
-            "Relay 返回意外欢迎消息：{other:?}"
+            "Relay 返回意外欢迎消息：{}",
+            Redactor::default().redact(&format!("{other:?}"))
         ))),
     }
 }
@@ -2611,13 +2649,106 @@ fn audit_operation(operation: &RemoteOperation) -> String {
             "call_resource_tool instance_id={instance_id} tool_name={tool_name} arguments_sha256={}",
             sha256_bytes(arguments.to_string().as_bytes())
         ),
+        RemoteOperation::QueryHostCapability {
+            instance_id,
+            capability_id,
+            version,
+            arguments,
+        } => format!(
+            "query_host_capability instance_id={instance_id} capability_id={capability_id} version={version} arguments_sha256={}",
+            sha256_bytes(arguments.to_string().as_bytes())
+        ),
+        RemoteOperation::VisualTypeText { target, text } => {
+            let target_summary = match target {
+                remoteops_domain::VisualTarget::Control {
+                    window_fingerprint,
+                    target_fingerprint,
+                    control_type,
+                    ..
+                } => format!(
+                    "control window={window_fingerprint} target={target_fingerprint} control_type={control_type:?}"
+                ),
+                remoteops_domain::VisualTarget::Coordinate {
+                    window_fingerprint,
+                    display_id,
+                    x,
+                    y,
+                    ..
+                } => format!(
+                    "coordinate window={window_fingerprint} display={display_id} x={x} y={y}"
+                ),
+            };
+            format!(
+                "visual_type_text {target_summary} text_bytes={} text_sha256={}",
+                text.len(),
+                sha256_bytes(text.as_bytes())
+            )
+        }
+        RemoteOperation::UploadFile {
+            remote_path,
+            size,
+            sha256,
+            overwrite,
+            executable,
+        } => format!(
+            "upload_file path_sha256={} size={size} sha256={sha256} overwrite={overwrite} executable={executable}",
+            sha256_bytes(remote_path.as_bytes())
+        ),
+        RemoteOperation::BeginUploadFile {
+            transfer_id,
+            remote_path,
+            size,
+            sha256,
+            overwrite,
+            executable,
+        } => format!(
+            "begin_upload_file transfer_id={transfer_id} path_sha256={} size={size} sha256={sha256} overwrite={overwrite} executable={executable}",
+            sha256_bytes(remote_path.as_bytes())
+        ),
+        RemoteOperation::UploadFileChunk {
+            transfer_id,
+            offset,
+            size,
+            sha256,
+        } => format!(
+            "upload_file_chunk transfer_id={transfer_id} offset={offset} size={size} sha256={sha256}"
+        ),
+        RemoteOperation::CompleteUploadFile { transfer_id } => {
+            format!("complete_upload_file transfer_id={transfer_id}")
+        }
+        RemoteOperation::AbortUploadFile { transfer_id } => {
+            format!("abort_upload_file transfer_id={transfer_id}")
+        }
+        RemoteOperation::DownloadFile {
+            remote_path,
+            overwrite_local,
+        } => format!(
+            "download_file path_sha256={} overwrite_local={overwrite_local}",
+            sha256_bytes(remote_path.as_bytes())
+        ),
+        RemoteOperation::AuthorizeDownloadFile {
+            remote_path,
+            overwrite_local,
+        } => format!(
+            "authorize_download_file path_sha256={} overwrite_local={overwrite_local}",
+            sha256_bytes(remote_path.as_bytes())
+        ),
+        RemoteOperation::DownloadFileChunk {
+            remote_path,
+            offset,
+            max_bytes,
+        } => format!(
+            "download_file_chunk path_sha256={} offset={offset} max_bytes={max_bytes}",
+            sha256_bytes(remote_path.as_bytes())
+        ),
         RemoteOperation::GetTargetContext => "get_target_context".to_owned(),
         RemoteOperation::RunCommand {
             shell,
             command,
             readonly,
+            timeout_secs,
         } => format!(
-            "run_command shell={shell:?} readonly={readonly} command_bytes={} command_sha256={}",
+            "run_command shell={shell:?} readonly={readonly} timeout_secs={timeout_secs:?} command_bytes={} command_sha256={}",
             command.len(),
             sha256_bytes(command.as_bytes())
         ),
@@ -2626,8 +2757,9 @@ fn audit_operation(operation: &RemoteOperation) -> String {
             shell,
             command,
             readonly,
+            timeout_secs,
         } => format!(
-            "run_shell_command shell_id={shell_id} shell={shell:?} readonly={readonly} command_bytes={} command_sha256={}",
+            "run_shell_command shell_id={shell_id} shell={shell:?} readonly={readonly} timeout_secs={timeout_secs:?} command_bytes={} command_sha256={}",
             command.len(),
             sha256_bytes(command.as_bytes())
         ),
@@ -3068,6 +3200,7 @@ mod tests {
                     shell: ShellKind::WindowsPowerShell,
                     command: "Get-NetTCPConnection".to_owned(),
                     readonly: true,
+                    timeout_secs: None,
                 },
                 None,
             )
@@ -3159,6 +3292,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Restart-Computer".to_owned(),
             readonly: false,
+            timeout_secs: None,
         };
         let approval_id = ApprovalId::new();
         let request = core
@@ -3204,6 +3338,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Set-ItemProperty HKCU:\\Software\\RemoteOps Enabled 1".to_owned(),
             readonly: true,
+            timeout_secs: None,
         };
 
         assert!(matches!(
@@ -3752,7 +3887,7 @@ mod tests {
     fn target_context_gates_visual_operations_before_transport() {
         let (mut core, session_id) = core_with_connection();
         assert!(matches!(core.prepare_request(session_id, EventSource::Ai,
-            RemoteOperation::VisualObserve { include_screenshot: true, include_ui_tree: true }, None),
+            RemoteOperation::VisualObserve { include_screenshot: true, include_ui_tree: true, display_id: None }, None),
             Err(ApplicationError::Remote { code, .. }) if code == "host_context_unknown"));
         assert!(
             core.prepare_request(
@@ -3805,6 +3940,7 @@ mod tests {
         let observe = RemoteOperation::VisualObserve {
             include_screenshot: false,
             include_ui_tree: false,
+            display_id: None,
         };
         assert!(
             core.prepare_request(session_id, EventSource::Ai, observe.clone(), None)
@@ -4828,6 +4964,7 @@ mod tests {
                     shell: ShellKind::WindowsPowerShell,
                     command: "Get-Process".to_owned(),
                     readonly: true,
+                    timeout_secs: None,
                 },
                 approval_id: None,
                 payload_base64: None,
@@ -4936,6 +5073,7 @@ mod tests {
                             shell: ShellKind::WindowsPowerShell,
                             command: "Get-Process".to_owned(),
                             readonly: true,
+                            timeout_secs: None,
                         },
                         approval_id: None,
                         payload_base64: None,
@@ -5095,6 +5233,131 @@ mod tests {
 
         assert!(matches!(result, Err(ApplicationError::PolicyDenied(_))));
     }
+
+    #[test]
+    fn audit_operation_redacts_visual_text_host_query_arguments_and_transfer_paths() {
+        let secret_text = "typed-secret-passphrase-123";
+        let visual = RemoteOperation::VisualTypeText {
+            target: remoteops_domain::VisualTarget::Control {
+                window_fingerprint: "win-fp".to_owned(),
+                automation_id: Some("input-id".to_owned()),
+                name: Some("visible-control-name-secret".to_owned()),
+                control_type: Some("Edit".to_owned()),
+                target_fingerprint: "ctrl-fp".to_owned(),
+            },
+            text: secret_text.to_owned(),
+        };
+        let visual_audit = audit_operation(&visual);
+        assert!(!visual_audit.contains(secret_text));
+        assert!(!visual_audit.contains("visible-control-name-secret"));
+        assert!(visual_audit.contains(&format!("text_bytes={}", secret_text.len())));
+        assert!(visual_audit.contains(&format!(
+            "text_sha256={}",
+            sha256_bytes(secret_text.as_bytes())
+        )));
+
+        let host_query = RemoteOperation::QueryHostCapability {
+            instance_id: "inst-1".to_owned(),
+            capability_id: "cap.query".to_owned(),
+            version: "1.0.0".to_owned(),
+            arguments: serde_json::json!({"filter": "sensitive-customer-secret"}),
+        };
+        let host_query_audit = audit_operation(&host_query);
+        assert!(!host_query_audit.contains("sensitive-customer-secret"));
+        assert!(host_query_audit.contains("arguments_sha256="));
+
+        let secret_path = "C:/confidential/payroll-2026-secret.xlsx";
+        let transfer_id = remoteops_domain::FileTransferId::new();
+        for op in [
+            RemoteOperation::UploadFile {
+                remote_path: secret_path.to_owned(),
+                size: 128,
+                sha256: "a".repeat(64),
+                overwrite: true,
+                executable: false,
+            },
+            RemoteOperation::BeginUploadFile {
+                transfer_id,
+                remote_path: secret_path.to_owned(),
+                size: 128,
+                sha256: "a".repeat(64),
+                overwrite: false,
+                executable: true,
+            },
+            RemoteOperation::DownloadFile {
+                remote_path: secret_path.to_owned(),
+                overwrite_local: false,
+            },
+            RemoteOperation::AuthorizeDownloadFile {
+                remote_path: secret_path.to_owned(),
+                overwrite_local: true,
+            },
+            RemoteOperation::DownloadFileChunk {
+                remote_path: secret_path.to_owned(),
+                offset: 0,
+                max_bytes: 1024,
+            },
+        ] {
+            let audit = audit_operation(&op);
+            assert!(
+                !audit.contains(secret_path),
+                "审计不应包含明文路径：{audit}"
+            );
+            assert!(
+                audit.contains(&format!(
+                    "path_sha256={}",
+                    sha256_bytes(secret_path.as_bytes())
+                )),
+                "审计应包含路径哈希：{audit}"
+            );
+        }
+
+        for chunk_op in [
+            RemoteOperation::UploadFileChunk {
+                transfer_id,
+                offset: 64,
+                size: 64,
+                sha256: "b".repeat(64),
+            },
+            RemoteOperation::CompleteUploadFile { transfer_id },
+            RemoteOperation::AbortUploadFile { transfer_id },
+        ] {
+            let audit = audit_operation(&chunk_op);
+            assert!(audit.contains(&transfer_id.to_string()));
+            assert!(
+                !audit.starts_with('{'),
+                "分块传输审计不应退回明文 JSON：{audit}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unexpected_welcome_message_error_is_redacted() {
+        let inner = transport_test_inner();
+        let (mut client_stream, mut peer_stream) = duplex(4096);
+        let peer_task = tokio::spawn(async move {
+            let _hello: WireMessage = read_frame(&mut peer_stream).await.expect("应读取 Hello");
+            write_frame(
+                &mut peer_stream,
+                &WireMessage::ConnectionRemoved {
+                    session_id: SessionId::new(),
+                    reason: "password=super-secret-pw Bearer secret-bearer-token".to_owned(),
+                },
+            )
+            .await
+            .expect("应写入意外消息");
+        });
+
+        let error = exchange_controller_hello(&inner, &mut client_stream)
+            .await
+            .expect_err("意外欢迎消息应返回错误");
+        peer_task.await.expect("对端任务应完成");
+
+        let rendered = error.to_string();
+        assert!(!rendered.contains("super-secret-pw"));
+        assert!(!rendered.contains("secret-bearer-token"));
+        assert!(rendered.contains("[REDACTED]"));
+    }
 }
 
 #[cfg(test)]
@@ -5130,5 +5393,121 @@ mod resource_wait_tests {
             }))
             .unwrap();
         assert_eq!(waiter.await.unwrap().unwrap().response.request_id, id);
+    }
+
+    #[test]
+    fn operation_wait_budget_aligns_resource_calls_and_command_timeouts() {
+        let call = RemoteOperation::CallResourceTool {
+            instance_id: "inst-1".to_owned(),
+            tool_name: "run_report".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        assert_eq!(operation_wait_budget(&call), TokioDuration::from_secs(315));
+
+        let default_cmd = RemoteOperation::RunCommand {
+            shell: remoteops_domain::ShellKind::System,
+            command: "uname -a".to_owned(),
+            readonly: true,
+            timeout_secs: None,
+        };
+        assert_eq!(
+            operation_wait_budget(&default_cmd),
+            TokioDuration::from_secs(150)
+        );
+
+        let clamped_low = RemoteOperation::RunCommand {
+            shell: remoteops_domain::ShellKind::System,
+            command: "echo hi".to_owned(),
+            readonly: false,
+            timeout_secs: Some(0),
+        };
+        assert_eq!(
+            operation_wait_budget(&clamped_low),
+            TokioDuration::from_secs(31)
+        );
+
+        let long_cmd = RemoteOperation::RunCommand {
+            shell: remoteops_domain::ShellKind::System,
+            command: "cargo test".to_owned(),
+            readonly: false,
+            timeout_secs: Some(600),
+        };
+        assert_eq!(
+            operation_wait_budget(&long_cmd),
+            TokioDuration::from_secs(630)
+        );
+
+        let clamped_high = RemoteOperation::RunCommand {
+            shell: remoteops_domain::ShellKind::System,
+            command: "cargo test".to_owned(),
+            readonly: false,
+            timeout_secs: Some(9_999),
+        };
+        assert_eq!(
+            operation_wait_budget(&clamped_high),
+            TokioDuration::from_secs(630)
+        );
+
+        let long_shell = RemoteOperation::RunShellCommand {
+            shell_id: remoteops_domain::ShellId::new(),
+            shell: remoteops_domain::ShellKind::System,
+            command: "make build".to_owned(),
+            readonly: false,
+            timeout_secs: Some(450),
+        };
+        assert_eq!(
+            operation_wait_budget(&long_shell),
+            TokioDuration::from_mins(8)
+        );
+
+        assert_eq!(
+            operation_wait_budget(&RemoteOperation::ListProcesses),
+            TokioDuration::from_mins(3)
+        );
+        assert_eq!(
+            operation_wait_budget(&RemoteOperation::StartResourceTool {
+                tool_id: "tool".to_owned(),
+                version: "1.0.0".to_owned(),
+                sha256: "a".repeat(64),
+            }),
+            TokioDuration::from_mins(3)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_resource_tool_budget_allows_300s_execution_without_premature_timeout() {
+        let id = RequestId::new();
+        let session = SessionId::new();
+        let (sender, receiver) = oneshot::channel();
+        let pending = PendingOperation {
+            request_id: id,
+            receiver,
+            registration: PendingRegistration {
+                request_id: id,
+                pending: Arc::new(PendingRegistry::default()),
+            },
+        };
+        let call = RemoteOperation::CallResourceTool {
+            instance_id: "inst-1".to_owned(),
+            tool_name: "slow_query".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let waiter = tokio::spawn(pending.wait_for(operation_wait_budget(&call)));
+        tokio::task::yield_now().await;
+        tokio::time::advance(TokioDuration::from_mins(5)).await;
+        assert!(!waiter.is_finished());
+        sender
+            .send(Ok(RemoteResponse {
+                request_id: id,
+                session_id: session,
+                exit_code: Some(0),
+                summary: "done".into(),
+                error_code: None,
+                payload_base64: None,
+                sha256: None,
+                details: None,
+            }))
+            .unwrap();
+        assert_eq!(waiter.await.unwrap().unwrap().response.summary, "done");
     }
 }

@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <# .SYNOPSIS 验证独立样式小样的分类筛选、并发状态和结束，不连接真实业务。 #>
 [CmdletBinding()]
 param(
@@ -38,7 +38,7 @@ New-Item -ItemType Directory -Path $output|Out-Null
 $checks=[Collections.Generic.List[object]]::new();$frames=[Collections.Generic.List[object]]::new();$invocations=[Collections.Generic.List[object]]::new();$failure=$null;$step='startup';$lastSnapshot=$null
 $start=[Diagnostics.ProcessStartInfo]::new($exe);$start.UseShellExecute=$false;$start.WorkingDirectory=$output;$start.RedirectStandardError=$true
 foreach($key in @('APPDATA','LOCALAPPDATA','TEMP','TMP')){$directory=Join-Path $output $key.ToLowerInvariant();New-Item -ItemType Directory -Path $directory|Out-Null;$start.Environment[$key]=$directory}
-foreach($key in @($start.Environment.Keys)){if($key -match '^(REMOTEOPS_|JLAI_)'){$null=$start.Environment.Remove($key)}}
+foreach($key in @($start.Environment.Keys)){if($key -match '^REMOTEOPS_'){$null=$start.Environment.Remove($key)}}
 $app=[Diagnostics.Process]::Start($start);$applicationError=$app.StandardError.ReadToEndAsync();$identity=$app.StartTime.ToUniversalTime().ToString('o')
 function Client([string]$Action='Snapshot',[int]$Id=0,[string]$Path){
     $script:step=$Action+'_'+$Id

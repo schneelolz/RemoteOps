@@ -66,7 +66,7 @@ function Invoke-NativeSelfTest {
     }
     # 自测不接受远程配置；环境和当前目录也隔离，避免读取现场配置或凭据。
     foreach ($environmentName in @($info.Environment.Keys)) {
-        if ($environmentName -match '^(REMOTEOPS|JLAI)_') { $info.Environment.Remove($environmentName) | Out-Null }
+        if ($environmentName -match '^REMOTEOPS_') { $info.Environment.Remove($environmentName) | Out-Null }
     }
     foreach ($environmentName in @('LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP')) {
         $path = Join-Path $caseDirectory $environmentName.ToLowerInvariant()

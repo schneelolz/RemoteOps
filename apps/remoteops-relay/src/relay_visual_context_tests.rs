@@ -92,6 +92,7 @@ async fn visual_context_refresh_routes_screenshot_and_still_enforces_lock_and_re
             RemoteOperation::VisualObserve {
                 include_screenshot: true,
                 include_ui_tree: false,
+                display_id: None,
             },
         )
     };

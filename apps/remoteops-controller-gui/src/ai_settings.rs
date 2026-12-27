@@ -7,6 +7,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, bail};
+use remoteops_i18n::{Language, Translator};
 use serde::{Deserialize, Serialize};
 
 /// Windows 凭据管理器中使用的凭据目标名称。
@@ -56,18 +57,28 @@ pub struct AiSettings {
 
 impl AiSettings {
     /// 校验并规范化用户输入。
-    pub fn normalized(&self) -> Result<Self> {
+    pub fn normalized(&self, language: Language) -> Result<Self> {
+        let translator = Translator::new(language);
         let base_url = self.base_url.trim().trim_end_matches('/').to_owned();
         let model = self.model.trim().to_owned();
 
         if base_url.is_empty() {
-            bail!("AI 服务地址不能为空");
+            bail!(
+                "{}",
+                translator.text("controller.ai_settings.err.base_url_empty")
+            );
         }
         if !base_url.starts_with("http://") && !base_url.starts_with("https://") {
-            bail!("AI 服务地址必须以 http:// 或 https:// 开头");
+            bail!(
+                "{}",
+                translator.text("controller.ai_settings.err.base_url_scheme")
+            );
         }
         if model.is_empty() {
-            bail!("AI 模型名称不能为空");
+            bail!(
+                "{}",
+                translator.text("controller.ai_settings.err.model_empty")
+            );
         }
 
         Ok(Self {
@@ -78,43 +89,64 @@ impl AiSettings {
     }
 
     /// 从默认应用配置路径读取设置；文件不存在时返回 `None`。
-    pub fn load() -> Result<Option<Self>> {
-        Self::load_from(&settings_path()?)
+    pub fn load(language: Language) -> Result<Option<Self>> {
+        Self::load_from(&settings_path(language)?, language)
     }
 
     /// 从指定路径读取设置；主要供测试和迁移工具使用。
-    pub fn load_from(path: &Path) -> Result<Option<Self>> {
+    pub fn load_from(path: &Path, language: Language) -> Result<Option<Self>> {
+        let translator = Translator::new(language);
         let text = match fs::read_to_string(path) {
             Ok(text) => text,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
-                return Err(error).with_context(|| format!("无法读取 AI 配置：{}", path.display()));
+                return Err(error).with_context(|| {
+                    translator.text_with(
+                        "controller.ai_settings.err.read_failed",
+                        &[("path", &path.display().to_string())],
+                    )
+                });
             }
         };
-        let settings = serde_json::from_str::<Self>(&text)
-            .with_context(|| format!("AI 配置格式无效：{}", path.display()))?;
-        Ok(Some(settings.normalized()?))
+        let settings = serde_json::from_str::<Self>(&text).with_context(|| {
+            translator.text_with(
+                "controller.ai_settings.err.invalid_format",
+                &[("path", &path.display().to_string())],
+            )
+        })?;
+        Ok(Some(settings.normalized(language)?))
     }
 
     /// 将设置保存到默认路径，Bearer Token 不会写入该文件。
-    pub fn save(&self) -> Result<()> {
-        self.save_to(&settings_path()?)
+    pub fn save(&self, language: Language) -> Result<()> {
+        self.save_to(&settings_path(language)?, language)
     }
 
     /// 将设置保存到指定路径，Bearer Token 不会写入该文件。
-    pub fn save_to(&self, path: &Path) -> Result<()> {
-        let settings = self.normalized()?;
+    pub fn save_to(&self, path: &Path, language: Language) -> Result<()> {
+        let translator = Translator::new(language);
+        let settings = self.normalized(language)?;
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("无法创建 AI 配置目录：{}", parent.display()))?;
+            fs::create_dir_all(parent).with_context(|| {
+                translator.text_with(
+                    "controller.ai_settings.err.create_dir",
+                    &[("path", &parent.display().to_string())],
+                )
+            })?;
         }
-        let text = serde_json::to_string_pretty(&settings).context("无法序列化 AI 配置")?;
-        fs::write(path, text).with_context(|| format!("无法保存 AI 配置：{}", path.display()))
+        let text = serde_json::to_string_pretty(&settings)
+            .with_context(|| translator.text("controller.ai_settings.err.serialize"))?;
+        fs::write(path, text).with_context(|| {
+            translator.text_with(
+                "controller.ai_settings.err.save_failed",
+                &[("path", &path.display().to_string())],
+            )
+        })
     }
 
     /// 删除默认路径中的非敏感设置；文件不存在时视为成功。
-    pub fn delete() -> Result<()> {
-        delete_file_if_exists(&settings_path()?)
+    pub fn delete(language: Language) -> Result<()> {
+        delete_file_if_exists(&settings_path(language)?, language)
     }
 }
 
@@ -148,65 +180,100 @@ pub struct AiSettingsStore;
 
 impl AiSettingsStore {
     /// 从默认应用配置路径读取非敏感设置。
-    pub fn load() -> std::result::Result<Option<AiSettings>, String> {
-        AiSettings::load().map_err(format_error)
+    pub fn load(language: Language) -> std::result::Result<Option<AiSettings>, String> {
+        AiSettings::load(language).map_err(format_error)
     }
 
     /// 保存非敏感设置，并把 Token 写入系统凭据管理器。
-    pub fn save(settings: &AiSettings, bearer_token: &str) -> std::result::Result<(), String> {
+    pub fn save(
+        settings: &AiSettings,
+        bearer_token: &str,
+        language: Language,
+    ) -> std::result::Result<(), String> {
         if bearer_token.trim().is_empty() {
-            return Err("AI Bearer Token 不能为空".to_owned());
+            return Err(Translator::new(language).text("controller.ai_settings.err.token_empty"));
         }
-        settings.save().map_err(format_error)?;
-        save_bearer_token(bearer_token).map_err(format_error)
+        settings.save(language).map_err(format_error)?;
+        save_bearer_token(bearer_token, language).map_err(format_error)
     }
 
     /// 从系统凭据管理器读取 Bearer Token。
-    pub fn read_token() -> std::result::Result<Option<String>, String> {
-        load_bearer_token().map_err(format_error)
+    pub fn read_token(language: Language) -> std::result::Result<Option<String>, String> {
+        load_bearer_token(language).map_err(format_error)
     }
 
     /// 从 Codex 配置导入可保存设置及 Bearer Token。
-    pub fn import_from_codex() -> std::result::Result<ImportedAiSettings, String> {
-        import_from_codex().map_err(format_error)
+    pub fn import_from_codex(
+        language: Language,
+    ) -> std::result::Result<ImportedAiSettings, String> {
+        import_from_codex(language).map_err(format_error)
     }
 }
 
 /// 从首个可用的 Codex 配置文件导入模型、地址、协议和 Token。
-pub fn import_from_codex() -> Result<ImportedAiSettings> {
+pub fn import_from_codex(language: Language) -> Result<ImportedAiSettings> {
+    let translator = Translator::new(language);
     let candidates = codex_config_candidates();
     let source = candidates
         .iter()
         .find(|path| path.is_file())
         .cloned()
-        .ok_or_else(|| anyhow!("未找到 Codex 配置文件"))?;
-    import_from_codex_path(&source)
+        .ok_or_else(|| {
+            anyhow!(
+                "{}",
+                translator.text("controller.ai_settings.err.codex_not_found")
+            )
+        })?;
+    import_from_codex_path(&source, language)
 }
 
 /// 从指定 Codex 配置文件导入；主要供测试和显式迁移使用。
-pub fn import_from_codex_path(path: &Path) -> Result<ImportedAiSettings> {
-    let text = fs::read_to_string(path)
-        .with_context(|| format!("无法读取 Codex 配置：{}", path.display()))?;
+pub fn import_from_codex_path(path: &Path, language: Language) -> Result<ImportedAiSettings> {
+    let translator = Translator::new(language);
+    let path_text = path.display().to_string();
+    let text = fs::read_to_string(path).with_context(|| {
+        translator.text_with(
+            "controller.ai_settings.err.codex_read",
+            &[("path", &path_text)],
+        )
+    })?;
     // TOML 解析错误可能附带原始行内容，因此只返回不含源码片段的固定错误。
-    let config = toml::from_str::<CodexConfig>(&text)
-        .map_err(|_| anyhow!("Codex 配置格式无效：{}", path.display()))?;
+    let config = toml::from_str::<CodexConfig>(&text).map_err(|_| {
+        anyhow!(
+            "{}",
+            translator.text_with(
+                "controller.ai_settings.err.codex_invalid",
+                &[("path", &path_text)],
+            )
+        )
+    })?;
     let provider_name = config
         .model_provider
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .ok_or_else(|| anyhow!("Codex 配置未指定 model_provider"))?;
-    let provider = config
-        .model_providers
-        .get(provider_name)
-        .ok_or_else(|| anyhow!("Codex 配置中不存在 model_providers.{provider_name}"))?;
+        .ok_or_else(|| {
+            anyhow!(
+                "{}",
+                translator.text("controller.ai_settings.err.codex_no_provider")
+            )
+        })?;
+    let provider = config.model_providers.get(provider_name).ok_or_else(|| {
+        anyhow!(
+            "{}",
+            translator.text_with(
+                "controller.ai_settings.err.codex_missing_provider",
+                &[("provider", provider_name)],
+            )
+        )
+    })?;
 
     let settings = AiSettings {
         base_url: provider.base_url.clone().unwrap_or_default(),
         model: config.model.unwrap_or_default(),
         protocol: AiProtocol::from_codex_wire_api(provider.wire_api.as_deref()),
     }
-    .normalized()?;
+    .normalized(language)?;
     let bearer_token = provider
         .experimental_bearer_token
         .as_deref()
@@ -222,32 +289,35 @@ pub fn import_from_codex_path(path: &Path) -> Result<ImportedAiSettings> {
 }
 
 /// 从系统凭据管理器读取 `RemoteOps` AI Bearer Token。
-pub fn load_bearer_token() -> Result<Option<String>> {
-    credential_store::load()
+pub fn load_bearer_token(language: Language) -> Result<Option<String>> {
+    credential_store::load(language)
 }
 
 /// 将 `RemoteOps` AI Bearer Token 保存到系统凭据管理器。
-pub fn save_bearer_token(token: &str) -> Result<()> {
+pub fn save_bearer_token(token: &str, language: Language) -> Result<()> {
     let token = token.trim();
     if token.is_empty() {
-        bail!("AI Bearer Token 不能为空");
+        bail!(
+            "{}",
+            Translator::new(language).text("controller.ai_settings.err.token_empty")
+        );
     }
-    credential_store::save(token)
+    credential_store::save(token, language)
 }
 
 /// 删除系统凭据管理器中的 `RemoteOps` AI Bearer Token。
-pub fn delete_bearer_token() -> Result<()> {
-    credential_store::delete()
+pub fn delete_bearer_token(language: Language) -> Result<()> {
+    credential_store::delete(language)
 }
 
 /// 同时删除非敏感配置和系统凭据中的 Token。
-pub fn delete_all() -> Result<()> {
-    AiSettings::delete()?;
-    delete_bearer_token()
+pub fn delete_all(language: Language) -> Result<()> {
+    AiSettings::delete(language)?;
+    delete_bearer_token(language)
 }
 
 /// 返回 `RemoteOps` 非敏感 AI 配置的默认路径。
-pub fn settings_path() -> Result<PathBuf> {
+pub fn settings_path(language: Language) -> Result<PathBuf> {
     if let Some(local_app_data) = env::var_os("LOCALAPPDATA") {
         return Ok(PathBuf::from(local_app_data)
             .join("RemoteOps")
@@ -260,7 +330,10 @@ pub fn settings_path() -> Result<PathBuf> {
             .join("RemoteOps")
             .join(SETTINGS_FILE_NAME));
     }
-    bail!("无法确定用户配置目录")
+    bail!(
+        "{}",
+        Translator::new(language).text("controller.ai_settings.err.config_dir")
+    )
 }
 
 fn codex_config_candidates() -> Vec<PathBuf> {
@@ -285,11 +358,16 @@ fn push_unique(paths: &mut Vec<PathBuf>, path: PathBuf) {
     }
 }
 
-fn delete_file_if_exists(path: &Path) -> Result<()> {
+fn delete_file_if_exists(path: &Path, language: Language) -> Result<()> {
     match fs::remove_file(path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error).with_context(|| format!("无法删除 AI 配置：{}", path.display())),
+        Err(error) => Err(error).with_context(|| {
+            Translator::new(language).text_with(
+                "controller.ai_settings.err.delete_failed",
+                &[("path", &path.display().to_string())],
+            )
+        }),
     }
 }
 
@@ -319,43 +397,57 @@ mod credential_store {
 
     use anyhow::{Context, Result};
     use keyring::{Entry, Error};
+    use remoteops_i18n::{Language, Translator};
 
     use super::{AI_CREDENTIAL_SERVICE, AI_CREDENTIAL_TARGET, AI_CREDENTIAL_USER};
 
-    pub(super) fn load() -> Result<Option<String>> {
-        let entry = entry()?;
+    pub(super) fn load(language: Language) -> Result<Option<String>> {
+        let translator = Translator::new(language);
+        let entry = entry(language)?;
         match entry.get_password() {
             Ok(token) => Ok(Some(token)),
             Err(Error::NoEntry) => Ok(None),
-            Err(error) => Err(error).context("无法从 Windows 凭据管理器读取 AI Token"),
+            Err(error) => {
+                Err(error).with_context(|| translator.text("controller.ai_settings.err.cred_read"))
+            }
         }
     }
 
-    pub(super) fn save(token: &str) -> Result<()> {
-        entry()?
+    pub(super) fn save(token: &str, language: Language) -> Result<()> {
+        let translator = Translator::new(language);
+        entry(language)?
             .set_password(token)
-            .context("无法将 AI Token 保存到 Windows 凭据管理器")
+            .with_context(|| translator.text("controller.ai_settings.err.cred_save"))
     }
 
-    pub(super) fn delete() -> Result<()> {
-        let entry = entry()?;
+    pub(super) fn delete(language: Language) -> Result<()> {
+        let translator = Translator::new(language);
+        let entry = entry(language)?;
         match entry.delete_credential() {
             Ok(()) | Err(Error::NoEntry) => Ok(()),
-            Err(error) => Err(error).context("无法从 Windows 凭据管理器删除 AI Token"),
+            Err(error) => Err(error)
+                .with_context(|| translator.text("controller.ai_settings.err.cred_delete")),
         }
     }
 
-    fn entry() -> Result<Entry> {
-        Entry::store_status()
-            .as_ref()
-            .map_err(|error| anyhow::anyhow!("无法初始化 Windows 凭据管理器：{error}"))?;
+    fn entry(language: Language) -> Result<Entry> {
+        let translator = Translator::new(language);
+        Entry::store_status().as_ref().map_err(|error| {
+            anyhow::anyhow!(
+                "{}",
+                translator.text_with(
+                    "controller.ai_settings.err.cred_init",
+                    &[("error", &error.to_string())],
+                )
+            )
+        })?;
         let modifiers = HashMap::from([("target", AI_CREDENTIAL_TARGET)]);
         let inner = keyring_core::Entry::new_with_modifiers(
             AI_CREDENTIAL_SERVICE,
             AI_CREDENTIAL_USER,
             &modifiers,
         )
-        .context("无法打开 Windows 凭据管理器")?;
+        .with_context(|| translator.text("controller.ai_settings.err.cred_open"))?;
         Ok(Entry { inner })
     }
 }
@@ -363,25 +455,30 @@ mod credential_store {
 #[cfg(any(not(target_os = "windows"), test))]
 mod credential_store {
     use anyhow::{Result, anyhow};
+    use remoteops_i18n::{Language, Translator};
     use std::sync::{Mutex, OnceLock};
 
     // 非 Windows 和自动化测试使用进程内存，避免把测试 Token 写入真实凭据库。
     static TOKEN: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
-    pub(super) fn load() -> Result<Option<String>> {
+    pub(super) fn load(language: Language) -> Result<Option<String>> {
         token()
             .lock()
             .map(|value| value.clone())
-            .map_err(lock_error)
+            .map_err(|error| lock_error(error, language))
     }
 
-    pub(super) fn save(value: &str) -> Result<()> {
-        *token().lock().map_err(lock_error)? = Some(value.to_owned());
+    pub(super) fn save(value: &str, language: Language) -> Result<()> {
+        *token()
+            .lock()
+            .map_err(|error| lock_error(error, language))? = Some(value.to_owned());
         Ok(())
     }
 
-    pub(super) fn delete() -> Result<()> {
-        *token().lock().map_err(lock_error)? = None;
+    pub(super) fn delete(language: Language) -> Result<()> {
+        *token()
+            .lock()
+            .map_err(|error| lock_error(error, language))? = None;
         Ok(())
     }
 
@@ -389,8 +486,11 @@ mod credential_store {
         TOKEN.get_or_init(|| Mutex::new(None))
     }
 
-    fn lock_error<T>(_: std::sync::PoisonError<T>) -> anyhow::Error {
-        anyhow!("AI Token 内存存储已损坏")
+    fn lock_error<T>(_: std::sync::PoisonError<T>, language: Language) -> anyhow::Error {
+        anyhow!(
+            "{}",
+            Translator::new(language).text("controller.ai_settings.err.cred_memory_poisoned")
+        )
     }
 }
 
@@ -401,6 +501,8 @@ mod tests {
         path::PathBuf,
         sync::{Mutex, OnceLock},
     };
+
+    use remoteops_i18n::Language;
 
     use super::{
         AiProtocol, AiSettings, delete_bearer_token, import_from_codex_path, load_bearer_token,
@@ -418,9 +520,11 @@ mod tests {
             protocol: AiProtocol::Responses,
         };
 
-        settings.save_to(&path).expect("settings should save");
+        settings
+            .save_to(&path, Language::EnUs)
+            .expect("settings should save");
         let saved_text = fs::read_to_string(&path).expect("settings should be readable");
-        let loaded = AiSettings::load_from(&path)
+        let loaded = AiSettings::load_from(&path, Language::EnUs)
             .expect("settings should load")
             .expect("settings should exist");
 
@@ -429,6 +533,23 @@ mod tests {
         assert_eq!(loaded.protocol, AiProtocol::Responses);
         assert!(!saved_text.to_ascii_lowercase().contains("token"));
         fs::remove_dir_all(directory).expect("temporary directory should be removable");
+    }
+
+    #[test]
+    fn validation_errors_follow_selected_language() {
+        let invalid = AiSettings {
+            base_url: String::new(),
+            model: String::new(),
+            protocol: AiProtocol::Auto,
+        };
+        assert_eq!(
+            invalid.normalized(Language::EnUs).unwrap_err().to_string(),
+            "AI service URL cannot be empty"
+        );
+        assert_eq!(
+            invalid.normalized(Language::ZhCn).unwrap_err().to_string(),
+            "AI 服务地址不能为空"
+        );
     }
 
     #[test]
@@ -454,7 +575,8 @@ wire_api = "chat_completions"
         )
         .expect("Codex fixture should save");
 
-        let imported = import_from_codex_path(&path).expect("Codex settings should import");
+        let imported =
+            import_from_codex_path(&path, Language::EnUs).expect("Codex settings should import");
 
         assert_eq!(imported.settings.base_url, "http://127.0.0.1:3001");
         assert_eq!(imported.settings.model, "gpt-test");
@@ -484,7 +606,8 @@ experimental_bearer_token = "secret-that-must-not-appear
         )
         .expect("invalid Codex fixture should save");
 
-        let error = import_from_codex_path(&path).expect_err("invalid TOML should fail");
+        let error =
+            import_from_codex_path(&path, Language::EnUs).expect_err("invalid TOML should fail");
 
         assert!(!format!("{error:#}").contains("secret-that-must-not-appear"));
         fs::remove_dir_all(directory).expect("temporary directory should be removable");
@@ -493,19 +616,19 @@ experimental_bearer_token = "secret-that-must-not-appear
     #[test]
     fn credential_store_supports_save_read_and_delete() {
         let _guard = test_lock().lock().expect("test lock should work");
-        delete_bearer_token().expect("credential cleanup should work");
+        delete_bearer_token(Language::EnUs).expect("credential cleanup should work");
 
-        save_bearer_token("test-bearer-token").expect("credential should save");
+        save_bearer_token("test-bearer-token", Language::EnUs).expect("credential should save");
         assert_eq!(
-            load_bearer_token()
+            load_bearer_token(Language::EnUs)
                 .expect("credential should load")
                 .as_deref(),
             Some("test-bearer-token")
         );
 
-        delete_bearer_token().expect("credential should delete");
+        delete_bearer_token(Language::EnUs).expect("credential should delete");
         assert_eq!(
-            load_bearer_token().expect("credential lookup should work"),
+            load_bearer_token(Language::EnUs).expect("credential lookup should work"),
             None
         );
     }

@@ -28,7 +28,21 @@
 
 发行版和工具画像报告 systemctl、journalctl、apt-get/dnf 的可用性。日志和额外诊断使用受现有 MCP 审批保护的 Shell；未额外增加新协议工具。GUI、PTY 全屏应用、桌面输入控制和截图不在本版范围。
 
-默认专用 remoteops 用户没有 root 权限。完全控制仅影响应用内审批，不会赋予 Linux root 权限；系统服务修改、电源控制和读取系统日志可能返回 permission denied。需要这些权限时，由管理员用 polkit 为指定 unit/操作配置规则；安装器不会赋予通用免密 sudo。journalctl 只能读取运行用户获准访问的日志。
+默认专用 remoteops 用户没有 root 权限。完全控制仅影响应用内审批，不会赋予 Linux root 权限；系统服务修改、电源控制和读取系统日志可能返回 permission denied。安装器默认不会赋予通用免密 sudo 或额外系统权限。
+
+### 按需最小授权（可选安装参数）
+
+如需在保持低权限 `remoteops` 运行账号的前提下开放有限的日志读取或指定业务服务启停权限，可在安装或升级时显式传入以下可选参数（兼容既有位置参数写法）：
+
+```bash
+sudo ./install-remoteops-agent.sh /absolute/path/agent-config.json \
+  --allow-journal \
+  --allow-restart-services nginx,myapp.service
+```
+
+- `--allow-journal`：仅当管理员显式指定且系统存在 `systemd-journal` 组时，执行 `usermod -aG systemd-journal remoteops`，允许 `remoteops` 通过 `journalctl` 只读查询受限日志。
+- `--allow-restart-services <svc1,svc2,...>`：逗号分隔的 systemd unit 白名单（逐项校验 `^[A-Za-z0-9@._:-]{1,128}$`，拒绝通配符 `*`/`?`、路径 `/` 与 `..`；不带后缀时自动规范为 `<name>.service`），原子写入 `/etc/polkit-1/rules.d/49-remoteops-agent-services.rules`（权限 `0644`，属主 `root:root`）。规则严格限定仅 `subject.user === "remoteops"`、仅 `org.freedesktop.systemd1.manage-units`、仅白名单内的精确 unit 且仅允许 `start`/`stop`/`restart`，拒绝其他所有 unit 与系统动作。
+- 执行 `sudo ./uninstall-remoteops-agent.sh` 卸载时，如存在 `/etc/polkit-1/rules.d/49-remoteops-agent-services.rules` 会自动一并移除。
 
 ## 构建与验收
 

@@ -147,7 +147,7 @@ try {
   fixture = await fs.mkdtemp(path.join(os.tmpdir(), 'remoteops-gui-console-e2e-'));
   const agentExe = path.join(fixture, 'agent.exe');
   await fs.copyFile(options.agent, agentExe);
-  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(REMOTEOPS_|JLAI_)/i.test(key)));
+  const cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^REMOTEOPS_/i.test(key)));
   const token = randomBytes(32).toString('hex');
   const env = {
     ...cleanEnv, REMOTEOPS_AI_CONTROLLER_TOKEN: token,
