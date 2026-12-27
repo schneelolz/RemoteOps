@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <# .SYNOPSIS 仅验证自启0.3.8观察窗的原生最大化、还原与尺寸布局。 #>
 [CmdletBinding()]
 param([Parameter(Mandatory)][string]$Executable,[Parameter(Mandatory)][ValidatePattern('^[0-9a-fA-F]{64}$')][string]$ExpectedHash,[Parameter(Mandatory)][string]$OutputDirectory)
@@ -62,7 +62,7 @@ New-Item -ItemType Directory -Path $output|Out-Null
 $checks=[Collections.Generic.List[object]]::new();$frames=[Collections.Generic.List[object]]::new();$transitions=[Collections.Generic.List[object]]::new();$failure=$null;$step='startup';$lastSnapshot=$null;$app=$null;$observer=[IntPtr]::Zero;$applicationError=$null
 $start=[Diagnostics.ProcessStartInfo]::new($exe);$start.UseShellExecute=$false;$start.WorkingDirectory=$output;$start.RedirectStandardError=$true
 foreach($key in @('APPDATA','LOCALAPPDATA','TEMP','TMP')){$dir=Join-Path $output $key.ToLowerInvariant();New-Item -ItemType Directory -Path $dir|Out-Null;$start.Environment[$key]=$dir}
-foreach($key in @($start.Environment.Keys)){if($key -match '^(REMOTEOPS_|JLAI_)'){$null=$start.Environment.Remove($key)}}
+foreach($key in @($start.Environment.Keys)){if($key -match '^REMOTEOPS_'){$null=$start.Environment.Remove($key)}}
 function Assert-Own{
     Assert-NativeStyleDesktopUnlocked;$app.Refresh()
     if($app.HasExited -or $app.StartTime.ToUniversalTime().ToString('o') -cne $identity -or $app.SessionId -ne [Diagnostics.Process]::GetCurrentProcess().SessionId -or (Get-FileHash -LiteralPath $app.MainModule.FileName).Hash -ine $ExpectedHash){throw 'Own preview identity changed'}

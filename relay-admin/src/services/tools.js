@@ -378,8 +378,8 @@ function demoInsightsData() {
           last_used_at: ago(26),
         },
         {
-          tool_id: "fast-transfer",
-          version: "0.9.4",
+          tool_id: "agent-browser",
+          version: "0.41.2",
           start_count: 7,
           call_count: 9,
           validate_count: 0,

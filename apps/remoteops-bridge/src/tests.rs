@@ -1,7 +1,7 @@
 use super::*;
 fn description() -> HostServiceDescription {
     HostServiceDescription {
-        service_id: "grclient".into(),
+        service_id: "client".into(),
         service_version: "1".into(),
         instance_id: "test".into(),
         protocol_version: 1,
@@ -72,7 +72,7 @@ async fn reverse_concurrency_limit_rejects_without_replay() {
 }
 #[test]
 fn invalid_instance_and_service_visual_are_rejected() {
-    let mut input: Initialize = serde_json::from_value(json!({"protocolVersion":1,"role":"udserver","instanceId":"../bad","relay":"127.0.0.1:1","serverName":"localhost","allowedCapabilities":[]})).unwrap();
+    let mut input: Initialize = serde_json::from_value(json!({"protocolVersion":1,"role":"server","instanceId":"../bad","relay":"127.0.0.1:1","serverName":"localhost","allowedCapabilities":[]})).unwrap();
     assert!(configure(&input).is_err());
     input.instance_id = "safe".into();
     input.visual_enabled = true;
@@ -98,7 +98,7 @@ fn configure_applies_read_only_default_and_capability_limits() {
     let root = std::env::temp_dir().join(format!("remoteops-bridge-test-{}", std::process::id()));
     let mut input: Initialize = serde_json::from_value(json!({
         "protocolVersion": 1,
-        "role": "grclient",
+        "role": "client",
         "instanceId": "test",
         "relay": "127.0.0.1:7443",
         "serverName": "localhost",

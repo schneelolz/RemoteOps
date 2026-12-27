@@ -1,6 +1,6 @@
 {
   "protocolVersion": 1,
-  "role": "grclient",
+  "role": "client",
   "instanceId": "demo-client-01",
   "relay": "127.0.0.1:7443",
   "serverName": "localhost",

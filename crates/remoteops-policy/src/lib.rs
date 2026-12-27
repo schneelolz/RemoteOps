@@ -83,12 +83,14 @@ pub fn approval_operations_match(approved: &RemoteOperation, requested: &RemoteO
                 size: approved_size,
                 sha256: approved_sha256,
                 overwrite: approved_overwrite,
+                executable: approved_executable,
             },
             RemoteOperation::BeginUploadFile {
                 remote_path: requested_path,
                 size: requested_size,
                 sha256: requested_sha256,
                 overwrite: requested_overwrite,
+                executable: requested_executable,
                 ..
             },
         )
@@ -98,6 +100,7 @@ pub fn approval_operations_match(approved: &RemoteOperation, requested: &RemoteO
                 size: approved_size,
                 sha256: approved_sha256,
                 overwrite: approved_overwrite,
+                executable: approved_executable,
                 ..
             },
             RemoteOperation::UploadFile {
@@ -105,12 +108,14 @@ pub fn approval_operations_match(approved: &RemoteOperation, requested: &RemoteO
                 size: requested_size,
                 sha256: requested_sha256,
                 overwrite: requested_overwrite,
+                executable: requested_executable,
             },
         ) => {
             approved_path == requested_path
                 && approved_size == requested_size
                 && approved_sha256.eq_ignore_ascii_case(requested_sha256)
                 && approved_overwrite == requested_overwrite
+                && approved_executable == requested_executable
         }
         (
             RemoteOperation::DownloadFile {
@@ -331,9 +336,6 @@ impl DefaultPolicy {
             | RemoteOperation::VisualObserve { .. }
             | RemoteOperation::VisualWaitFor { .. }
             | RemoteOperation::VisualStop => RiskLevel::ReadOnly,
-            RemoteOperation::VisualInvoke { .. } | RemoteOperation::VisualTypeText { .. } => {
-                RiskLevel::Mutating
-            }
             RemoteOperation::VisualSendInput { .. }
             | RemoteOperation::StartResourceTool { .. }
             | RemoteOperation::CallResourceTool { .. }
@@ -385,7 +387,10 @@ impl DefaultPolicy {
                     RiskLevel::ReadOnly
                 }
             }
-            RemoteOperation::RunShellCommand { .. }
+            RemoteOperation::VisualInvoke { .. }
+            | RemoteOperation::VisualTypeText { .. }
+            | RemoteOperation::VisualFocusWindow { .. }
+            | RemoteOperation::RunShellCommand { .. }
             | RemoteOperation::DeleteFile { .. }
             | RemoteOperation::TcpExchange { .. }
             | RemoteOperation::TerminateProcess { .. }
@@ -527,8 +532,9 @@ fn is_structured_readonly_command(shell: Option<ShellKind>, command: &str) -> bo
         return false;
     };
     let posix_unsafe = shell == Some(ShellKind::System)
-        && if program == "grep" {
-            // `grep` 仅允许经过严格词法校验的单引号字面量模式，仍全局禁止其余元字符和通配符。
+        && if matches!(program, "grep" | "journalctl") {
+            // `grep` 模式与 `journalctl` 的 `--since`/`--until` 仅允许经过严格词法校验的单引号字面量，
+            // 仍全局禁止其余元字符和通配符。
             command.contains(['$', '"', '*', '?', '[', ']'])
         } else {
             command.contains(['$', '\'', '"', '*', '?', '[', ']'])
@@ -642,8 +648,207 @@ fn is_posix_readonly(program: &str, command: &str) -> bool {
             arguments.all(|argument| !argument.starts_with('-') && is_native_query_atom(argument))
         }
         "ip" => is_posix_ip_readonly(command),
+        "systemctl" => is_posix_systemctl_readonly(&mut arguments),
+        "journalctl" => is_posix_journalctl_readonly(command),
         _ => false,
     }
+}
+
+fn is_safe_systemd_unit(unit: &str) -> bool {
+    !unit.is_empty()
+        && unit.len() <= 128
+        && !unit.starts_with('-')
+        && !unit.contains("..")
+        && !unit.contains('/')
+        && unit.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'@' | b'.' | b'_' | b':' | b'-')
+        })
+}
+
+fn is_bounded_log_lines(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 3
+        && value.bytes().all(|byte| byte.is_ascii_digit())
+        && value
+            .parse::<u16>()
+            .is_ok_and(|count| (1..=200).contains(&count))
+}
+
+fn is_journalctl_priority(value: &str) -> bool {
+    matches!(
+        value,
+        "0" | "1"
+            | "2"
+            | "3"
+            | "4"
+            | "5"
+            | "6"
+            | "7"
+            | "emerg"
+            | "alert"
+            | "crit"
+            | "err"
+            | "warning"
+            | "notice"
+            | "info"
+            | "debug"
+    )
+}
+
+fn is_safe_journalctl_time(value: &str) -> bool {
+    if value.is_empty() || value.len() > 64 || value.trim().is_empty() {
+        return false;
+    }
+    if value.starts_with("--") {
+        return false;
+    }
+    // 仅允许形如 `-1h`/`-30min` 的相对时间负号前缀，拒绝把 `-f`/`-D` 等选项伪装成时间值。
+    if let Some(rest) = value.strip_prefix('-')
+        && !rest.as_bytes().first().is_some_and(u8::is_ascii_digit)
+    {
+        return false;
+    }
+    value.bytes().all(|byte| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b':' | b'.' | b'+' | b'_' | b' ')
+    })
+}
+
+fn is_posix_systemctl_readonly<'a>(arguments: &mut impl Iterator<Item = &'a str>) -> bool {
+    let mut expects_lines = false;
+    let mut seen_status = false;
+    let mut unit_count = 0usize;
+    for argument in arguments {
+        if expects_lines {
+            if !is_bounded_log_lines(argument) {
+                return false;
+            }
+            expects_lines = false;
+            continue;
+        }
+        if matches!(argument, "--no-pager" | "--full" | "--no-legend") {
+            continue;
+        }
+        if matches!(argument, "-n" | "--lines") {
+            expects_lines = true;
+            continue;
+        }
+        if let Some(lines) = argument.strip_prefix("--lines=") {
+            if !is_bounded_log_lines(lines) {
+                return false;
+            }
+            continue;
+        }
+        if argument.starts_with('-') {
+            return false;
+        }
+        if !seen_status {
+            if argument == "status" {
+                seen_status = true;
+                continue;
+            }
+            return false;
+        }
+        if unit_count == 0 && is_safe_systemd_unit(argument) {
+            unit_count = 1;
+            continue;
+        }
+        return false;
+    }
+    !expects_lines && seen_status && unit_count == 1
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum JournalctlExpect {
+    None,
+    Unit,
+    Lines,
+    Priority,
+    Time,
+}
+
+fn is_posix_journalctl_readonly(command: &str) -> bool {
+    let Some(tokens) = tokenize_posix_grep(command) else {
+        return false;
+    };
+    if !matches!(tokens.first(), Some(PosixGrepToken::Unquoted("journalctl"))) {
+        return false;
+    }
+    let mut expects = JournalctlExpect::None;
+    let mut unit_count = 0usize;
+    for token in &tokens[1..] {
+        if expects == JournalctlExpect::Time {
+            let value = match token {
+                PosixGrepToken::Unquoted(value) | PosixGrepToken::SingleQuoted(value) => value,
+            };
+            if !is_safe_journalctl_time(value) {
+                return false;
+            }
+            expects = JournalctlExpect::None;
+            continue;
+        }
+        let PosixGrepToken::Unquoted(argument) = token else {
+            return false;
+        };
+        match expects {
+            JournalctlExpect::Unit => {
+                if unit_count > 0 || !is_safe_systemd_unit(argument) {
+                    return false;
+                }
+                unit_count = 1;
+                expects = JournalctlExpect::None;
+                continue;
+            }
+            JournalctlExpect::Lines => {
+                if !is_bounded_log_lines(argument) {
+                    return false;
+                }
+                expects = JournalctlExpect::None;
+                continue;
+            }
+            JournalctlExpect::Priority => {
+                if !is_journalctl_priority(argument) {
+                    return false;
+                }
+                expects = JournalctlExpect::None;
+                continue;
+            }
+            JournalctlExpect::Time => unreachable!(),
+            JournalctlExpect::None => {}
+        }
+        if matches!(*argument, "-u" | "--unit") {
+            if unit_count > 0 {
+                return false;
+            }
+            expects = JournalctlExpect::Unit;
+        } else if let Some(unit) = argument.strip_prefix("--unit=") {
+            if unit_count > 0 || !is_safe_systemd_unit(unit) {
+                return false;
+            }
+            unit_count = 1;
+        } else if matches!(*argument, "--no-pager" | "--utc" | "-r" | "--reverse") {
+            // 无参只读显示选项。
+        } else if matches!(*argument, "-n" | "--lines") {
+            expects = JournalctlExpect::Lines;
+        } else if let Some(lines) = argument.strip_prefix("--lines=") {
+            if !is_bounded_log_lines(lines) {
+                return false;
+            }
+        } else if *argument == "-p" {
+            expects = JournalctlExpect::Priority;
+        } else if matches!(*argument, "--since" | "--until") {
+            expects = JournalctlExpect::Time;
+        } else if let Some(time_spec) = argument
+            .strip_prefix("--since=")
+            .or_else(|| argument.strip_prefix("--until="))
+        {
+            if !is_safe_journalctl_time(time_spec) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    expects == JournalctlExpect::None && unit_count == 1
 }
 
 fn is_short_flag_bundle(argument: &str, allowed: &[u8]) -> bool {
@@ -1232,6 +1437,7 @@ mod tests {
             shell,
             command: command.to_owned(),
             readonly: true,
+            timeout_secs: None,
         };
         assert_eq!(
             policy.classify(&operation) == RiskLevel::ReadOnly,
@@ -1256,6 +1462,7 @@ mod tests {
                 shell,
                 command: command.to_owned(),
                 readonly: false,
+                timeout_secs: None,
             };
             assert!(matches!(
                 policy.evaluate_with_mode(PermissionMode::ReadOnly, EventSource::Ai, &operation),
@@ -1619,6 +1826,7 @@ mod tests {
                 shell: ShellKind::PowerShell,
                 command: command.to_owned(),
                 readonly: true,
+                timeout_secs: None,
             };
             assert_eq!(
                 policy.classify(&operation),
@@ -1674,6 +1882,7 @@ mod tests {
                 shell,
                 command: command.to_owned(),
                 readonly: false,
+                timeout_secs: None,
             };
             assert_eq!(policy.classify(&operation), RiskLevel::High, "{command}");
             for source in [EventSource::Ai, EventSource::Human] {
@@ -1703,6 +1912,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Get-Process".to_owned(),
             readonly: true,
+            timeout_secs: None,
         };
 
         assert_eq!(
@@ -1718,6 +1928,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Remove-Item C:\\temp\\a.txt".to_owned(),
             readonly: true,
+            timeout_secs: None,
         };
 
         assert!(matches!(
@@ -1740,6 +1951,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: command.to_owned(),
                 readonly: true,
+                timeout_secs: None,
             };
             assert!(
                 matches!(
@@ -1775,6 +1987,7 @@ mod tests {
                 shell,
                 command: command.to_owned(),
                 readonly: true,
+                timeout_secs: None,
             };
             assert_eq!(
                 policy.evaluate(EventSource::Ai, &operation),
@@ -1798,6 +2011,7 @@ mod tests {
                     shell,
                     command: command.to_owned(),
                     readonly: true,
+                    timeout_secs: None,
                 };
                 assert_eq!(
                     policy.evaluate(EventSource::Ai, &operation),
@@ -1817,6 +2031,7 @@ mod tests {
                 shell,
                 command: command.to_owned(),
                 readonly: true,
+                timeout_secs: None,
             };
             for mode in [
                 PermissionMode::ReadOnly,
@@ -1852,6 +2067,7 @@ mod tests {
                 shell: ShellKind::Cmd,
                 command: command.to_owned(),
                 readonly: true,
+                timeout_secs: None,
             };
             assert!(
                 matches!(
@@ -1875,6 +2091,7 @@ mod tests {
                 shell,
                 command: command.to_owned(),
                 readonly: true,
+                timeout_secs: None,
             };
             assert!(matches!(
                 policy.evaluate(EventSource::Ai, &operation),
@@ -1898,6 +2115,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: command.to_owned(),
                 readonly: true,
+                timeout_secs: None,
             };
             assert!(
                 matches!(
@@ -1917,6 +2135,7 @@ mod tests {
             shell: ShellKind::PowerShell,
             command: "sc query C:\\temp\\unexpected.txt".to_owned(),
             readonly: true,
+            timeout_secs: None,
         };
 
         assert!(matches!(
@@ -1929,6 +2148,7 @@ mod tests {
             shell: ShellKind::PowerShell,
             command: "Get-Process".to_owned(),
             readonly: true,
+            timeout_secs: None,
         };
         assert!(matches!(
             policy.evaluate(EventSource::Ai, &stateful_read),
@@ -2056,6 +2276,7 @@ mod tests {
                 shell: ShellKind::System,
                 command: command.to_owned(),
                 readonly: true,
+                timeout_secs: None,
             };
             assert!(
                 matches!(
@@ -2219,6 +2440,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Restart-Computer".to_owned(),
             readonly: false,
+            timeout_secs: None,
         };
 
         assert!(matches!(
@@ -2237,6 +2459,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Set-Content -Path C:\\temp\\remoteops.txt -Value ok".to_owned(),
             readonly: false,
+            timeout_secs: None,
         };
 
         assert!(matches!(
@@ -2359,6 +2582,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Restart-Computer".to_owned(),
             readonly: false,
+            timeout_secs: None,
         };
         let record = approvals.create(session_id, operation.clone(), now, Duration::minutes(5));
 
@@ -2399,6 +2623,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Restart-Computer".to_owned(),
             readonly: false,
+            timeout_secs: None,
         };
         let record = approvals.create(session_id, operation.clone(), now, Duration::seconds(1));
         approvals
@@ -2436,6 +2661,7 @@ mod tests {
             size: 123,
             sha256: "a".repeat(64),
             overwrite: true,
+            executable: false,
         };
         let requested = RemoteOperation::BeginUploadFile {
             transfer_id: remoteops_domain::FileTransferId::new(),
@@ -2443,6 +2669,7 @@ mod tests {
             size: 123,
             sha256: "A".repeat(64),
             overwrite: true,
+            executable: false,
         };
 
         assert!(approval_operations_match(&approved, &requested));
@@ -2451,6 +2678,12 @@ mod tests {
             *size += 1;
         }
         assert!(!approval_operations_match(&approved, &different));
+
+        let mut different_exec = requested.clone();
+        if let RemoteOperation::BeginUploadFile { executable, .. } = &mut different_exec {
+            *executable = true;
+        }
+        assert!(!approval_operations_match(&approved, &different_exec));
     }
 
     #[test]
@@ -2463,6 +2696,7 @@ mod tests {
             size: 9,
             sha256: "a".repeat(64),
             overwrite: false,
+            executable: false,
         };
         let record = approvals.create(session_id, operation.clone(), now, Duration::seconds(1));
 
@@ -2545,6 +2779,7 @@ mod tests {
             size: 9,
             sha256: "a".repeat(64),
             overwrite: false,
+            executable: false,
         };
         let record = approvals.create(session_id, operation.clone(), now, Duration::minutes(5));
         approvals
@@ -2555,6 +2790,7 @@ mod tests {
             size: 9,
             sha256: "a".repeat(64),
             overwrite: false,
+            executable: false,
         };
 
         assert!(
@@ -2584,9 +2820,30 @@ mod tests {
         let observe = RemoteOperation::VisualObserve {
             include_screenshot: true,
             include_ui_tree: true,
+            display_id: None,
         };
         assert_eq!(
             policy.evaluate(EventSource::Ai, &observe),
+            PolicyDecision::Allow
+        );
+
+        let focus = RemoteOperation::VisualFocusWindow {
+            window_fingerprint: "a".repeat(64),
+        };
+        assert_eq!(policy.classify(&focus), RiskLevel::Mutating);
+        assert!(matches!(
+            policy.evaluate(EventSource::Ai, &focus),
+            PolicyDecision::RequireApproval {
+                risk: RiskLevel::Mutating,
+                ..
+            }
+        ));
+        assert!(matches!(
+            policy.evaluate_with_mode(PermissionMode::ReadOnly, EventSource::Ai, &focus),
+            PolicyDecision::Deny { .. }
+        ));
+        assert_eq!(
+            policy.evaluate_with_mode(PermissionMode::FullAccess, EventSource::Ai, &focus),
             PolicyDecision::Allow
         );
 
@@ -2648,6 +2905,108 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn posix_systemctl_status_allows_only_safe_single_unit_queries() {
+        for command in [
+            "systemctl status remoteops-agent.service",
+            "systemctl status nginx",
+            "systemctl status postgresql@16-main.service --no-pager --full --no-legend -n 50",
+            "systemctl --no-pager status app_v1:prod.service --lines 200",
+            "systemctl status remoteops-agent --lines=1",
+        ] {
+            assert_readonly_query(ShellKind::System, command, true);
+        }
+
+        let long_unit = format!("systemctl status {}", "a".repeat(129));
+        for command in [
+            "systemctl status",
+            "systemctl status a.service b.service",
+            "systemctl restart remoteops-agent.service",
+            "systemctl stop remoteops-agent.service",
+            "systemctl start remoteops-agent.service",
+            "systemctl edit remoteops-agent.service",
+            "systemctl cat remoteops-agent.service",
+            "systemctl status --host=root@10.0.0.1 nginx",
+            "systemctl -H root@10.0.0.1 status nginx",
+            "systemctl status --root=/mnt nginx",
+            "systemctl status --machine=box nginx",
+            "systemctl -M box status nginx",
+            "systemctl status -n 0 nginx",
+            "systemctl status -n 201 nginx",
+            "systemctl status --lines=0 nginx",
+            "systemctl status --lines=201 nginx",
+            "systemctl status -n nginx",
+            "systemctl status -bad-unit",
+            "systemctl status ../etc/passwd",
+            "systemctl status foo..bar",
+            "systemctl status a/b.service",
+            "systemctl status *.service",
+            "systemctl status nginx | head -n 5",
+            "systemctl status nginx; id",
+            "systemctl status $(whoami)",
+            "systemctl status 'nginx'",
+            long_unit.as_str(),
+        ] {
+            assert_readonly_query(ShellKind::System, command, false);
+        }
+    }
+
+    #[test]
+    fn posix_journalctl_allows_only_bounded_single_unit_queries() {
+        for command in [
+            "journalctl -u remoteops-agent.service",
+            "journalctl --unit remoteops-agent --no-pager --utc -r -n 50",
+            "journalctl --unit=postgresql@16-main.service --reverse --lines 200 -p err",
+            "journalctl -u nginx --lines=1 -p 3 --since 2026-12-27 --until 2026-12-28",
+            "journalctl -u nginx --since=2026-12-27T10:00:00Z --until=2026-12-27T12:00:00+08:00",
+            "journalctl -u nginx --since -1h --no-pager",
+            "journalctl -u nginx --since '1 hour ago' --until '2026-12-27 12:00:00' -p warning",
+            "journalctl -u nginx -p emerg",
+            "journalctl -u nginx -p debug",
+        ] {
+            assert_readonly_query(ShellKind::System, command, true);
+        }
+
+        for command in [
+            "journalctl",
+            "journalctl --no-pager -n 50",
+            "journalctl -u nginx -u sshd",
+            "journalctl -u nginx --unit=sshd",
+            "journalctl -u nginx -f",
+            "journalctl -u nginx --follow",
+            "journalctl -u nginx -D /var/log/journal",
+            "journalctl -u nginx --directory /var/log/journal",
+            "journalctl -u nginx --file /var/log/journal/a.journal",
+            "journalctl -u nginx --root /mnt",
+            "journalctl -u nginx --vacuum-time=1d",
+            "journalctl -u nginx --vacuum-size=10M",
+            "journalctl -u nginx --rotate",
+            "journalctl -u nginx --flush",
+            "journalctl -u nginx --sync",
+            "journalctl -u nginx --setup-keys",
+            "journalctl -u nginx --update-catalog",
+            "journalctl -u nginx -n 0",
+            "journalctl -u nginx -n 201",
+            "journalctl -u nginx --lines=201",
+            "journalctl -u nginx -p 8",
+            "journalctl -u nginx -p trace",
+            "journalctl -u -bad",
+            "journalctl -u ../etc/passwd",
+            "journalctl -u 'nginx'",
+            "journalctl -u nginx --since -f",
+            "journalctl -u nginx --since --follow",
+            "journalctl -u nginx --since '$(id)'",
+            "journalctl -u nginx --since '1h;id'",
+            "journalctl -u nginx --since '1h'extra",
+            "journalctl -u nginx --since \"1 hour ago\"",
+            "journalctl -u nginx | grep err",
+            "journalctl -u nginx > /tmp/out",
+            "journalctl -u nginx extra-arg",
+        ] {
+            assert_readonly_query(ShellKind::System, command, false);
         }
     }
 }

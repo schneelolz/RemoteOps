@@ -1376,6 +1376,7 @@ impl AiClient {
                     shell: readonly_command_shell(&command),
                     command: command.clone(),
                     readonly: true,
+                    timeout_secs: None,
                 },
                 None,
                 None,
@@ -1853,6 +1854,7 @@ async fn handle_live_command(
                 shell: ShellKind::WindowsPowerShell,
                 command,
                 readonly,
+                timeout_secs: None,
             };
             if readonly {
                 let result = client
@@ -2481,6 +2483,7 @@ fn send_demo_events(
         command: "Remove-Item -Path C:\\Users\\*\\AppData\\Local\\Temp\\* -Recurse -Force"
             .to_owned(),
         readonly: false,
+        timeout_secs: None,
     };
     let approval_id = ApprovalId::new();
     let cleanup_reason = translator.text("controller.demo.cleanup_reason");
@@ -2496,6 +2499,7 @@ fn send_demo_events(
                     shell: ShellKind::WindowsPowerShell,
                     command: translator.text("controller.demo.disk_prompt"),
                     readonly: true,
+                    timeout_secs: None,
                 },
             },
             occurred_at: Utc::now(),
@@ -2590,6 +2594,7 @@ async fn handle_demo_command(
                 shell: ShellKind::WindowsPowerShell,
                 command: command.clone(),
                 readonly,
+                timeout_secs: None,
             };
             let _ = event_tx.send(BackendEvent::RemoteEvent(RemoteEvent {
                 sequence: 10,

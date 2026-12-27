@@ -1389,6 +1389,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Get-ComputerInfo".to_owned(),
                 readonly: true,
+                timeout_secs: None,
             },
             approval_id: None,
             payload_base64: None,

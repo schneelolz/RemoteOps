@@ -483,7 +483,7 @@ public static class StyledFixtureProbe{
 
     fixture=await fs.mkdtemp(path.join(temp,'remoteops-styled-product-e2e-'));
 
-    const clean=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^(REMOTEOPS_|JLAI_)/i.test(k)));
+    const clean=Object.fromEntries(Object.entries(process.env).filter(([k])=>!/^REMOTEOPS_/i.test(k)));
 
     const privacy=await command(
       'pwsh.exe',

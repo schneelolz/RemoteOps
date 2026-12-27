@@ -4488,6 +4488,7 @@ impl Relay {
                 RemoteOperation::VisualInvoke { .. }
                     | RemoteOperation::VisualTypeText { .. }
                     | RemoteOperation::VisualSendInput { .. }
+                    | RemoteOperation::VisualFocusWindow { .. }
             )
         {
             send_request_error(
@@ -6682,6 +6683,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: command.to_owned(),
             readonly,
+            timeout_secs: None,
         }
     }
 
@@ -8938,13 +8940,15 @@ mod tests {
                 shell: ShellKind::System,
                 command: command.clone(),
                 readonly: !readonly,
+                timeout_secs: None,
             };
             assert_eq!(
                 relay.normalize_session_operation(&state, session, operation),
                 RemoteOperation::RunCommand {
                     shell,
                     command,
-                    readonly
+                    readonly,
+                    timeout_secs: None,
                 }
             );
         }

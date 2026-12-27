@@ -167,15 +167,13 @@ fn configure(input: &Initialize) -> anyhow::Result<(AgentConfig, AgentRuntimeOpt
     if input.protocol_version != VERSION {
         bail!("unsupported_local_protocol");
     }
-    if !matches!(input.role.as_str(), "grclient" | "udserver")
-        || !safe_component(&input.instance_id)
-    {
+    if !matches!(input.role.as_str(), "client" | "server") || !safe_component(&input.instance_id) {
         bail!("invalid_role_or_instance");
     }
     if input.relay.is_empty() || input.server_name.is_empty() {
         bail!("missing_relay_endpoint");
     }
-    if input.role == "udserver" && input.visual_enabled {
+    if input.role == "server" && input.visual_enabled {
         bail!("service_visual_not_supported");
     }
     if input
@@ -191,7 +189,7 @@ fn configure(input: &Initialize) -> anyhow::Result<(AgentConfig, AgentRuntimeOpt
         }
         root.clone()
     } else {
-        let key = if input.role == "udserver" {
+        let key = if input.role == "server" {
             "PROGRAMDATA"
         } else {
             "LOCALAPPDATA"

@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <#
 .SYNOPSIS
 在 C 盘临时隔离目录验收产品布局；不读取旧版配置、不连接真实 Relay。
@@ -52,7 +52,7 @@ function Start-IsolatedApp {
     foreach ($argument in $Arguments) { $start.ArgumentList.Add($argument) }
     $start.ArgumentList.Add('--report'); $start.ArgumentList.Add((Join-Path $directory 'application-report.json'))
     foreach ($name in @($start.Environment.Keys)) {
-        if ($name -match '^(REMOTEOPS|JLAI)_') { $start.Environment.Remove($name) | Out-Null }
+        if ($name -match '^REMOTEOPS_') { $start.Environment.Remove($name) | Out-Null }
     }
     foreach ($name in @('LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP')) {
         $path = Join-Path $directory $name.ToLowerInvariant()

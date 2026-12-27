@@ -26,11 +26,11 @@ use remoteops_application::{
 };
 use remoteops_audit::sha256_bytes;
 use remoteops_domain::{
-    AccessCode, ApprovalId, Capability, ControllerInstanceId, ControllerOwnerId, EventSource,
-    FileTransferId, PermissionMode, PowerAction, RemoteOperation, RequestId, SerialDataBits,
-    SerialExpectRule, SerialFlowControl, SerialLineEnding, SerialParity, SerialSettings,
-    SerialStopBits, SerialTerminalProfile, ServiceAction, SessionId, ShellId, ShellKind,
-    VisualTarget,
+    AccessCode, ApprovalId, Capability, ControllerInstanceId, ControllerOwnerId, EventPayload,
+    EventSource, FileTransferId, PermissionMode, PowerAction, RemoteOperation, RequestId,
+    SerialDataBits, SerialExpectRule, SerialFlowControl, SerialLineEnding, SerialParity,
+    SerialSettings, SerialStopBits, SerialTerminalProfile, ServiceAction, SessionId, ShellId,
+    ShellKind, VisualTarget,
 };
 use remoteops_protocol::{
     ControlBasis, ControlProof, ControlSource, ControlStateRequest, ControllerControlMode,
@@ -122,6 +122,13 @@ struct Args {
     /// Enables local-only MCP UI diagnostics when explicitly requested.
     #[arg(long, env = "REMOTEOPS_ENABLE_TEST_UI", default_value_t = false)]
     enable_test_ui: bool,
+    /// 当 MCP 客户端不支持标准 Elicitation 确认界面时，允许回退到本机安全弹窗（不收取密码、不缓存授权）。
+    #[arg(
+        long,
+        env = "REMOTEOPS_NATIVE_CONFIRM_FALLBACK",
+        default_value_t = false
+    )]
+    native_confirm_fallback: bool,
     /// 启动时配对，格式 CODE 或 CODE=别名；环境变量用分号分隔。
     #[arg(
         long = "pair",
@@ -149,6 +156,9 @@ struct McpFileConfig {
     reconnect_seconds: Option<u64>,
     /// Human 与 AI Controller 共同使用的稳定 Owner ID；不是凭据。
     owner_id: Option<ControllerOwnerId>,
+    /// 当 MCP 客户端不支持 Elicitation 时，是否允许启用本机操作确认弹窗兜底。
+    #[serde(default)]
+    native_confirm_fallback: Option<bool>,
 }
 
 #[derive(Debug)]
@@ -164,6 +174,7 @@ struct ResolvedArgs {
     permission_mode: PermissionMode,
     command_mode: CommandMode,
     enable_test_ui: bool,
+    native_confirm_fallback: bool,
     pairs: Vec<PairSpec>,
     reconnect_seconds: u64,
 }
@@ -279,6 +290,8 @@ impl Args {
             permission_mode: self.command_mode.into(),
             command_mode: self.command_mode,
             enable_test_ui: self.enable_test_ui,
+            native_confirm_fallback: self.native_confirm_fallback
+                || file_config.native_confirm_fallback.unwrap_or(false),
             pairs: self.pairs,
             reconnect_seconds,
         })
@@ -372,11 +385,13 @@ struct RemoteOpsMcp {
     transfer_root: Arc<PathBuf>,
     command_mode: CommandMode,
     enable_test_ui: bool,
+    native_confirm_fallback: bool,
     control_sync_failed: Arc<Mutex<BTreeSet<SessionId>>>,
 
     ssh_credential_cache: Arc<Mutex<BTreeMap<SshCredentialCacheKey, CachedSshCredential>>>,
     credential_prompt_lock: Arc<Mutex<()>>,
     credential_prompt: Arc<dyn CredentialPrompt>,
+    native_confirm_prompt: Arc<dyn NativeConfirmPrompt>,
     resource_tasks: Arc<Mutex<BTreeMap<RequestId, browser_tools::ResourceTask>>>,
     tcp_forwards: Arc<tcp_forward::Manager>,
 }
@@ -384,6 +399,8 @@ struct RemoteOpsMcp {
 const SSH_CREDENTIAL_CACHE_TIMEOUT: Duration = Duration::from_mins(10);
 const CREDENTIAL_PROMPT_TIMEOUT: Duration = Duration::from_mins(5);
 const ELICITATION_TIMEOUT: Duration = Duration::from_mins(2);
+const VISUAL_PROBE_PENDING_MAX_RETRIES: usize = 30;
+const VISUAL_PROBE_PENDING_POLL_INTERVAL: Duration = Duration::from_millis(500);
 const FILE_CHUNK_BYTES: usize = 1024 * 1024;
 const LARGE_TRANSFER_CONFIRM_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TRANSFER_BYTES: u64 = 16 * 1024 * 1024 * 1024;
@@ -673,25 +690,73 @@ struct HostQueryInput {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct VisualObserveInput {
+    /// Immutable `session_id` returned by `list_connections`.
     session_id: String,
+    /// Whether to capture a screenshot (default: `true`). When `true`, returns a standard MCP `image/png` block and strips raw Base64 from JSON while exposing `details.screenshot_delivered_as_image`, `screenshot_bytes`, `screenshot_sha256`, and `screenshot_scale_percent`.
     include_screenshot: Option<bool>,
+    /// Whether to include the UI Automation control tree of the foreground window (default: `true`).
     include_ui_tree: Option<bool>,
+    /// Optional target display identifier from `displays[].display_id` (e.g. `\\.\DISPLAY1` or `\\.\DISPLAY2`). Defaults to the primary display.
+    display_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 struct VisualWaitInput {
+    /// Immutable `session_id` returned by `list_connections`.
     session_id: String,
+    /// Wait condition JSON string supporting 4 `kind` variants:
+    /// 1) Window: `{"kind":"window","title":"Notepad","process_name":"notepad","exists":true,"case_sensitive":false}` (at least one of `fingerprint`/`title`/`process_name`);
+    /// 2) Text: `{"kind":"text","text":"Done","contains":true,"case_sensitive":false}`;
+    /// 3) UIA control: `{"kind":"control","automation_id":"ok","name":"OK","control_type":"button","exists":true}` (at least one of `target_fingerprint`/`automation_id`/`name`/`control_type`);
+    /// 4) Screenshot hash: `{"kind":"hash","sha256":"<64-char hex SHA-256>"}`.
     condition: String,
+    /// Maximum wait duration in milliseconds (default: 30000, max: 120000, must be > 0).
     timeout_millis: Option<u64>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct VisualActionInput {
+struct VisualInvokeInput {
+    /// Immutable `session_id` returned by `list_connections`.
     session_id: String,
+    /// UIA control target JSON string (`VisualTarget::Control`), e.g. `{"kind":"control","window_fingerprint":"<active_window_fingerprint from observe_window>","automation_id":"ok_btn","name":"OK","control_type":"ControlType.Button","target_fingerprint":"<target_fingerprint from ui_tree>"}`. At least one of `automation_id` or `name` is required.
     target: String,
+    /// Semantic control action (default: `invoke`). Supports 10 actions: `invoke`, `click`, `submit`, `press_enter`, `toggle`, `select`, `expand`, `collapse`, `scroll_up`, `scroll_down`. `click`/`invoke` automatically falls back to `TogglePattern`/`SelectionItemPattern`/`ExpandCollapsePattern` when `InvokePattern` is unsupported.
     action: Option<String>,
-    text: Option<String>,
-    input: Option<String>,
+    /// Independent Human Controller approval ID (used only in external approval mode).
+    approval_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct VisualTypeTextInput {
+    /// Immutable `session_id` returned by `list_connections`.
+    session_id: String,
+    /// UIA text control target JSON string (`VisualTarget::Control`), e.g. `{"kind":"control","window_fingerprint":"<foreground window fingerprint>","automation_id":"search_box","name":"Search","control_type":"ControlType.Edit","target_fingerprint":"<control fingerprint>"}`.
+    target: String,
+    /// Text to enter. Prefers UIA `ValuePattern.SetValue`; falls back to Win32 Unicode `SendInput` for focusable non-password controls without `ValuePattern` (e.g. browsers, Electron, terminals; clipboard untouched; control characters rejected). Password fields (`IsPassword=true`) are strictly blocked.
+    text: String,
+    /// Independent Human Controller approval ID (used only in external approval mode).
+    approval_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct VisualSendInputInput {
+    /// Immutable `session_id` returned by `list_connections`.
+    session_id: String,
+    /// Coordinate target JSON string (`VisualTarget::Coordinate`), e.g. `{"kind":"coordinate","window_fingerprint":"<foreground window fingerprint>","display_id":"\\\\.\\DISPLAY1","x":100,"y":200,"screenshot_scale_percent":100,"end_x":null,"end_y":null}`. Provide `end_x` and `end_y` for `drag`/`drag_left`.
+    target: String,
+    /// Mouse, keyboard, or controlled text input command. Mouse: `move`/`click`/`left_click`/`double_click`/`right_click`/`middle_click`/`wheel_up`/`wheel_down`/`drag`/`drag_left`/`drag_to:x,y`. Keyboard: `key:<name>` (e.g. `key:ENTER`, `key:TAB`, `key:SHIFT+TAB`, `key:ESC`, `key:PGUP`, `key:PGDN`, `key:INSERT`, `key:WIN`, `key:F1`..`key:F12`, `key:CTRL+S/F/N/T/P/R/H/O/C/V/A/Z`, `key:CTRL+ENTER`, `key:SHIFT+ENTER`, `key:CTRL+SHIFT+S/Z/T`, `key:ALT+LEFT/RIGHT/F4/TAB`). Controlled text: `text:<content>` (max 4096 chars, no control chars, password fields blocked, sent via Win32 Unicode `SendInput`).
+    input: String,
+    /// Independent Human Controller approval ID (used only in external approval mode).
+    approval_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+struct VisualFocusWindowInput {
+    /// Immutable `session_id` returned by `list_connections`.
+    session_id: String,
+    /// 64-char SHA-256 fingerprint of the top-level window to restore and bring to foreground (from `observe_window`'s `windows[].fingerprint`).
+    window_fingerprint: String,
+    /// Independent Human Controller approval ID (used only in external approval mode).
     approval_id: Option<String>,
 }
 
@@ -729,6 +794,9 @@ struct RunCommandInput {
     shell: Option<McpShell>,
     /// 经独立人工审批的精确命令。
     command: String,
+    /// 单次命令执行超时（秒），默认 120 秒，范围 `1..=600` 秒，可用于远端编译或长耗时测试。
+    #[serde(default)]
+    timeout_secs: Option<u64>,
     /// 由独立人工 Controller 批准的一次性审批标识。
     approval_id: Option<String>,
 }
@@ -1136,6 +1204,21 @@ trait CredentialPrompt: Send + Sync {
 
 struct ProcessCredentialPrompt;
 
+struct NativeConfirmRequest<'a> {
+    title: &'a str,
+    message: &'a str,
+    digest_sha256: &'a str,
+    language: &'a str,
+    full_session: bool,
+}
+
+#[async_trait]
+trait NativeConfirmPrompt: Send + Sync {
+    async fn confirm(&self, request: NativeConfirmRequest<'_>) -> Result<bool, String>;
+}
+
+struct ProcessNativeConfirmPrompt;
+
 #[derive(Deserialize)]
 struct PromptWireResponse {
     action: String,
@@ -1152,6 +1235,9 @@ struct UploadInput {
     remote_path: String,
     /// 是否覆盖现有文件。
     overwrite: bool,
+    /// 向 Linux/Unix 推送二进制或脚本时传 `true` 自动赋予可执行位，无需手动 `chmod +x`；Windows 忽略，缺省 `false`。
+    #[serde(default)]
+    executable: Option<bool>,
     /// 由独立人工 Controller 批准的一次性审批标识。
     approval_id: Option<String>,
 }
@@ -1204,6 +1290,9 @@ enum ApprovalActionInput {
         shell: Option<McpShell>,
         /// 需要审批的精确命令。
         command: String,
+        /// 单次命令执行超时（秒），默认 120 秒，范围 `1..=600` 秒，可用于远端编译或长耗时测试。
+        #[serde(default)]
+        timeout_secs: Option<u64>,
     },
     /// 申请打开可写或只读串口。
     OpenSerial {
@@ -1230,6 +1319,9 @@ enum ApprovalActionInput {
         remote_path: String,
         /// 是否覆盖现有文件。
         overwrite: bool,
+        /// 向 Linux/Unix 推送二进制或脚本时传 `true` 自动赋予可执行位，无需手动 `chmod +x`；Windows 忽略，缺省 `false`。
+        #[serde(default)]
+        executable: Option<bool>,
     },
     /// 申请下载文件并覆盖控制端受控目录中的现有文件。
     DownloadFile {
@@ -1416,6 +1508,8 @@ struct ConnectionOutput {
     /// 确实支持 SSH 主机密钥管理命令的远端 Agent 程序；不猜测旧组件入口。
     ssh_trust_cli: Option<String>,
     capabilities: Vec<String>,
+    /// 图形能力状态：`ready`（交互桌面就绪）、`initializing`（后台探针初始化中，可稍候重试 `observe_window`）或 `unavailable`（无交互桌面或被策略禁用）。
+    visual_status: String,
     /// 当前目标专用上下文；旧组件缺少字段时明确显示未知。
     #[schemars(schema_with = "tool_center_output::any_json_schema")]
     target_context: serde_json::Value,
@@ -1453,6 +1547,64 @@ struct ActionOutput {
     sha256: Option<String>,
     #[schemars(schema_with = "tool_center_output::any_json_schema")]
     details: Option<serde_json::Value>,
+}
+
+/// `observe_window` 专用结果包装：保留 `ActionOutput` 结构化 JSON 与单文本块契约，
+/// 当存在非空 `details.screenshot_base64` 时提取为标准 MCP `image/png` 图片块，
+/// 并从文本 JSON 与 `structuredContent` 中剥离原始 Base64，仅保留元信息以避免上下文膨胀。
+struct VisualObserveResult(ActionOutput);
+
+impl rmcp::handler::server::tool::IntoCallToolResult for VisualObserveResult {
+    fn into_call_tool_result(self) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+        let mut value = serde_json::to_value(&self.0).map_err(|error| {
+            rmcp::ErrorData::internal_error(
+                format!("Failed to serialize visual observation output: {error}"),
+                None,
+            )
+        })?;
+        let screenshot_base64 = value
+            .get_mut("details")
+            .and_then(serde_json::Value::as_object_mut)
+            .and_then(|details| {
+                let image = details
+                    .remove("screenshot_base64")
+                    .and_then(|raw| raw.as_str().map(str::to_owned))
+                    .filter(|encoded| !encoded.is_empty())?;
+                details.insert(
+                    "screenshot_delivered_as_image".to_owned(),
+                    serde_json::Value::Bool(true),
+                );
+                if let Ok(bytes) = BASE64.decode(&image) {
+                    details.insert(
+                        "screenshot_bytes".to_owned(),
+                        serde_json::Value::from(bytes.len()),
+                    );
+                    details.insert(
+                        "screenshot_sha256".to_owned(),
+                        serde_json::Value::String(sha256_bytes(&bytes)),
+                    );
+                } else if let Some(sha) = self.0.sha256.as_ref() {
+                    details.insert(
+                        "screenshot_sha256".to_owned(),
+                        serde_json::Value::String(sha.clone()),
+                    );
+                }
+                if !details.contains_key("screenshot_scale_percent") {
+                    details.insert(
+                        "screenshot_scale_percent".to_owned(),
+                        serde_json::Value::from(100_u32),
+                    );
+                }
+                Some(image)
+            });
+        let mut result = rmcp::model::CallToolResult::structured(value);
+        if let Some(image) = screenshot_base64 {
+            result
+                .content
+                .push(rmcp::model::ContentBlock::image(image, "image/png"));
+        }
+        Ok(result.into())
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -1534,6 +1686,56 @@ impl CredentialPrompt for ProcessCredentialPrompt {
                 }))
             }
             _ => Err("SSH 密码安全输入窗口返回了未知操作".to_owned()),
+        }
+    }
+}
+
+#[async_trait]
+impl NativeConfirmPrompt for ProcessNativeConfirmPrompt {
+    async fn confirm(&self, request: NativeConfirmRequest<'_>) -> Result<bool, String> {
+        let executable = credential_prompt_executable()?;
+        let mut command = Command::new(executable);
+        command
+            .arg("--purpose")
+            .arg("confirm")
+            .arg("--confirm-title")
+            .arg(request.title)
+            .arg("--confirm-message")
+            .arg(request.message)
+            .arg("--command-sha256")
+            .arg(request.digest_sha256)
+            .arg("--language")
+            .arg(request.language);
+        if request.full_session {
+            command.arg("--full-session");
+        }
+        let output = timeout(
+            ELICITATION_TIMEOUT,
+            command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .output(),
+        )
+        .await
+        .map_err(|_| "本机操作确认窗口等待超时".to_owned())?
+        .map_err(|error| format!("无法启动本机操作确认窗口：{error}"))?;
+        if !output.status.success() {
+            return Err(format!(
+                "本机操作确认窗口失败：{}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        if output.stdout.len() > 2048 {
+            return Err("本机操作确认窗口返回数据过大".to_owned());
+        }
+        let wire: PromptWireResponse = serde_json::from_slice(&output.stdout)
+            .map_err(|error| format!("本机操作确认结果格式无效：{error}"))?;
+        match wire.action.as_str() {
+            "allow" => Ok(true),
+            "cancel" => Ok(false),
+            _ => Err("本机操作确认窗口返回了未知操作".to_owned()),
         }
     }
 }
@@ -1637,6 +1839,7 @@ impl RemoteOpsMcp {
         transfer_root: PathBuf,
         command_mode: CommandMode,
         enable_test_ui: bool,
+        native_confirm_fallback: bool,
     ) -> Self {
         if command_mode == CommandMode::FullAccess {
             tracing::warn!(
@@ -1650,11 +1853,13 @@ impl RemoteOpsMcp {
             transfer_root: Arc::new(transfer_root),
             command_mode,
             enable_test_ui,
+            native_confirm_fallback,
             control_sync_failed: Arc::new(Mutex::new(BTreeSet::new())),
 
             ssh_credential_cache: Arc::new(Mutex::new(BTreeMap::new())),
             credential_prompt_lock: Arc::new(Mutex::new(())),
             credential_prompt: Arc::new(ProcessCredentialPrompt),
+            native_confirm_prompt: Arc::new(ProcessNativeConfirmPrompt),
             resource_tasks: Arc::default(),
             tcp_forwards,
         };
@@ -1694,7 +1899,7 @@ impl RemoteOpsMcp {
 
     #[tool(
         name = "describe_host_capabilities",
-        description = "查询当前会话绑定的 GRClient/UDServer 宿主身份、实例和只读业务能力。",
+        description = "Query host business provider identity, instances, and read-only capabilities bound to the current session.",
         annotations(
             read_only_hint = true,
             destructive_hint = false,
@@ -1838,11 +2043,7 @@ impl RemoteOpsMcp {
     }
 
     fn mcp_release_info(&self) -> Option<(String, &'static str)> {
-        let product = if option_env!("REMOTEOPS_PRODUCT_RELAY").is_some() {
-            "jlai-mcp"
-        } else {
-            "remoteops-mcp"
-        };
+        let product = option_env!("REMOTEOPS_PRODUCT_ID").unwrap_or("remoteops-mcp");
         self.client
             .published_version(product, env!("CARGO_PKG_VERSION"))
     }
@@ -2137,16 +2338,18 @@ impl RemoteOpsMcp {
     async fn elicit_confirmation(
         &self,
         context: &RequestContext<RoleServer>,
+        session_id: SessionId,
         message: &str,
         title: &'static str,
     ) -> Result<bool, String> {
-        self.confirm_permission(context, message, title, false)
+        self.confirm_permission(context, session_id, message, title, false)
             .await
     }
 
     async fn confirm_permission(
         &self,
         context: &RequestContext<RoleServer>,
+        session_id: SessionId,
         message: &str,
         title: &'static str,
         full_session: bool,
@@ -2167,7 +2370,7 @@ impl RemoteOpsMcp {
             )
             .build()
             .map_err(str::to_owned)?;
-        let response = context
+        match context
             .peer
             .create_elicitation_with_timeout(
                 ElicitRequestParams::FormElicitationParams {
@@ -2178,17 +2381,32 @@ impl RemoteOpsMcp {
                 Some(ELICITATION_TIMEOUT),
             )
             .await
-            .map_err(|error| elicitation_unavailable_error(&error.to_string()))?;
-        Ok(elicitation_confirmed(
-            &response.action,
-            response.content.as_ref(),
-            full_session,
-        ))
+        {
+            Ok(response) => Ok(elicitation_confirmed(
+                &response.action,
+                response.content.as_ref(),
+                full_session,
+            )),
+            Err(error) => {
+                resolve_elicitation_fallback(
+                    self.native_confirm_fallback,
+                    &self.credential_prompt_lock,
+                    self.native_confirm_prompt.as_ref(),
+                    &error.to_string(),
+                    title,
+                    message,
+                    full_session,
+                    wait_for_confirmation_abort(&self.client, session_id, context),
+                )
+                .await
+            }
+        }
     }
 
     async fn confirm_large_transfer(
         &self,
         context: &RequestContext<RoleServer>,
+        session_id: SessionId,
         size: u64,
         direction: &str,
     ) -> Result<(), String> {
@@ -2198,6 +2416,7 @@ impl RemoteOpsMcp {
         let confirmed = self
             .elicit_confirmation(
                 context,
+                session_id,
                 &format!(
                     "RemoteOps 将{direction} {size} 字节（超过 1 GiB）的文件。确认后才会开始读取、计算哈希或传输。是否继续？"
                 ),
@@ -2231,7 +2450,8 @@ impl RemoteOpsMcp {
         let authorization = self
             .authorize_mutation(context, session_id, "文件上传", approval_id)
             .await?;
-        self.confirm_large_transfer(context, size, "上传").await?;
+        self.confirm_large_transfer(context, session_id, size, "上传")
+            .await?;
         Ok(authorization)
     }
 
@@ -2324,6 +2544,7 @@ impl RemoteOpsMcp {
         let confirmed = self
             .elicit_confirmation(
                 context,
+                session_id,
                 &format!("RemoteOps 将在当前 Agent 上执行：{action}。是否允许本次操作？"),
                 "允许本次操作",
             )
@@ -2551,7 +2772,7 @@ impl RemoteOpsMcp {
                 .ok_or("配对已结束")?;
             let message = format!("是否允许本次连接对 {} 完全控制？", connection.hostname);
             if !self
-                .confirm_permission(&context, &message, "授权本次连接", true)
+                .confirm_permission(&context, session_id, &message, "授权本次连接", true)
                 .await?
             {
                 return Err("未授权本次连接完全控制".into());
@@ -2618,6 +2839,7 @@ impl RemoteOpsMcp {
             output.agent_transfer_root = None;
             output.ssh_trust_cli = None;
             "stale".clone_into(&mut output.agent_transfer_root_status);
+            "unavailable".clone_into(&mut output.visual_status);
         }
         output.transfer_root = self.transfer_root.display().to_string();
         output.local_transfer_root.clone_from(&output.transfer_root);
@@ -2747,7 +2969,7 @@ impl RemoteOpsMcp {
         let shell = self
             .resolve_shell(session_id, None, Some(input.shell))
             .await?;
-        let operation = command_operation(shell, input.command, true);
+        let operation = command_operation(shell, input.command, true, None);
         let result = self
             .client
             .execute(
@@ -2781,6 +3003,7 @@ impl RemoteOpsMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<Json<ActionOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
+        let timeout_secs = validate_command_timeout_secs(input.timeout_secs)?;
         let shell = self
             .resolve_shell(session_id, input.shell_id.as_deref(), input.shell)
             .await?;
@@ -2795,7 +3018,7 @@ impl RemoteOpsMcp {
         let result = self
             .execute_raw(
                 session_id,
-                command_operation(shell, input.command, false),
+                command_operation(shell, input.command, false, timeout_secs),
                 authorization,
                 None,
             )
@@ -2817,9 +3040,9 @@ impl RemoteOpsMcp {
     /// 获取交互式 Windows 桌面的 UIA 状态和可选截图。
     #[tool(
         name = "desktop_capabilities",
-        description = "查询现场 Windows 交互式桌面是否可用，以及窗口/UIA/截图/输入能力。",
+        description = "Query whether an interactive Windows desktop is available on the target session, along with window enumeration, window focus (window_focus), UI Automation (ui_automation), screenshot, coordinate mouse/keyboard input (synthetic_input), and controlled Unicode text input (unicode_text_input) capabilities.",
         annotations(
-            title = "查询图形能力",
+            title = "Inspect Desktop Capabilities",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -2832,82 +3055,13 @@ impl RemoteOpsMcp {
     ) -> Result<Json<ActionOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
         let mut output = self
-            .observe_with_refreshed_context(session_id, true, true)
+            .observe_with_refreshed_context(session_id, true, true, None)
             .await?;
         if output.0.status != "completed" {
             return Ok(output);
         }
-        if let Some(mut observation) = output.0.details.take() {
-            let uia_available = visual_uia_available(&observation);
-            let interactive_desktop = observation
-                .get("state")
-                .is_some_and(|value| value == "ready");
-            let windows_available = observation
-                .get("windows")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|windows| !windows.is_empty());
-            let displays_available = observation
-                .get("displays")
-                .and_then(serde_json::Value::as_array)
-                .is_some_and(|displays| !displays.is_empty());
-            let provider_initialized = interactive_desktop && displays_available;
-            let screenshot_available = observation
-                .get("screenshot_base64")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|image| !image.is_empty());
-            // 能力探测验证截图，但不把像素内容塞进能力列表响应。
-            if let Some(details) = observation.as_object_mut() {
-                details.remove("screenshot_base64");
-            }
-            let foreground_available = observation
-                .get("active_window_fingerprint")
-                .is_some_and(|value| value.as_str().is_some_and(|text| !text.is_empty()));
-            let mut unavailable_reasons = Vec::new();
-            if !interactive_desktop {
-                unavailable_reasons.push("interactive_desktop_unavailable");
-            }
-            if !windows_available {
-                unavailable_reasons.push("window_enumeration_unavailable");
-            }
-            if !foreground_available {
-                unavailable_reasons.push("foreground_window_unavailable");
-            }
-            if !uia_available {
-                unavailable_reasons.push("ui_automation_unavailable");
-            }
-            if !screenshot_available {
-                unavailable_reasons.push("screenshot_unavailable");
-                if let Some(error) = observation
-                    .get("ui_tree")
-                    .and_then(|tree| tree.get("screenshot_error"))
-                    .and_then(serde_json::Value::as_str)
-                {
-                    unavailable_reasons.push(error);
-                }
-            }
-            output.0.details = Some(serde_json::json!({
-                "provider_instance_id": observation.get("provider_instance_id"),
-                "state": observation.get("state"),
-                "interactive_desktop": interactive_desktop,
-                "initialized": provider_initialized,
-                "capabilities": {
-                    "visual": provider_initialized,
-                    "screenshot": provider_initialized && screenshot_available,
-                    // 窗口枚举是独立的只读能力；锁屏时可能仍能列出窗口，但不能把它升级为 UIA 或输入能力。
-                    "window_enumeration": windows_available,
-                    "ui_automation": interactive_desktop && windows_available && foreground_available && uia_available,
-                    "control_invoke": interactive_desktop && windows_available && foreground_available && uia_available,
-                    "text_input": interactive_desktop && windows_available && foreground_available && uia_available,
-                    "synthetic_input": interactive_desktop && windows_available && foreground_available && !uia_available
-                },
-                "unavailable_reasons": unavailable_reasons,
-                "provider": {
-                    "instance_id": observation.get("provider_instance_id"),
-                    "state": observation.get("state"),
-                    "uia_reason": observation.get("ui_tree").and_then(|tree| tree.get("reason"))
-                },
-                "observation": observation
-            }));
+        if let Some(observation) = output.0.details.take() {
+            output.0.details = Some(build_desktop_capabilities_details(observation));
         }
         Ok(output)
     }
@@ -2915,9 +3069,10 @@ impl RemoteOpsMcp {
     /// 观察交互式桌面窗口、UIA 树和按需截图。
     #[tool(
         name = "observe_window",
-        description = "观察精确 session_id 上的 Windows 窗口和 UI Automation 状态；按需返回截图。",
+        description = "Observe top-level windows, display layout, foreground UI Automation control tree, and an optional screenshot on an interactive Windows desktop session. When include_screenshot is true, returns a standard MCP image/png block alongside structured JSON metadata (raw Base64 omitted from JSON); supports multi-monitor capture via display_id.",
+        output_schema = rmcp::handler::server::tool::schema_for_output::<ActionOutput>(),
         annotations(
-            title = "观察 Windows 界面",
+            title = "Observe Windows Desktop",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -2927,11 +3082,48 @@ impl RemoteOpsMcp {
     async fn observe_window(
         &self,
         Parameters(input): Parameters<VisualObserveInput>,
+    ) -> Result<VisualObserveResult, String> {
+        let Json(output) = self
+            .observe_with_refreshed_context(
+                parse_session_id(&input.session_id)?,
+                input.include_screenshot.unwrap_or(true),
+                input.include_ui_tree.unwrap_or(true),
+                input.display_id,
+            )
+            .await?;
+        Ok(VisualObserveResult(output))
+    }
+
+    /// 按已观察到的窗口指纹将指定顶级窗口前置激活。
+    #[tool(
+        name = "focus_window",
+        description = "Restore and bring a specific top-level window to the foreground using a window fingerprint returned by observe_window, preparing for observe_window, invoke_control, type_text, or send_input. Restricted to visible windows in the active interactive session; requires confirmation by default.",
+        annotations(
+            title = "Focus Top-Level Window",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        )
+    )]
+    async fn focus_window(
+        &self,
+        Parameters(input): Parameters<VisualFocusWindowInput>,
+        context: RequestContext<RoleServer>,
     ) -> Result<Json<ActionOutput>, String> {
-        self.observe_with_refreshed_context(
-            parse_session_id(&input.session_id)?,
-            input.include_screenshot.unwrap_or(true),
-            input.include_ui_tree.unwrap_or(true),
+        let session_id = parse_session_id(&input.session_id)?;
+        let window_fingerprint = input.window_fingerprint.trim().to_owned();
+        if window_fingerprint.is_empty() {
+            return Err("window_fingerprint 不能为空".to_owned());
+        }
+        let authorization = self
+            .authorize_mutation(&context, session_id, "前置激活目标窗口", input.approval_id)
+            .await?;
+        self.execute_authorized(
+            session_id,
+            RemoteOperation::VisualFocusWindow { window_fingerprint },
+            authorization,
+            None,
         )
         .await
     }
@@ -2939,9 +3131,9 @@ impl RemoteOpsMcp {
     /// 等待窗口、文本或 UI 状态变化。
     #[tool(
         name = "wait_for_visual_state",
-        description = "等待现场 Windows 桌面满足指定条件，避免 AI 盲目重复截图。",
+        description = "Wait until the interactive Windows desktop matches a window, text, UIA control, or screenshot SHA-256 hash condition without blind screenshot polling.",
         annotations(
-            title = "等待界面状态",
+            title = "Wait for Visual State",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -2969,9 +3161,9 @@ impl RemoteOpsMcp {
     /// 通过 UIA 语义控件调用低风险动作。
     #[tool(
         name = "invoke_control",
-        description = "按 UIA 控件目标调用按钮、菜单、选择或切换动作；AI 默认需要当前用户逐项确认。target 必须是 VisualTarget JSON。",
+        description = "Invoke a semantic UI Automation action on a verified Windows control (invoke, click, submit, press_enter, toggle, select, expand, collapse, scroll_up, scroll_down). Requires per-action confirmation by default; target must be a VisualTarget Control JSON string.",
         annotations(
-            title = "操作 Windows 控件",
+            title = "Invoke Windows Control",
             read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = false,
@@ -2980,7 +3172,7 @@ impl RemoteOpsMcp {
     )]
     async fn invoke_control(
         &self,
-        Parameters(input): Parameters<VisualActionInput>,
+        Parameters(input): Parameters<VisualInvokeInput>,
         context: RequestContext<RoleServer>,
     ) -> Result<Json<ActionOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
@@ -3006,9 +3198,9 @@ impl RemoteOpsMcp {
     /// 向已验证的 UIA 文本控件输入文字。
     #[tool(
         name = "type_text",
-        description = "向已验证的 Windows 文本控件输入文字；密码和敏感凭据不能使用此工具。",
+        description = "Type text into a verified Windows control. Prefers UIA ValuePattern and falls back to Win32 Unicode SendInput on focusable non-password controls (such as browsers, Electron apps, or terminals). Password fields (IsPassword=true) and sensitive credentials are strictly blocked.",
         annotations(
-            title = "输入 Windows 文本",
+            title = "Type Text into Control",
             read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = false,
@@ -3017,30 +3209,32 @@ impl RemoteOpsMcp {
     )]
     async fn type_text(
         &self,
-        Parameters(input): Parameters<VisualActionInput>,
+        Parameters(input): Parameters<VisualTypeTextInput>,
         context: RequestContext<RoleServer>,
     ) -> Result<Json<ActionOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
         let target = parse_visual_target(&input.target)?;
-        let text = input.text.ok_or_else(|| "type_text 缺少 text".to_owned())?;
         let authorization = self
             .authorize_mutation(&context, session_id, "图形文本输入", input.approval_id)
             .await?;
         self.execute_authorized(
             session_id,
-            RemoteOperation::VisualTypeText { target, text },
+            RemoteOperation::VisualTypeText {
+                target,
+                text: input.text,
+            },
             authorization,
             None,
         )
         .await
     }
 
-    /// UIA 不可用时执行经审批的坐标或键鼠输入回退。
+    /// 在当前前台窗口执行坐标鼠标操作、键盘快捷键或受控 Unicode 文本输入。
     #[tool(
         name = "send_input",
-        description = "在 UIA 不可用时执行坐标或键鼠输入回退；要求交互式桌面和当前前台窗口。",
+        description = "Send coordinate mouse actions, keyboard shortcuts (key:<name>), or controlled Unicode text input (text:<content>) to the active foreground window on an interactive Windows desktop. Can be used directly even when UIA is available for custom-drawn UIs, context menus, shortcuts, or canvas workflows.",
         annotations(
-            title = "发送 Windows 输入",
+            title = "Send Desktop Input",
             read_only_hint = false,
             destructive_hint = true,
             idempotent_hint = false,
@@ -3049,15 +3243,12 @@ impl RemoteOpsMcp {
     )]
     async fn send_input(
         &self,
-        Parameters(input): Parameters<VisualActionInput>,
+        Parameters(input): Parameters<VisualSendInputInput>,
         context: RequestContext<RoleServer>,
     ) -> Result<Json<ActionOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
         let target = parse_visual_target(&input.target)?;
-        let input_json = input
-            .input
-            .ok_or_else(|| "send_input 缺少 input".to_owned())?;
-        let input_json = encode_visual_drag_input(&target, &input_json);
+        let input_json = encode_visual_drag_input(&target, &input.input);
         let authorization = self
             .authorize_mutation(&context, session_id, "图形键鼠输入", input.approval_id)
             .await?;
@@ -3076,9 +3267,9 @@ impl RemoteOpsMcp {
     /// 停止图形 Provider 会话。
     #[tool(
         name = "stop_visual_session",
-        description = "停止现场 Windows 图形 Provider，撤销当前图形输入租约。",
+        description = "Stop the remote Windows visual provider and revoke the current visual input lease.",
         annotations(
-            title = "停止图形会话",
+            title = "Stop Visual Session",
             read_only_hint = true,
             destructive_hint = false,
             idempotent_hint = true,
@@ -3941,6 +4132,7 @@ impl RemoteOpsMcp {
                     size,
                     sha256: hash.clone(),
                     overwrite: input.overwrite,
+                    executable: input.executable.unwrap_or(false),
                 },
                 authorization.approval_id,
                 None,
@@ -4035,7 +4227,8 @@ impl RemoteOpsMcp {
         if size > MAX_TRANSFER_BYTES {
             return Err(format!("下载文件超过 {MAX_TRANSFER_BYTES} 字节限制"));
         }
-        self.confirm_large_transfer(&context, size, "下载").await?;
+        self.confirm_large_transfer(&context, session_id, size, "下载")
+            .await?;
         let local_path =
             resolve_transfer_destination(&self.transfer_root, &relative_path.to_string_lossy())
                 .await?;
@@ -4258,12 +4451,14 @@ impl RemoteOpsMcp {
         result.map(|result| Json(action_output(session_id, result)))
     }
 
-    /// 显式只读观察前后刷新同一目标，避免恢复后的能力继续停留在旧缓存。
+    /// 显式只读观察前后刷新同一目标，避免恢复后的能力继续停留在旧缓存；
+    /// 冷启动阶段若 Agent 后台探针仍处于 `visual_probe_pending`，自动短轮询等待其收敛。
     async fn observe_with_refreshed_context(
         &self,
         session_id: SessionId,
         include_screenshot: bool,
         include_ui_tree: bool,
+        display_id: Option<String>,
     ) -> Result<Json<ActionOutput>, String> {
         let connection = self
             .client
@@ -4279,9 +4474,22 @@ impl RemoteOpsMcp {
             )));
         }
         // 只依赖本次精确会话的事实，刷新失败不能沿用缓存中的可用状态。
-        let fresh_context = self.client.refresh_target_context(session_id).await.ok();
+        let mut fresh_context = self.client.refresh_target_context(session_id).await.ok();
+        for _ in 0..VISUAL_PROBE_PENDING_MAX_RETRIES {
+            if !is_visual_probe_pending(fresh_context.as_ref()) {
+                break;
+            }
+            tokio::time::sleep(VISUAL_PROBE_PENDING_POLL_INTERVAL).await;
+            fresh_context = self.client.refresh_target_context(session_id).await.ok();
+        }
         if let Err(reason) = desktop_probe_context(fresh_context.as_ref()) {
             return Ok(Json(visual_unavailable_output(session_id, reason)));
+        }
+        if is_visual_probe_pending(fresh_context.as_ref()) {
+            return Ok(Json(visual_unavailable_output(
+                session_id,
+                "visual_probe_pending",
+            )));
         }
         let output = self
             .execute_simple(
@@ -4289,6 +4497,7 @@ impl RemoteOpsMcp {
                 RemoteOperation::VisualObserve {
                     include_screenshot,
                     include_ui_tree,
+                    display_id,
                 },
                 None,
                 None,
@@ -4818,6 +5027,7 @@ impl RemoteOpsMcp {
             }
             _ => unreachable!("资源高风险路径仅用于启动与调用"),
         };
+        let wait_budget = remoteops_application::operation_wait_budget(&operation);
         let pending = self
             .client
             .start_execute_with_control(
@@ -4839,7 +5049,7 @@ impl RemoteOpsMcp {
             }
         };
         let request_id = pending.request_id;
-        match pending.wait().await {
+        match pending.wait_for(wait_budget).await {
             Ok(result) => Ok(Json(resource_response_output(session_id, result, record))),
             Err(error) => Ok(Json(resource_transport_output(
                 session_id,
@@ -4948,12 +5158,14 @@ impl RemoteOpsMcp {
                 shell_id,
                 shell,
                 command,
+                timeout_secs,
             } => {
                 ensure_approval_command_mode(self.command_mode)?;
+                let timeout_secs = validate_command_timeout_secs(timeout_secs)?;
                 let shell = self
                     .resolve_shell(session_id, shell_id.as_deref(), shell)
                     .await?;
-                Ok(command_operation(shell, command, false))
+                Ok(command_operation(shell, command, false, timeout_secs))
             }
             ApprovalActionInput::OpenSerial {
                 port_name,
@@ -4972,6 +5184,7 @@ impl RemoteOpsMcp {
                 local_path,
                 remote_path,
                 overwrite,
+                executable,
             } => {
                 let local_path =
                     resolve_existing_transfer_file(&self.transfer_root, &local_path).await?;
@@ -4982,7 +5195,7 @@ impl RemoteOpsMcp {
                 if size > MAX_TRANSFER_BYTES {
                     return Err(format!("上传文件超过 {MAX_TRANSFER_BYTES} 字节限制"));
                 }
-                self.confirm_large_transfer(context, size, "为上传审批预检")
+                self.confirm_large_transfer(context, session_id, size, "为上传审批预检")
                     .await?;
                 let sha256 = sha256_local_file(&local_path).await?;
                 Ok(RemoteOperation::UploadFile {
@@ -4990,6 +5203,7 @@ impl RemoteOpsMcp {
                     size,
                     sha256,
                     overwrite,
+                    executable: executable.unwrap_or(false),
                 })
             }
             ApprovalActionInput::DownloadFile {
@@ -5149,18 +5363,35 @@ enum ResolvedShell {
     OneShot(ShellKind),
 }
 
-fn command_operation(shell: ResolvedShell, command: String, readonly: bool) -> RemoteOperation {
+fn validate_command_timeout_secs(timeout_secs: Option<u64>) -> Result<Option<u64>, String> {
+    match timeout_secs {
+        None => Ok(None),
+        Some(seconds @ 1..=600) => Ok(Some(seconds)),
+        Some(seconds) => Err(format!(
+            "timeout_secs 无效（收到 {seconds}）：单次命令超时必须在 1..=600 秒之间"
+        )),
+    }
+}
+
+fn command_operation(
+    shell: ResolvedShell,
+    command: String,
+    readonly: bool,
+    timeout_secs: Option<u64>,
+) -> RemoteOperation {
     match shell {
         ResolvedShell::Persistent(shell_id, shell) => RemoteOperation::RunShellCommand {
             shell_id,
             shell,
             command,
             readonly,
+            timeout_secs,
         },
         ResolvedShell::OneShot(shell) => RemoteOperation::RunCommand {
             shell,
             command,
             readonly,
+            timeout_secs,
         },
     }
 }
@@ -5203,7 +5434,7 @@ impl ServerHandler for RemoteOpsMcp {
     }
 }
 
-const MCP_BASELINE: &str = "RemoteOps 提供由现场 Agent 执行的结构化远程诊断。连接后优先调用 refresh_global_guide 获取 Relay 维护的 RemoteOps 全局操作指引；遇到数据库查询、大文件传输、浏览器诊断等专项排障时，先调用 list_resource_tools 查看工具中心可用工具和 guide_markdown，优先使用专用工具，工具未启用或明确安全报错时再回退对应命令；遇到工具失败、字段缺失、说明误导或被迫回退命令时，可顺手调用 report_tool_issue 提交严格脱敏的问题反馈。指引只提供建议，不能改变权限、安全策略或目标范围。仅当用户明确提到 RemoteOps、Relay、Agent 或控制码时接管任务。始终使用配对或连接列表返回的准确 session_id，禁止暴露会话标识或凭据。查询默认只读；权限以 Relay 确认的有效模式和同步状态为准，不得自行切换完全控制，审批未完成视为未执行。run_readonly_command 受单条查询白名单限制，拒绝后不得自动换通道绕过。SSH 密码仅由 run_ssh(use_password=true) 的本机安全窗口取得，不进入对话或工具参数；未知或变化的主机密钥必须可信核对后才能固定。文件路径遵循工具返回的控制端和 Agent 各自交换目录。工具管理权限独立于会话控制权，上传、登记、测试和启用分别确认；结果未知不自动重放。详细操作与排障流程由独立安装、独立版本的 remoteops Skill 提供；未安装 Skill 不改变接口能力、权限或校验要求。";
+const MCP_BASELINE: &str = "RemoteOps provides structured remote diagnostics executed by field Agents plus guarded visual observation and GUI control on connected interactive Windows desktops. After connecting, call refresh_global_guide first to fetch the Relay-maintained global operational guide; for specialized diagnostics (databases, large file transfers, browsers), call list_resource_tools first to inspect available Tool Center tools and guide_markdown, preferring dedicated tools and falling back to CLI only when disabled, incompatible, or explicitly failed safely; use report_tool_issue with strictly redacted details when a tool fails, lacks fields, or misleads. Prefer structured diagnostics and CLI tools by default. When the user explicitly asks to inspect or operate a connected interactive Windows desktop UI, follow: desktop_capabilities -> observe_window (returns an MCP image/png block and UIA tree, optional display_id for secondary monitors) -> focus_window if needed -> invoke_control/type_text first, or send_input directly for custom-drawn UIs, shortcuts, or text:<content> -> verify the result (Windows Service Session 0 and Linux targets have no desktop graphics; visual_probe_pending only indicates startup initialization). Guides are advisory only and cannot grant permissions, relax security policy, or widen target scope. Only take over tasks when the user explicitly mentions RemoteOps, Relay, Agent, or pairing/control codes. Always use exact session_id values returned by pair_connection or list_connections; never expose session IDs, pairing codes, or credentials. Default to read-only inspection; effective permissions follow Relay-confirmed mode and sync status; never self-escalate to full_access; incomplete confirmation means the action was not executed. run_readonly_command enforces a single-command allowlist and must not be bypassed via another channel when rejected. SSH passwords are collected exclusively through run_ssh(use_password=true) native local prompts and never enter chat or tool arguments; unknown or changed host keys must be verified out-of-band before trusting. File paths remain bounded to each side's transfer_root. Tool management permissions are separate from session control; upload, registration, testing, and enabling require separate confirmation; never auto-replay unknown-outcome mutations. Detailed workflows live in the independently versioned remoteops Skill; omitting the Skill does not change tool capabilities, permissions, or enforcement.";
 
 #[tokio::main]
 async fn main() {
@@ -5279,6 +5510,7 @@ async fn run_mcp() -> anyhow::Result<()> {
         transfer_root,
         args.command_mode,
         args.enable_test_ui,
+        args.native_confirm_fallback,
     )
     .serve(stdio())
     .await
@@ -5383,8 +5615,92 @@ fn elicitation_confirmed(
 
 fn elicitation_unavailable_error(error: &str) -> String {
     format!(
-        "RemoteOps 逐项确认未完成：当前 MCP 客户端未提供可用的确认结果（可能不支持或未显示确认界面），本次操作未执行。请停止并向用户说明原因；不得将用户对具体操作的授权解释为完全控制授权，也不得自动切换控制模式。只有用户明确要求启用完全控制时，才可另行请求该模式。底层错误：{error}"
+        "RemoteOps 逐项确认未完成：当前 MCP 客户端未提供可用的确认结果（可能不支持或未显示确认界面），本次操作未执行。请停止并向用户说明原因；不得将用户对具体操作的授权解释为完全控制授权，也不得自动切换控制模式。合法处理路径：1）如需在不支持 Elicitation 的客户端上继续逐项确认，可在启动 MCP 时开启 --native-confirm-fallback（或设置环境变量 REMOTEOPS_NATIVE_CONFIRM_FALLBACK=1）启用本机安全确认弹窗；2）只有用户明确要求启用完全控制时，才可另行请求该模式（set_control_mode）。底层错误：{error}"
     )
+}
+
+async fn wait_for_confirmation_abort(
+    client: &RelayClient,
+    session_id: SessionId,
+    context: &RequestContext<RoleServer>,
+) -> &'static str {
+    let mut events = client.subscribe_events();
+    let mut poll = tokio::time::interval(Duration::from_millis(250));
+    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = context.ct.cancelled() => return "MCP 请求已取消",
+            received = events.recv() => match received {
+                Ok(event) if event.session_id == session_id => match event.payload {
+                    EventPayload::OperationCancelled => return "目标会话收到紧急停止或取消信号",
+                    EventPayload::SessionDisconnected | EventPayload::SessionClosed => {
+                        return "目标会话已断开或关闭";
+                    }
+                    _ => {}
+                },
+                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return "Relay 事件通道已关闭",
+            },
+            _ = poll.tick() => {
+                if !client.is_connected() {
+                    return "Relay 连接已断开";
+                }
+                if !client
+                    .list_connections()
+                    .await
+                    .iter()
+                    .any(|connection| connection.session_id == session_id)
+                {
+                    return "目标会话已下线";
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_elicitation_fallback<F>(
+    enabled: bool,
+    prompt_lock: &Mutex<()>,
+    prompt: &dyn NativeConfirmPrompt,
+    elicitation_error: &str,
+    title: &str,
+    message: &str,
+    full_session: bool,
+    abort: F,
+) -> Result<bool, String>
+where
+    F: std::future::Future<Output = &'static str>,
+{
+    if !enabled {
+        return Err(elicitation_unavailable_error(elicitation_error));
+    }
+    tokio::pin!(abort);
+    let _prompt_guard = tokio::select! {
+        guard = prompt_lock.lock() => guard,
+        reason = &mut abort => {
+            return Err(format!("本机操作确认已中止（{reason}），操作未执行"));
+        }
+    };
+    let digest = sha256_bytes(message.as_bytes());
+    let language = remoteops_i18n::Language::detect().code();
+    let confirm_future = prompt.confirm(NativeConfirmRequest {
+        title,
+        message,
+        digest_sha256: &digest,
+        language,
+        full_session,
+    });
+    tokio::select! {
+        result = confirm_future => result.map_err(|native_error| {
+            elicitation_unavailable_error(&format!(
+                "{elicitation_error}；本机确认弹窗回退失败：{native_error}"
+            ))
+        }),
+        reason = &mut abort => {
+            Err(format!("本机操作确认已中止（{reason}），操作未执行"))
+        }
+    }
 }
 
 fn large_transfer_requires_confirmation(size: u64) -> bool {
@@ -5653,6 +5969,102 @@ fn visual_uia_available(observation: &serde_json::Value) -> bool {
         == Some(true)
 }
 
+fn build_desktop_capabilities_details(mut observation: serde_json::Value) -> serde_json::Value {
+    let uia_available = visual_uia_available(&observation);
+    let interactive_desktop = observation
+        .get("state")
+        .is_some_and(|value| value == "ready");
+    let windows_available = observation
+        .get("windows")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|windows| !windows.is_empty());
+    let displays_available = observation
+        .get("displays")
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|displays| !displays.is_empty());
+    let provider_initialized = interactive_desktop && displays_available;
+    let screenshot_available = observation
+        .get("screenshot_base64")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|image| !image.is_empty());
+    // 能力探测验证截图，但不把像素内容塞进能力列表响应。
+    if let Some(details) = observation.as_object_mut() {
+        details.remove("screenshot_base64");
+    }
+    let foreground_available = observation
+        .get("active_window_fingerprint")
+        .is_some_and(|value| value.as_str().is_some_and(|text| !text.is_empty()));
+    let mut unavailable_reasons = Vec::new();
+    if !interactive_desktop {
+        unavailable_reasons.push("interactive_desktop_unavailable");
+    }
+    if !windows_available {
+        unavailable_reasons.push("window_enumeration_unavailable");
+    }
+    if !foreground_available {
+        unavailable_reasons.push("foreground_window_unavailable");
+    }
+    if !uia_available {
+        unavailable_reasons.push("ui_automation_unavailable");
+    }
+    if !screenshot_available {
+        unavailable_reasons.push("screenshot_unavailable");
+        if let Some(error) = observation
+            .get("ui_tree")
+            .and_then(|tree| tree.get("screenshot_error"))
+            .and_then(serde_json::Value::as_str)
+        {
+            unavailable_reasons.push(error);
+        }
+    }
+    serde_json::json!({
+        "provider_instance_id": observation.get("provider_instance_id"),
+        "state": observation.get("state"),
+        "interactive_desktop": interactive_desktop,
+        "initialized": provider_initialized,
+        "capabilities": {
+            "visual": provider_initialized,
+            "screenshot": provider_initialized && screenshot_available,
+            // 窗口枚举是独立的只读能力；锁屏时可能仍能列出窗口，但不能把它升级为 UIA 或输入能力。
+            "window_enumeration": windows_available,
+            "window_focus": interactive_desktop && windows_available,
+            "ui_automation": interactive_desktop && windows_available && foreground_available && uia_available,
+            "control_invoke": interactive_desktop && windows_available && foreground_available && uia_available,
+            "text_input": interactive_desktop && windows_available && foreground_available && uia_available,
+            "synthetic_input": interactive_desktop && windows_available && foreground_available,
+            "unicode_text_input": interactive_desktop && windows_available && foreground_available
+        },
+        "unavailable_reasons": unavailable_reasons,
+        "provider": {
+            "instance_id": observation.get("provider_instance_id"),
+            "state": observation.get("state"),
+            "uia_reason": observation.get("ui_tree").and_then(|tree| tree.get("reason"))
+        },
+        "observation": observation
+    })
+}
+
+fn is_visual_probe_pending(context: Option<&remoteops_domain::TargetContext>) -> bool {
+    context.and_then(remoteops_domain::TargetContext::visual_disabled_reason)
+        == Some("visual_probe_pending")
+}
+
+fn compute_visual_status(
+    reported: bool,
+    context: Option<&remoteops_domain::TargetContext>,
+) -> &'static str {
+    if !reported {
+        return "unavailable";
+    }
+    if context.is_some_and(remoteops_domain::TargetContext::visual_allowed) {
+        "ready"
+    } else if is_visual_probe_pending(context) {
+        "initializing"
+    } else {
+        "unavailable"
+    }
+}
+
 /// 只有新协议且显式报告可识别上下文的目标才支持新查询操作。
 fn supports_target_context(connection: &remoteops_domain::ConnectionDescriptor) -> bool {
     connection.environment.protocol_version >= 18
@@ -5750,6 +6162,8 @@ fn connection_output(connection: remoteops_domain::ConnectionDescriptor) -> Conn
         target_context_status: if reported { "reported" } else { "unknown" }.to_owned(),
         guidance_is_advisory: true,
         mcp_update_notice: None,
+        visual_status: compute_visual_status(reported, connection.target_context.as_ref())
+            .to_owned(),
         capabilities: connection
             .capabilities
             .iter()
@@ -5976,18 +6390,24 @@ fn ssh_trust_guidance(executable: Option<&str>, host: &str, port: u16) -> serde_
 
 /// 硬禁或未知目标的图形能力结果，不发送探测请求也不返回像素。
 fn visual_unavailable_output(session_id: SessionId, reason: &str) -> ActionOutput {
+    let initializing = reason == "visual_probe_pending";
     ActionOutput {
         status: "unavailable".to_owned(),
         session_id: session_id.to_string(),
         request_id: None,
         exit_code: None,
-        summary: "当前目标未提供可用的交互式图形能力".to_owned(),
+        summary: if initializing {
+            "目标交互桌面图形探针正在初始化中（visual_probe_pending），请稍候重试 observe_window 或 desktop_capabilities"
+        } else {
+            "当前目标未提供可用的交互式图形能力"
+        }
+        .to_owned(),
         approval_id: None,
         sha256: None,
         details: Some(
-            serde_json::json!({"code":reason,"state":"unavailable","initialized":false,
-            "capabilities":{"visual":false,"screenshot":false,"window_enumeration":false,"ui_automation":false,
-                "control_invoke":false,"text_input":false,"synthetic_input":false},
+            serde_json::json!({"code":reason,"state":if initializing {"initializing"} else {"unavailable"},"initialized":false,
+            "capabilities":{"visual":false,"screenshot":false,"window_enumeration":false,"window_focus":false,"ui_automation":false,
+                "control_invoke":false,"text_input":false,"synthetic_input":false,"unicode_text_input":false},
             "unavailable_reasons":[reason],"observation":null}),
         ),
     }
@@ -6838,8 +7258,291 @@ mod tests {
             owner_id: None,
             command_mode: CommandMode::Approval,
             enable_test_ui: false,
+            native_confirm_fallback: false,
             pairs: Vec::new(),
         }
+    }
+
+    struct FakeNativeConfirmPrompt {
+        result: Mutex<Result<bool, String>>,
+    }
+
+    #[async_trait]
+    impl NativeConfirmPrompt for FakeNativeConfirmPrompt {
+        async fn confirm(&self, _request: NativeConfirmRequest<'_>) -> Result<bool, String> {
+            self.result.lock().await.clone()
+        }
+    }
+
+    #[test]
+    fn desktop_capabilities_reports_synthetic_input_even_when_uia_is_available() {
+        let details = build_desktop_capabilities_details(serde_json::json!({
+            "provider_instance_id": "windows-powershell-desktop",
+            "state": "ready",
+            "displays": [{"display_id": "\\\\.\\DISPLAY1"}],
+            "windows": [{"window_id": "0x1", "fingerprint": "win-1"}],
+            "active_window_fingerprint": "win-1",
+            "ui_tree": {"available": true, "children": []},
+            "screenshot_base64": "iVBORw0KGgo="
+        }));
+        assert_eq!(details["capabilities"]["ui_automation"], true);
+        assert_eq!(details["capabilities"]["synthetic_input"], true);
+        assert_eq!(details["capabilities"]["window_focus"], true);
+        assert_eq!(details["capabilities"]["unicode_text_input"], true);
+        assert_eq!(details["capabilities"]["screenshot"], true);
+        assert!(details["observation"].get("screenshot_base64").is_none());
+    }
+
+    #[test]
+    fn visual_observe_result_emits_single_json_text_block_and_optional_image_block() {
+        use rmcp::handler::server::tool::IntoCallToolResult;
+
+        let with_image = ActionOutput {
+            status: "completed".into(),
+            session_id: "session-1".into(),
+            request_id: Some("req-1".into()),
+            exit_code: Some(0),
+            summary: "图形观察已完成".into(),
+            approval_id: None,
+            sha256: None,
+            details: Some(serde_json::json!({
+                "state": "ready",
+                "screenshot_base64": "iVBORw0KGgo=",
+                "screenshot_scale_percent": 75
+            })),
+        };
+        let decoded = BASE64.decode("iVBORw0KGgo=").unwrap();
+        let expected_sha = sha256_bytes(&decoded);
+        let rmcp::model::CallToolResponse::Complete(result) = VisualObserveResult(with_image)
+            .into_call_tool_result()
+            .unwrap()
+        else {
+            panic!("observe_window 应返回 Complete 结果");
+        };
+        let structured = result
+            .structured_content
+            .as_ref()
+            .expect("observe_window 应返回 structuredContent");
+        assert!(
+            structured["details"].get("screenshot_base64").is_none(),
+            "structuredContent 不得重复携带 screenshot_base64"
+        );
+        assert_eq!(structured["details"]["screenshot_delivered_as_image"], true);
+        assert_eq!(structured["details"]["screenshot_bytes"], decoded.len());
+        assert_eq!(structured["details"]["screenshot_sha256"], expected_sha);
+        assert_eq!(structured["details"]["screenshot_scale_percent"], 75);
+
+        let texts: Vec<_> = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_text())
+            .collect();
+        assert_eq!(texts.len(), 1);
+        assert!(!texts[0].text.contains("iVBORw0KGgo="));
+        assert_eq!(
+            &serde_json::from_str::<serde_json::Value>(&texts[0].text).unwrap(),
+            structured
+        );
+        let images: Vec<_> = result
+            .content
+            .iter()
+            .filter_map(|block| block.as_image())
+            .collect();
+        assert_eq!(images.len(), 1);
+        assert_eq!(images[0].mime_type, "image/png");
+        assert_eq!(images[0].data, "iVBORw0KGgo=");
+
+        let without_image = ActionOutput {
+            status: "completed".into(),
+            session_id: "session-1".into(),
+            request_id: None,
+            exit_code: Some(0),
+            summary: "无截图".into(),
+            approval_id: None,
+            sha256: None,
+            details: Some(serde_json::json!({"state": "ready"})),
+        };
+        let rmcp::model::CallToolResponse::Complete(no_img_result) =
+            VisualObserveResult(without_image)
+                .into_call_tool_result()
+                .unwrap()
+        else {
+            panic!("observe_window 应返回 Complete 结果");
+        };
+        assert_eq!(no_img_result.content.len(), 1);
+        assert!(no_img_result.content[0].as_text().is_some());
+    }
+
+    #[test]
+    fn connection_output_distinguishes_initializing_ready_and_unavailable_visual_status() {
+        let mut conn = graphics_test_connection("cold-start-gui");
+        let mut context = graphics_test_context();
+        context.capabilities[0].status = remoteops_domain::CapabilityAvailability::Unavailable;
+        context.capabilities[0].reasons = vec!["visual_probe_pending".into()];
+        conn.target_context = Some(context.clone());
+        let pending = connection_output(conn.clone());
+        assert_eq!(pending.visual_status, "initializing");
+
+        context.capabilities[0].status = remoteops_domain::CapabilityAvailability::Available;
+        context.capabilities[0].reasons.clear();
+        conn.target_context = Some(context);
+        let ready = connection_output(conn.clone());
+        assert_eq!(ready.visual_status, "ready");
+
+        conn.target_context = None;
+        let legacy = connection_output(conn);
+        assert_eq!(legacy.visual_status, "unavailable");
+
+        let pending_output =
+            visual_unavailable_output(remoteops_domain::SessionId::new(), "visual_probe_pending");
+        assert_eq!(pending_output.details.unwrap()["state"], "initializing");
+        assert!(pending_output.summary.contains("visual_probe_pending"));
+    }
+
+    #[test]
+    fn visual_tool_schemas_are_split_and_include_focus_window() {
+        let tools = configured_tool_router(false).list_all();
+        let find = |name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("工具目录应包含 {name}"))
+        };
+        let observe = find("observe_window");
+        assert!(
+            observe.input_schema["properties"]
+                .get("display_id")
+                .is_some()
+        );
+        assert_eq!(
+            observe.output_schema.as_ref().unwrap()["type"],
+            serde_json::json!("object")
+        );
+
+        let focus = find("focus_window");
+        assert!(
+            focus.input_schema["properties"]
+                .get("window_fingerprint")
+                .is_some()
+        );
+        let focus_ann = focus.annotations.as_ref().unwrap();
+        assert_eq!(focus_ann.read_only_hint, Some(false));
+        assert_eq!(focus_ann.destructive_hint, Some(false));
+        assert_eq!(focus_ann.idempotent_hint, Some(true));
+        assert_eq!(focus_ann.open_world_hint, Some(true));
+
+        let invoke = find("invoke_control");
+        assert!(invoke.input_schema["properties"].get("text").is_none());
+        assert!(invoke.input_schema["properties"].get("input").is_none());
+
+        let type_text = find("type_text");
+        assert!(type_text.input_schema["properties"].get("text").is_some());
+        assert!(type_text.input_schema["properties"].get("action").is_none());
+        assert!(type_text.input_schema["properties"].get("input").is_none());
+
+        let send_input = find("send_input");
+        assert!(send_input.input_schema["properties"].get("input").is_some());
+        assert!(send_input.input_schema["properties"].get("text").is_none());
+        assert!(
+            send_input.input_schema["properties"]
+                .get("action")
+                .is_none()
+        );
+        assert!(
+            !send_input
+                .description
+                .as_deref()
+                .unwrap_or_default()
+                .contains("仅在 UIA 不可用时")
+        );
+    }
+
+    #[tokio::test]
+    async fn native_confirm_fallback_respects_opt_in_flag_and_dialog_decision() {
+        let lock = Mutex::new(());
+        let allow = FakeNativeConfirmPrompt {
+            result: Mutex::new(Ok(true)),
+        };
+        let denied = resolve_elicitation_fallback(
+            false,
+            &lock,
+            &allow,
+            "client_not_supported",
+            "允许本次操作",
+            "测试操作",
+            false,
+            std::future::pending(),
+        )
+        .await
+        .expect_err("默认关闭兜底时必须返回不可用错误");
+        assert!(denied.contains("操作未执行"));
+        assert!(denied.contains("--native-confirm-fallback"));
+
+        let allowed = resolve_elicitation_fallback(
+            true,
+            &lock,
+            &allow,
+            "client_not_supported",
+            "允许本次操作",
+            "测试操作",
+            false,
+            std::future::pending(),
+        )
+        .await
+        .expect("开启兜底且用户点击允许时应通过");
+        assert!(allowed);
+
+        let cancel = FakeNativeConfirmPrompt {
+            result: Mutex::new(Ok(false)),
+        };
+        let cancelled = resolve_elicitation_fallback(
+            true,
+            &lock,
+            &cancel,
+            "client_not_supported",
+            "允许本次操作",
+            "测试操作",
+            false,
+            std::future::pending(),
+        )
+        .await
+        .expect("用户点击取消应返回 Ok(false)");
+        assert!(!cancelled);
+    }
+
+    #[tokio::test]
+    async fn native_confirm_fallback_aborts_immediately_on_emergency_stop_or_disconnect() {
+        struct BlockingNativeConfirmPrompt;
+
+        #[async_trait]
+        impl NativeConfirmPrompt for BlockingNativeConfirmPrompt {
+            async fn confirm(&self, _request: NativeConfirmRequest<'_>) -> Result<bool, String> {
+                std::future::pending::<Result<bool, String>>().await
+            }
+        }
+
+        let lock = Mutex::new(());
+        let blocking = BlockingNativeConfirmPrompt;
+        let (tx, rx) = tokio::sync::oneshot::channel::<&'static str>();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx.send("目标会话收到紧急停止或取消信号");
+        });
+        let err = resolve_elicitation_fallback(
+            true,
+            &lock,
+            &blocking,
+            "client_not_supported",
+            "授权本次连接",
+            "是否允许完全控制？",
+            true,
+            async move { rx.await.unwrap_or("连接断开") },
+        )
+        .await
+        .expect_err("紧急停止或断线必须立即中止确认弹窗");
+        assert!(err.contains("已中止"));
+        assert!(err.contains("紧急停止"));
+        assert!(err.contains("操作未执行"));
     }
 
     #[test]
@@ -7102,6 +7805,7 @@ mod tests {
             ResolvedShell::OneShot(ShellKind::PowerShell),
             "Set-Content -Path status.txt -Value ok".to_owned(),
             false,
+            Some(300),
         );
 
         assert!(matches!(
@@ -7109,9 +7813,28 @@ mod tests {
             RemoteOperation::RunCommand {
                 shell: ShellKind::PowerShell,
                 readonly: false,
+                timeout_secs: Some(300),
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn validates_command_timeout_secs_bounds() {
+        assert_eq!(validate_command_timeout_secs(None), Ok(None));
+        assert_eq!(validate_command_timeout_secs(Some(1)), Ok(Some(1)));
+        assert_eq!(validate_command_timeout_secs(Some(120)), Ok(Some(120)));
+        assert_eq!(validate_command_timeout_secs(Some(600)), Ok(Some(600)));
+        assert!(
+            validate_command_timeout_secs(Some(0))
+                .expect_err("0 秒应拒绝")
+                .contains("1..=600")
+        );
+        assert!(
+            validate_command_timeout_secs(Some(601))
+                .expect_err("超 600 秒应拒绝")
+                .contains("1..=600")
+        );
     }
 
     #[test]

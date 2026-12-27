@@ -26,11 +26,11 @@ Whenever a remote Windows client or Linux server breaks — or when you're itera
 
 **RemoteOps** eliminates that manual loop by letting **both humans and AI operate the remote machine side-by-side**, inside strict self-hosted boundaries:
 
-- **Always-On Service for Autonomous Investigation**: Run the Agent as a background service on Windows (Windows Service) or Linux (dedicated low-privilege `systemd` service). When something breaks — even while you're away from your desk — just ask your AI *"Why did this service crash?"* and let it inspect logs, ports, services, and databases directly.
-- **Automated Dev → Push → Remote Debug Loop**: Push compiled artifacts from your dev machine straight to a remote test/field box, launch them, inspect stdout/logs/DB state, and iterate — without manual file shuffling.
-- **AI + Human Dual-Channel Collaboration**: AI handles structured read-only diagnostics, file transfers, and DB checks over local STDIO MCP, while an engineer can open the live remote desktop anytime (view-only by default, take over keyboard/mouse on demand).
+- **Always-On Service for Autonomous Investigation**: Run the Agent as a low-privilege background service on Windows (Windows Service, `LocalService` by default) or Linux (non-root `systemd` service). When something breaks — even while you're away from your desk — ask your AI *"Why did this service crash?"* to inspect logs, ports, services, and databases directly, with opt-in least-privilege helpers (`Grant-RemoteOpsServiceScope.ps1` / `--allow-journal` / `--allow-restart-services`) when deeper service or journal access is needed.
+- **Automated Dev → Push → Remote Debug Loop**: Push compiled artifacts from your dev machine straight to a remote test/field box (`upload_file`, with optional `executable` bit on Linux), run tests or builds (`run_command` up to 600s with bounded head/tail output truncation), inspect logs/DB state, and iterate under explicit `full_access` or per-step approval.
+- **AI + Human Dual-Channel Collaboration**: AI handles structured read-only diagnostics, file transfers, DB checks, and controlled interactive Windows GUI operations (`observe_window` with native MCP images + UIA tree, `focus_window`, `invoke_control`, `type_text`, `send_input`) over local STDIO MCP, while an engineer can open the live Windows remote desktop anytime (`RemoteOps.Desktop`, view-only by default, take over keyboard/mouse on demand).
 - **Zero Public Inbound Ports & Local Credentials**: Field Agents initiate outbound TLS to your self-hosted Relay (no NAT/firewall headaches), while your AI client, API keys, and operator credentials stay strictly on your local machine.
-- **Zero-Shell-Escape Tool Center**: The Relay distributes signed, single-binary native tools (`db-query` and `host-diag` in [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools), plus headless browsers) so AI can query databases and inspect hosts cleanly without PowerShell escaping bugs — falling back to standard CLI whenever needed.
+- **Zero-Shell-Escape Tool Center**: The Relay distributes SHA-256 verified, single-binary native tools (`db-query` and `host-diag` in [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) for Windows x64 and Linux x86_64, plus controlled browser tools on interactive Windows desktops) so AI can query databases and inspect hosts cleanly without PowerShell escaping bugs — falling back to standard CLI whenever needed.
 
 <p align="center"><img src="assets/remoteops-session-overview.jpg" alt="RemoteOps: AI + Engineer Shared Remote Session" width="100%" /></p>
 
@@ -57,12 +57,12 @@ Whenever a remote Windows client or Linux server breaks — or when you're itera
 
 | Area | Highlights |
 |---|---|
-| **AI Integration (MCP)** | Local STDIO MCP for Codex, Claude Code, Antigravity, etc.; one-time enrollment codes and dynamic `global_guide` delivery |
-| **Cross-Platform Shells** | Streaming UTF-8 one-shot & persistent shells: CMD / Windows PowerShell / PowerShell 7 on Windows; `/bin/sh` on Ubuntu Headless |
-| **Tool Center Ecosystem** | Relay-managed, SHA-256 verified native packages (`db-query` & `host-diag` from [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools), `agent-browser`, `playwright-mcp`) with built-in PowerShell/CLI fallback |
-| **Files, SSH & Serial** | Integrity-checked file transfer inside restricted roots; jump-host access to internal SSH targets and hardware serial ports |
-| **Human Remote Desktop** | Unified desktop controller with Relay-issued authorization strings, device revocation, LAN direct or relayed desktop streaming |
-| **Security & Guardrails** | Three control modes (`readonly` / `step_by_step` / `full_access`), human approval for mutations, session/owner isolation, and redacted audit logs |
+| **AI Integration (MCP)** | Local STDIO MCP for Codex, Claude Code, Antigravity, etc.; one-time enrollment codes, dynamic `global_guide` delivery, and optional native confirmation dialog fallback |
+| **Cross-Platform Shells** | Streaming UTF-8 one-shot & persistent shells: CMD / Windows PowerShell / PowerShell 7 on Windows; `/bin/sh` on Ubuntu Headless (configurable 1–600s timeout & 4 MiB head/tail truncation) |
+| **Tool Center Ecosystem** | Relay-managed, SHA-256 verified native packages (`db-query` & `host-diag` from [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) for Windows & Linux; `agent-browser` & `playwright-mcp` on interactive Windows desktops) with built-in PowerShell/CLI fallback |
+| **Files, SSH & Serial** | Integrity-checked chunked file transfer (up to 16 GiB, optional Linux `executable` bit) inside restricted `transfer_root`; jump-host access to internal SSH targets and hardware serial ports |
+| **AI Desktop Vision & Human Remote Desktop** | Interactive Windows Agents support AI visual observation (MCP image blocks + UIA tree) and guarded GUI control (`focus_window`, `invoke_control`, `type_text`, `send_input`), alongside `RemoteOps.Desktop` human streaming (LAN direct or relayed); headless/service Agents stay strictly non-graphical |
+| **Security & Guardrails** | Control modes (`readonly` / `step_by_step` / `full_access` / `external_approval`), human approval for mutations, least-privilege service scoping helpers, session/owner isolation, and redacted audit logs |
 
 ---
 
@@ -96,6 +96,11 @@ See the [Documentation Hub](docs/README.md) for full configuration, TLS setup, b
 
 ```bash
 cp deploy/relay/.env.example deploy/relay/.env
+# Edit deploy/relay/.env before starting:
+# - REMOTEOPS_TLS_SANS: your relay DNS name / IP
+# - REMOTEOPS_ADMIN_TOKEN: >= 32 random ASCII bytes (startup rejects shorter or placeholder values)
+# - REMOTEOPS_ADMIN_PASSWORD: >= 12 chars, non-weak password
+# - REMOTEOPS_CONTROLLER_OWNER_ID: non-zero UUID v4
 npm --prefix relay-admin ci --ignore-scripts
 npm --prefix relay-admin run build
 docker compose --env-file deploy/relay/.env -f deploy/relay/docker-compose.yml config --quiet
@@ -141,7 +146,7 @@ List remote connections, inspect IPv4/gateway/DNS, and check available Tool Cent
 ```text
 RemoteOps/
 ├── crates/         # Shared libraries: domain, protocol, session, policy, audit, resources, SSH/serial, AI bridge
-├── apps/           # Binaries: Agent GUI/CLI/Service, Controller GUI/CLI, MCP Server, Relay
+├── apps/           # Binaries: Agent GUI/CLI/Service, RemoteOps.Desktop, RemoteOpsBridge, Controller GUI/CLI, MCP Server, Relay
 ├── relay-admin/    # Standalone bilingual Vue management console
 ├── deploy/         # Docker Compose, Relay templates, Linux systemd installers, and Skill source
 ├── scripts/        # Build, signing, packaging, and E2E acceptance scripts

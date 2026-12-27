@@ -14,20 +14,29 @@ use zeroize::Zeroizing;
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
-    /// 凭据用途；browser不提供密码记忆。
-    #[arg(long, default_value="ssh", value_parser=["ssh", "browser"])]
+    /// 凭据用途；browser 不提供密码记忆，confirm 仅展示操作确认弹窗且不收取密码。
+    #[arg(long, default_value="ssh", value_parser=["ssh", "browser", "confirm"])]
     purpose: String,
     /// 网页凭据的远端目标及字段说明，不含秘密。
     #[arg(long, default_value = "")]
     browser_target: String,
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     host: String,
     #[arg(long, default_value_t = 22)]
     port: u16,
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     username: String,
-    #[arg(long)]
+    #[arg(long, default_value = "")]
     command_sha256: String,
+    /// `confirm` 模式的弹窗主标题。
+    #[arg(long, default_value = "")]
+    confirm_title: String,
+    /// `confirm` 模式的操作说明正文。
+    #[arg(long, default_value = "")]
+    confirm_message: String,
+    /// `confirm` 模式是否属于会话级完全控制授权。
+    #[arg(long, default_value_t = false)]
+    full_session: bool,
     /// 界面语言；未指定时跟随系统语言。
     #[arg(long, env = "REMOTEOPS_LANG")]
     language: Option<String>,
@@ -63,6 +72,9 @@ fn run() -> anyhow::Result<()> {
             "该内部程序只能由 RemoteOps MCP 通过受控管道启动",
             "This internal program must be started by RemoteOps MCP through a managed pipe"
         ));
+    }
+    if args.purpose == "confirm" {
+        return run_confirm(&args, language);
     }
     if args.host.trim().is_empty() || (args.purpose == "ssh" && args.username.trim().is_empty()) {
         bail!(localized(
@@ -131,6 +143,58 @@ fn run() -> anyhow::Result<()> {
         language,
         "无法编码安全输入结果",
         "Cannot encode the credential response",
+    ))?;
+    stdout.write_all(b"\n")?;
+    stdout.flush()?;
+    Ok(())
+}
+
+fn run_confirm(args: &Args, language: &str) -> anyhow::Result<()> {
+    let title = args.confirm_title.trim();
+    let message = args.confirm_message.trim();
+    if title.is_empty() || title.chars().count() > 120 {
+        bail!(localized(
+            language,
+            "确认弹窗标题长度必须在 1 到 120 字符之间",
+            "Confirmation title must be between 1 and 120 characters"
+        ));
+    }
+    if message.is_empty() || message.chars().count() > 4_096 {
+        bail!(localized(
+            language,
+            "确认弹窗正文长度必须在 1 到 4096 字符之间",
+            "Confirmation message must be between 1 and 4096 characters"
+        ));
+    }
+    if !args.command_sha256.is_empty()
+        && (args.command_sha256.len() != 64
+            || !args
+                .command_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit()))
+    {
+        bail!(localized(
+            language,
+            "操作摘要无效",
+            "Invalid operation digest"
+        ));
+    }
+    let allowed = platform_confirm(
+        title,
+        message,
+        &args.command_sha256,
+        language,
+        args.full_session,
+    )?;
+    let response = PromptResponse {
+        action: if allowed { "allow" } else { "cancel" },
+        password: None,
+    };
+    let mut stdout = std::io::stdout().lock();
+    serde_json::to_writer(&mut stdout, &response).context(localized(
+        language,
+        "无法编码确认弹窗结果",
+        "Cannot encode the confirmation response",
     ))?;
     stdout.write_all(b"\n")?;
     stdout.flush()?;
@@ -334,6 +398,168 @@ $password.Clear()
     decode_platform_response(child.wait_with_output()?, language)
 }
 
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_lines)]
+fn platform_confirm(
+    title: &str,
+    message: &str,
+    command_sha256: &str,
+    language: &str,
+    full_session: bool,
+) -> anyhow::Result<bool> {
+    use std::os::windows::process::CommandExt as _;
+
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$utf8 = New-Object System.Text.UTF8Encoding($false)
+[Console]::InputEncoding = $utf8
+[Console]::OutputEncoding = $utf8
+$inputJson = [Console]::In.ReadToEnd() | ConvertFrom-Json
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+$zh = ($inputJson.language -eq 'zh-CN')
+$form = New-Object Windows.Forms.Form
+$form.Text = if ($zh) { 'RemoteOps 操作确认' } else { 'RemoteOps Confirmation' }
+$form.StartPosition = 'CenterScreen'
+$form.TopMost = $true
+$form.FormBorderStyle = 'FixedDialog'
+$form.MaximizeBox = $false
+$form.MinimizeBox = $false
+$form.ClientSize = New-Object Drawing.Size(540, 340)
+$form.Font = New-Object Drawing.Font('Segoe UI', 10)
+$form.BackColor = [Drawing.Color]::White
+$header = New-Object Windows.Forms.Label
+$header.Location = New-Object Drawing.Point(24, 20)
+$header.Size = New-Object Drawing.Size(492, 32)
+$header.Font = New-Object Drawing.Font('Segoe UI Semibold', 15)
+$header.Text = [string]$inputJson.title
+$form.Controls.Add($header)
+$box = New-Object Windows.Forms.TextBox
+$box.Location = New-Object Drawing.Point(24, 62)
+$box.Size = New-Object Drawing.Size(492, 160)
+$box.Multiline = $true
+$box.ReadOnly = $true
+$box.ScrollBars = 'Vertical'
+$box.BackColor = [Drawing.Color]::FromArgb(248, 249, 250)
+$box.BorderStyle = 'FixedSingle'
+$box.Font = New-Object Drawing.Font('Segoe UI', 10)
+$box.Text = ([string]$inputJson.message).Replace("`r`n", "`n").Replace("`n", "`r`n")
+$form.Controls.Add($box)
+$note = New-Object Windows.Forms.Label
+$note.Location = New-Object Drawing.Point(24, 232)
+$note.Size = New-Object Drawing.Size(492, 40)
+$note.ForeColor = if ($inputJson.full_session) { [Drawing.Color]::Firebrick } else { [Drawing.Color]::FromArgb(90, 90, 90) }
+$digestPart = if (-not [string]::IsNullOrEmpty([string]$inputJson.command_sha256)) { " [$(([string]$inputJson.command_sha256).Substring(0, [math]::Min(16, ([string]$inputJson.command_sha256).Length)))]" } else { '' }
+$note.Text = if ($inputJson.full_session) {
+  if ($zh) { "该操作将授权本次连接完全控制，直至断开、撤销或到期；请仔细核对目标主机。$digestPart" } else { "This authorizes full control for the current connection until disconnected, revoked, or expired.$digestPart" }
+} else {
+  if ($zh) { "仅允许本次操作，不收取密码、不缓存凭据。$digestPart" } else { "Allows this single operation only. No password is collected or cached.$digestPart" }
+}
+$form.Controls.Add($note)
+$ok = New-Object Windows.Forms.Button
+$ok.Location = New-Object Drawing.Point(378, 286)
+$ok.Size = New-Object Drawing.Size(138, 34)
+$ok.Text = if ($inputJson.full_session) {
+  if ($zh) { '确认授权' } else { 'Authorize' }
+} else {
+  if ($zh) { '允许本次操作' } else { 'Allow once' }
+}
+$ok.BackColor = if ($inputJson.full_session) { [Drawing.Color]::Firebrick } else { [Drawing.Color]::FromArgb(30, 110, 230) }
+$ok.ForeColor = [Drawing.Color]::White
+$ok.DialogResult = [Windows.Forms.DialogResult]::OK
+$form.Controls.Add($ok)
+$cancel = New-Object Windows.Forms.Button
+$cancel.Location = New-Object Drawing.Point(260, 286)
+$cancel.Size = New-Object Drawing.Size(108, 34)
+$cancel.Text = if ($zh) { '取消' } else { 'Cancel' }
+$cancel.DialogResult = [Windows.Forms.DialogResult]::Cancel
+$form.CancelButton = $cancel
+if (-not $inputJson.full_session) { $form.AcceptButton = $ok }
+$form.Controls.Add($cancel)
+$form.Add_Shown({
+  $form.Activate()
+  $form.BringToFront()
+  if ($inputJson.full_session) { $cancel.Focus() } else { $ok.Focus() }
+})
+$deadline = [DateTime]::UtcNow.AddSeconds([int]$inputJson.timeout_seconds)
+$watchdog = New-Object Windows.Forms.Timer
+$watchdog.Interval = 1000
+$watchdog.Add_Tick({
+  $parentGone = $false
+  if ($inputJson.parent_pid -gt 0) {
+    try { [void](Get-Process -Id ([int]$inputJson.parent_pid) -ErrorAction Stop) } catch { $parentGone = $true }
+  }
+  if ($parentGone -or [DateTime]::UtcNow -ge $deadline) {
+    $watchdog.Stop()
+    $form.DialogResult = [Windows.Forms.DialogResult]::Cancel
+    $form.Close()
+  }
+})
+$form.Add_FormClosed({ $watchdog.Stop(); $watchdog.Dispose() })
+$watchdog.Start()
+$result = $form.ShowDialog()
+if ($result -eq [Windows.Forms.DialogResult]::OK) {
+  [Console]::Out.Write('{"action":"allow"}')
+} else {
+  [Console]::Out.Write('{"action":"cancel"}')
+}
+"#;
+    let input = serde_json::json!({
+        "title": title,
+        "message": message,
+        "command_sha256": command_sha256,
+        "language": language,
+        "full_session": full_session,
+        "parent_pid": std::process::id(),
+        "timeout_seconds": 120,
+    });
+    let powershell = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        })
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("powershell.exe"));
+    let mut child = Command::new(powershell)
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-STA",
+            "-Command",
+            SCRIPT,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .context(localized(
+            language,
+            "无法启动 Windows 操作确认窗口",
+            "Cannot start the Windows confirmation dialog",
+        ))?;
+    serde_json::to_writer(
+        child.stdin.as_mut().context(localized(
+            language,
+            "确认窗口 stdin 不可用",
+            "Confirmation dialog stdin is unavailable",
+        ))?,
+        &input,
+    )?;
+    drop(child.stdin.take());
+    let response = decode_platform_response(child.wait_with_output()?, language)?;
+    match response.action.as_str() {
+        "allow" => Ok(true),
+        "cancel" => Ok(false),
+        _ => bail!(localized(
+            language,
+            "操作确认窗口返回了未知操作",
+            "The confirmation dialog returned an unknown action"
+        )),
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn platform_prompt(
     target: &str,
@@ -444,6 +670,150 @@ function run(argv) {
     Ok(response)
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CONFIRM_TIMEOUT_SECONDS: &str = "120";
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CONFIRM_JXA_SCRIPT: &str = r"
+ObjC.import('Cocoa')
+
+function run(argv) {
+  const title = argv[0]
+  const message = argv[1]
+  const digest = argv[2]
+  const chinese = argv[3] === 'zh-CN'
+  const fullSession = argv[4] === '1'
+  const alert = $.NSAlert.alloc.init
+  const allowTitle = fullSession
+    ? (chinese ? '确认授权' : 'Authorize')
+    : (chinese ? '允许本次操作' : 'Allow once')
+  const cancelTitle = chinese ? '取消' : 'Cancel'
+  const note = fullSession
+    ? (chinese ? '该操作将授权本次连接完全控制，直至断开、撤销或到期。' : 'Authorizes full control for the current connection.')
+    : (chinese ? '仅允许本次操作，不收取密码、不缓存凭据。' : 'Allows this single operation only.')
+  const suffix = digest.length > 0 ? ('\n[' + digest.slice(0, 16) + ']') : ''
+
+  alert.setMessageText($(title))
+  alert.setInformativeText($(message + '\n\n' + note + suffix))
+  if (fullSession) {
+    alert.setAlertStyle($.NSAlertStyleCritical)
+    alert.addButtonWithTitle($(cancelTitle))
+    alert.addButtonWithTitle($(allowTitle))
+    alert.buttons.objectAtIndex(1).setKeyEquivalent($(''))
+    const result = alert.runModal
+    return result == $.NSAlertSecondButtonReturn ? 'allow' : 'cancel'
+  }
+  alert.addButtonWithTitle($(allowTitle))
+  alert.addButtonWithTitle($(cancelTitle))
+  const result = alert.runModal
+  return result == $.NSAlertFirstButtonReturn ? 'allow' : 'cancel'
+}
+";
+
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CONFIRM_WATCHDOG_SH: &str = r#"
+parent_pid="$1"
+timeout_secs="$2"
+shift 2
+osascript -l JavaScript -e "$1" -- "$2" "$3" "$4" "$5" "$6" &
+child_pid=$!
+trap 'kill -TERM "$child_pid" 2>/dev/null || true; sleep 1; kill -KILL "$child_pid" 2>/dev/null || true; exit 143' INT TERM HUP
+elapsed=0
+while kill -0 "$child_pid" 2>/dev/null; do
+  if ! kill -0 "$parent_pid" 2>/dev/null || [ "$elapsed" -ge "$timeout_secs" ]; then
+    kill -TERM "$child_pid" 2>/dev/null || true
+    sleep 1
+    kill -KILL "$child_pid" 2>/dev/null || true
+    wait "$child_pid" 2>/dev/null || true
+    exit 124
+  fi
+  sleep 1
+  elapsed=$((elapsed + 1))
+done
+wait "$child_pid"
+"#;
+
+#[cfg(target_os = "macos")]
+fn platform_confirm(
+    title: &str,
+    message: &str,
+    command_sha256: &str,
+    language: &str,
+    full_session: bool,
+) -> anyhow::Result<bool> {
+    let parent_pid = std::process::id().to_string();
+    let output = Command::new("/bin/sh")
+        .args([
+            "-c",
+            MACOS_CONFIRM_WATCHDOG_SH,
+            "remoteops-confirm-watchdog",
+            &parent_pid,
+            MACOS_CONFIRM_TIMEOUT_SECONDS,
+            MACOS_CONFIRM_JXA_SCRIPT,
+            title,
+            message,
+            command_sha256,
+            language,
+            if full_session { "1" } else { "0" },
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .context(localized(
+            language,
+            "无法启动 macOS 操作确认窗口",
+            "Cannot start the macOS confirmation dialog",
+        ))?;
+    if output.status.code() == Some(124) {
+        bail!(localized(
+            language,
+            "macOS 操作确认窗口已超时或因父进程终止而取消",
+            "macOS confirmation dialog timed out or was cancelled because the parent exited"
+        ));
+    }
+    if !output.status.success() {
+        bail!(
+            "{}: {}",
+            localized(
+                language,
+                "macOS 操作确认窗口失败",
+                "macOS confirmation dialog failed"
+            ),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let text = String::from_utf8(output.stdout).context(localized(
+        language,
+        "操作确认结果不是 UTF-8",
+        "Confirmation response is not UTF-8",
+    ))?;
+    match text.trim() {
+        "allow" => Ok(true),
+        "cancel" => Ok(false),
+        _ => bail!(localized(
+            language,
+            "操作确认窗口返回了未知操作",
+            "The confirmation dialog returned an unknown action"
+        )),
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn platform_confirm(
+    _title: &str,
+    _message: &str,
+    _command_sha256: &str,
+    language: &str,
+    _full_session: bool,
+) -> anyhow::Result<bool> {
+    bail!(localized(
+        language,
+        "本机操作确认弹窗仅支持 Windows 和 macOS Controller",
+        "Native confirmation dialogs support Windows and macOS Controllers only"
+    ))
+}
+
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
 fn platform_prompt(
     _target: &str,
@@ -522,5 +892,43 @@ mod tests {
             assert_eq!(args.language.as_deref(), Some(language));
         }
         assert_eq!(old.host, "example.invalid");
+    }
+
+    #[test]
+    fn helper_accepts_confirm_purpose_without_ssh_fields() {
+        let args = Args::try_parse_from([
+            "prompt",
+            "--purpose",
+            "confirm",
+            "--confirm-title",
+            "允许本次操作",
+            "--confirm-message",
+            "RemoteOps 将执行：图形控件动作",
+            "--command-sha256",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "--full-session",
+        ])
+        .expect("confirm 模式参数应解析成功");
+        assert_eq!(args.purpose, "confirm");
+        assert_eq!(args.confirm_title, "允许本次操作");
+        assert!(args.full_session);
+
+        assert!(
+            Args::try_parse_from(["prompt", "--purpose", "unknown"]).is_err(),
+            "未知 purpose 必须拒绝"
+        );
+    }
+
+    #[test]
+    fn macos_full_session_confirm_defaults_to_cancel_and_has_parent_watchdog() {
+        assert!(MACOS_CONFIRM_JXA_SCRIPT.contains("if (fullSession)"));
+        assert!(MACOS_CONFIRM_JXA_SCRIPT.contains("setAlertStyle($.NSAlertStyleCritical)"));
+        assert!(
+            MACOS_CONFIRM_JXA_SCRIPT.contains("buttons.objectAtIndex(1).setKeyEquivalent($(''))")
+        );
+        assert!(MACOS_CONFIRM_JXA_SCRIPT.contains("$.NSAlertSecondButtonReturn"));
+        assert!(MACOS_CONFIRM_WATCHDOG_SH.contains("kill -0 \"$parent_pid\""));
+        assert!(MACOS_CONFIRM_WATCHDOG_SH.contains("exit 124"));
+        assert_eq!(MACOS_CONFIRM_TIMEOUT_SECONDS, "120");
     }
 }

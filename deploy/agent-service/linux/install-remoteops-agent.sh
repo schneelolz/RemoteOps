@@ -2,7 +2,110 @@
 set -euo pipefail
 [[ $EUID == 0 ]] || { echo 'Run this installer as root.' >&2; exit 1; }
 package_dir=$(cd "$(dirname "$0")" && pwd)
-config_source=${1:-}
+config_source=""
+allow_journal=0
+allow_restart_services=""
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --allow-journal)
+      allow_journal=1
+      shift
+      ;;
+    --allow-restart-services)
+      if [[ $# -lt 2 || -z "${2:-}" ]]; then
+        echo 'Option --allow-restart-services requires a comma-separated list of systemd unit names.' >&2
+        exit 1
+      fi
+      allow_restart_services="$2"
+      shift 2
+      ;;
+    --allow-restart-services=*)
+      allow_restart_services="${1#*=}"
+      if [[ -z "$allow_restart_services" ]]; then
+        echo 'Option --allow-restart-services requires a comma-separated list of systemd unit names.' >&2
+        exit 1
+      fi
+      shift
+      ;;
+    -h|--help)
+      echo 'Usage: install-remoteops-agent.sh [CONFIG_JSON] [--allow-journal] [--allow-restart-services svc1,svc2,...]'
+      exit 0
+      ;;
+    --*)
+      echo "Unknown option: $1" >&2
+      exit 1
+      ;;
+    *)
+      if [[ -n "$config_source" ]]; then
+        echo "Unexpected extra argument: $1" >&2
+        exit 1
+      fi
+      config_source="$1"
+      shift
+      ;;
+  esac
+done
+
+polkit_rule_content=""
+if [[ -n "$allow_restart_services" ]]; then
+  polkit_rule_content=$(python3 - "$allow_restart_services" <<'PY'
+import json, re, sys
+
+raw = sys.argv[1]
+items = raw.split(',')
+if not items:
+    raise SystemExit('Service list for --allow-restart-services cannot be empty.')
+
+pattern = re.compile(r'^[A-Za-z0-9@._:-]{1,128}$')
+known_suffixes = (
+    '.service',
+    '.socket',
+    '.timer',
+    '.target',
+    '.mount',
+    '.automount',
+    '.swap',
+    '.path',
+    '.slice',
+    '.scope',
+)
+allowed_units = []
+seen = set()
+for item in items:
+    if not item:
+        raise SystemExit('Empty service name in --allow-restart-services.')
+    if (
+        item.startswith('-')
+        or '..' in item
+        or '/' in item
+        or not pattern.fullmatch(item)
+    ):
+        raise SystemExit(f'Invalid systemd unit name for --allow-restart-services: {item}')
+    unit = item if item.endswith(known_suffixes) else f'{item}.service'
+    if unit not in seen:
+        seen.add(unit)
+        allowed_units.append(unit)
+
+units_json = json.dumps(allowed_units, ensure_ascii=True)
+print(
+    "// Managed by install-remoteops-agent.sh (--allow-restart-services)\n"
+    "polkit.addRule(function(action, subject) {\n"
+    f"  var allowedUnits = {units_json};\n"
+    '  var allowedVerbs = ["start", "stop", "restart"];\n'
+    '  if (subject.user === "remoteops" && action.id === "org.freedesktop.systemd1.manage-units") {\n'
+    '    var unit = action.lookup("unit");\n'
+    '    var verb = action.lookup("verb");\n'
+    '    if (unit && allowedUnits.indexOf(unit) !== -1 && verb && allowedVerbs.indexOf(verb) !== -1) {\n'
+    '      return polkit.Result.YES;\n'
+    '    }\n'
+    '  }\n'
+    '  return polkit.Result.NOT_HANDLED;\n'
+    '});'
+)
+PY
+)
+fi
+
 for file in remoteops-agent remoteops-agent-service remoteops-ssh-askpass remoteops-agent.service; do
   [[ -f "$package_dir/$file" ]] || { echo "Missing package file: $file" >&2; exit 1; }
 done
@@ -26,10 +129,14 @@ install -d -m 0755 /usr/lib/remoteops
 install -d -m 0750 -o root -g remoteops /etc/remoteops
 install -d -m 0700 -o remoteops -g remoteops /var/lib/remoteops /var/lib/remoteops/transfers
 staged_config=""
+staged_polkit_rule=""
 cleanup() {
   rm -f /usr/lib/remoteops/remoteops-agent-service.new
   if [[ -n "$staged_config" ]]; then
     rm -f "$staged_config"
+  fi
+  if [[ -n "$staged_polkit_rule" ]]; then
+    rm -f "$staged_polkit_rule"
   fi
 }
 trap cleanup EXIT
@@ -49,6 +156,22 @@ if [[ -n "$staged_config" ]]; then
   fi
   mv -f "$staged_config" /etc/remoteops/agent-config.json
   staged_config=""
+fi
+if [[ $allow_journal == 1 ]]; then
+  if getent group systemd-journal >/dev/null 2>&1; then
+    usermod -aG systemd-journal remoteops
+  else
+    echo 'Warning: systemd-journal group not found; skipping --allow-journal.' >&2
+  fi
+fi
+if [[ -n "$polkit_rule_content" ]]; then
+  install -d -m 0755 -o root -g root /etc/polkit-1/rules.d
+  staged_polkit_rule=$(mktemp /etc/polkit-1/rules.d/.49-remoteops-agent-services.rules.new.XXXXXX)
+  printf '%s\n' "$polkit_rule_content" > "$staged_polkit_rule"
+  chmod 0644 "$staged_polkit_rule"
+  chown root:root "$staged_polkit_rule"
+  mv -f "$staged_polkit_rule" /etc/polkit-1/rules.d/49-remoteops-agent-services.rules
+  staged_polkit_rule=""
 fi
 systemctl stop remoteops-agent.service 2>/dev/null || true
 for file in remoteops-agent remoteops-agent-service remoteops-ssh-askpass; do

@@ -3273,7 +3273,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "remoteops-agent"
-version = "0.2.0-preview.45"
+version = "0.2.0-preview.46"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3306,7 +3306,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-agent-gui"
-version = "0.2.0-preview.37"
+version = "0.2.0-preview.38"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3353,7 +3353,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-device"
-version = "0.2.0-preview.6"
+version = "0.2.0-preview.7"
 dependencies = [
  "async-trait",
  "base64",
@@ -3374,7 +3374,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-domain"
-version = "0.2.0-preview.6"
+version = "0.2.0-preview.7"
 dependencies = [
  "base64",
  "chrono",
@@ -3412,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-policy"
-version = "0.2.0-preview.6"
+version = "0.2.0-preview.7"
 dependencies = [
  "chrono",
  "regex",
@@ -3430,7 +3430,7 @@ dependencies = [
 
 [[package]]
 name = "remoteops-protocol"
-version = "0.2.0-preview.10"
+version = "0.2.0-preview.11"
 dependencies = [
  "base64",
  "bytes",

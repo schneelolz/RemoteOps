@@ -387,6 +387,7 @@ mod tests {
             screenshot_base64: Some(BASE64.encode(b"pixels")),
             screenshot_width: Some(1),
             screenshot_height: Some(1),
+            screenshot_scale_percent: Some(100),
             cursor_x: None,
             cursor_y: None,
             redacted: false,

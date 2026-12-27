@@ -283,6 +283,9 @@ pub enum RemoteOperation {
         command: String,
         /// 是否由调用者声明为只读。
         readonly: bool,
+        /// 单次命令执行超时（秒）；缺省由 Agent 默认 120 秒，最高允许 600 秒。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
     },
     /// 关闭持久交互式 Shell。
     CloseShell {
@@ -297,6 +300,9 @@ pub enum RemoteOperation {
         command: String,
         /// 是否由调用者声明为只读。
         readonly: bool,
+        /// 单次命令执行超时（秒）；缺省由 Agent 默认 120 秒，最高允许 600 秒。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        timeout_secs: Option<u64>,
     },
     /// 探测 TCP 端口。
     TestPort {
@@ -315,6 +321,9 @@ pub enum RemoteOperation {
         sha256: String,
         /// 是否允许覆盖。
         overwrite: bool,
+        /// 上传到 Unix/Linux 目标后是否赋予可执行权限位；缺省 false 保持兼容。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        executable: bool,
     },
     /// 开始一次分块文件上传。
     BeginUploadFile {
@@ -328,6 +337,9 @@ pub enum RemoteOperation {
         sha256: String,
         /// 是否允许覆盖。
         overwrite: bool,
+        /// 上传到 Unix/Linux 目标后是否赋予可执行权限位；缺省 false 保持兼容。
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        executable: bool,
     },
     /// 写入一次文件上传分块。
     UploadFileChunk {
@@ -553,6 +565,14 @@ pub enum RemoteOperation {
         include_screenshot: bool,
         /// 是否包含 UI Automation 树。
         include_ui_tree: bool,
+        /// 可选目标显示器标识（如 `\\.\DISPLAY1`）；省略时默认截取主屏。
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display_id: Option<String>,
+    },
+    /// 按已观察到的窗口指纹将指定顶级窗口前置激活。
+    VisualFocusWindow {
+        /// 目标窗口的 SHA-256 指纹。
+        window_fingerprint: String,
     },
     /// 等待指定的窗口、文本或状态变化。
     VisualWaitFor {
@@ -622,6 +642,7 @@ impl RemoteOperation {
         matches!(
             self,
             Self::VisualObserve { .. }
+                | Self::VisualFocusWindow { .. }
                 | Self::VisualWaitFor { .. }
                 | Self::VisualInvoke { .. }
                 | Self::VisualTypeText { .. }
@@ -849,5 +870,164 @@ mod tests {
         assert_eq!(restored, operation);
         assert!(encoded.contains("visual_invoke"));
         assert!(encoded.contains("control-1"));
+    }
+
+    #[test]
+    fn visual_observe_display_id_is_backward_compatible_and_focus_window_is_visual() {
+        let legacy: RemoteOperation = serde_json::from_str(
+            r#"{"kind":"visual_observe","include_screenshot":true,"include_ui_tree":false}"#,
+        )
+        .expect("旧版 visual_observe 载荷应兼容反序列化");
+        assert_eq!(
+            legacy,
+            RemoteOperation::VisualObserve {
+                include_screenshot: true,
+                include_ui_tree: false,
+                display_id: None,
+            }
+        );
+        let legacy_encoded = serde_json::to_string(&legacy).expect("无 display_id 应能序列化");
+        assert!(!legacy_encoded.contains("display_id"));
+
+        let secondary = RemoteOperation::VisualObserve {
+            include_screenshot: true,
+            include_ui_tree: true,
+            display_id: Some(r"\\.\DISPLAY2".to_owned()),
+        };
+        let encoded = serde_json::to_string(&secondary).expect("带 display_id 应能序列化");
+        let restored =
+            serde_json::from_str::<RemoteOperation>(&encoded).expect("带 display_id 应能反序列化");
+        assert_eq!(restored, secondary);
+        assert!(restored.is_visual());
+
+        let focus = RemoteOperation::VisualFocusWindow {
+            window_fingerprint: "a".repeat(64),
+        };
+        assert!(focus.is_visual());
+        let focus_json = serde_json::to_string(&focus).expect("visual_focus_window 应能序列化");
+        assert!(focus_json.contains("\"kind\":\"visual_focus_window\""));
+        assert_eq!(
+            serde_json::from_str::<RemoteOperation>(&focus_json)
+                .expect("visual_focus_window 应能反序列化"),
+            focus
+        );
+    }
+
+    #[test]
+    fn upload_file_executable_flag_is_backward_compatible() {
+        let legacy_upload: RemoteOperation = serde_json::from_str(
+            r#"{"kind":"upload_file","remote_path":"bin/app","size":12,"sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","overwrite":false}"#,
+        )
+        .expect("旧版 upload_file 载荷应兼容反序列化");
+        assert_eq!(
+            legacy_upload,
+            RemoteOperation::UploadFile {
+                remote_path: "bin/app".to_owned(),
+                size: 12,
+                sha256: "a".repeat(64),
+                overwrite: false,
+                executable: false,
+            }
+        );
+        let legacy_json =
+            serde_json::to_string(&legacy_upload).expect("executable=false 应能序列化");
+        assert!(!legacy_json.contains("executable"));
+
+        let transfer_id = FileTransferId::new();
+        let legacy_begin_json = format!(
+            r#"{{"kind":"begin_upload_file","transfer_id":"{transfer_id}","remote_path":"bin/app","size":12,"sha256":"{}","overwrite":true}}"#,
+            "b".repeat(64)
+        );
+        let legacy_begin: RemoteOperation = serde_json::from_str(&legacy_begin_json)
+            .expect("旧版 begin_upload_file 载荷应兼容反序列化");
+        assert_eq!(
+            legacy_begin,
+            RemoteOperation::BeginUploadFile {
+                transfer_id,
+                remote_path: "bin/app".to_owned(),
+                size: 12,
+                sha256: "b".repeat(64),
+                overwrite: true,
+                executable: false,
+            }
+        );
+        assert!(
+            !serde_json::to_string(&legacy_begin)
+                .expect("begin_upload_file executable=false 应能序列化")
+                .contains("executable")
+        );
+
+        let exec_upload = RemoteOperation::UploadFile {
+            remote_path: "bin/run.sh".to_owned(),
+            size: 12,
+            sha256: "c".repeat(64),
+            overwrite: true,
+            executable: true,
+        };
+        let exec_json = serde_json::to_string(&exec_upload).expect("executable=true 应能序列化");
+        assert!(exec_json.contains("\"executable\":true"));
+        assert_eq!(
+            serde_json::from_str::<RemoteOperation>(&exec_json)
+                .expect("executable=true 应能反序列化"),
+            exec_upload
+        );
+    }
+
+    #[test]
+    fn command_timeout_secs_is_backward_compatible() {
+        let legacy_cmd: RemoteOperation = serde_json::from_str(
+            r#"{"kind":"run_command","shell":"system","command":"uname -a","readonly":true}"#,
+        )
+        .expect("旧版 run_command 载荷应兼容反序列化");
+        assert_eq!(
+            legacy_cmd,
+            RemoteOperation::RunCommand {
+                shell: ShellKind::System,
+                command: "uname -a".to_owned(),
+                readonly: true,
+                timeout_secs: None,
+            }
+        );
+        assert!(
+            !serde_json::to_string(&legacy_cmd)
+                .expect("timeout_secs=None 应能序列化")
+                .contains("timeout_secs")
+        );
+
+        let long_cmd = RemoteOperation::RunCommand {
+            shell: ShellKind::System,
+            command: "cargo build".to_owned(),
+            readonly: false,
+            timeout_secs: Some(600),
+        };
+        let long_json = serde_json::to_string(&long_cmd).expect("带 timeout_secs 应能序列化");
+        assert!(long_json.contains("\"timeout_secs\":600"));
+        assert_eq!(
+            serde_json::from_str::<RemoteOperation>(&long_json)
+                .expect("带 timeout_secs 应能反序列化"),
+            long_cmd
+        );
+
+        let shell_id = ShellId::new();
+        let legacy_shell_json = format!(
+            r#"{{"kind":"run_shell_command","shell_id":"{shell_id}","shell":"system","command":"make","readonly":false}}"#
+        );
+        let legacy_shell: RemoteOperation = serde_json::from_str(&legacy_shell_json)
+            .expect("旧版 run_shell_command 载荷应兼容反序列化");
+        assert_eq!(
+            legacy_shell,
+            RemoteOperation::RunShellCommand {
+                shell_id,
+                shell: ShellKind::System,
+                command: "make".to_owned(),
+                readonly: false,
+                timeout_secs: None,
+            }
+        );
+        assert!(
+            !serde_json::to_string(&legacy_shell)
+                .expect("shell timeout_secs=None 应能序列化")
+                .contains("timeout_secs")
+        );
     }
 }

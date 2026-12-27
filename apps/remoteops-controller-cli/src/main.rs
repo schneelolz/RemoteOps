@@ -668,6 +668,7 @@ async fn main() -> anyhow::Result<()> {
                 shell: shell.into(),
                 command,
                 readonly,
+                timeout_secs: None,
             };
             let result =
                 execute_with_approval(&client, &target, source.into(), operation, approve, None)
@@ -706,6 +707,7 @@ async fn main() -> anyhow::Result<()> {
                     shell: shell.into(),
                     command,
                     readonly: false,
+                    timeout_secs: None,
                 },
                 approve,
                 None,
@@ -768,6 +770,7 @@ async fn main() -> anyhow::Result<()> {
                     size,
                     sha256: hash,
                     overwrite,
+                    executable: false,
                 },
                 approve,
                 None,
@@ -1314,6 +1317,7 @@ async fn main() -> anyhow::Result<()> {
                         shell: shell.into(),
                         command,
                         readonly: true,
+                        timeout_secs: None,
                     },
                     None,
                     None,
@@ -1666,6 +1670,7 @@ async fn interactive(client: RelayClient) -> anyhow::Result<()> {
                     shell,
                     command: parts[2..].join(" "),
                     readonly: false,
+                    timeout_secs: None,
                 };
                 match execute_with_approval(
                     &client,
@@ -1714,6 +1719,7 @@ async fn interactive(client: RelayClient) -> anyhow::Result<()> {
                             shell,
                             command: parts[4..].join(" "),
                             readonly: false,
+                            timeout_secs: None,
                         },
                         None,
                         None,

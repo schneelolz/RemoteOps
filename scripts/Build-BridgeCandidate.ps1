@@ -1,8 +1,8 @@
-#requires -Version 7.2
-<# .SYNOPSIS 从已验证 JLAI 公共底座快照构建独立 Bridge 候选，不修改原快照或现有交付。 #>
+﻿#requires -Version 7.2
+<# .SYNOPSIS 从已验证公共底座快照构建独立 Bridge 候选，不修改原快照或现有交付。 #>
 [CmdletBinding()]
 param(
-    [Parameter(Mandatory)][string]$JlaiWorkDirectory,
+    [Parameter(Mandatory)][string]$BaseWorkDirectory,
     [Parameter(Mandatory)][string]$WorkDirectory,
     [Parameter(Mandatory)][string]$TargetDirectory,
     [Parameter(Mandatory)][string]$OutputDirectory
@@ -10,14 +10,14 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $sourceRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
-$jlai = (Resolve-Path -LiteralPath $JlaiWorkDirectory).Path
-$originalBase = Join-Path $jlai 'base'
+$baseWork = (Resolve-Path -LiteralPath $BaseWorkDirectory).Path
+$originalBase = Join-Path $baseWork 'base'
 $work = [IO.Path]::GetFullPath($WorkDirectory)
 $target = [IO.Path]::GetFullPath($TargetDirectory)
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 if (-not $work.StartsWith('C:\', [StringComparison]::OrdinalIgnoreCase) -or -not $target.StartsWith('C:\', [StringComparison]::OrdinalIgnoreCase)) { throw '快照和编译缓存必须在C盘。' }
 if ((Test-Path -LiteralPath $work) -or (Test-Path -LiteralPath $output)) { throw '拒绝覆盖已有快照或交付。' }
-$originalRecord = Get-Content -LiteralPath (Join-Path $jlai 'source-inputs.json') -Raw | ConvertFrom-Json
+$originalRecord = Get-Content -LiteralPath (Join-Path $baseWork 'source-inputs.json') -Raw | ConvertFrom-Json
 foreach ($file in @($originalRecord.base_inputs.files | Where-Object { $_.file -match '^(crates/|apps/remoteops-agent/|build/|Cargo\.(toml|lock)$)' -and $_.file -notmatch '^crates/remoteops-bridge-protocol/' })) {
     $actual = (Get-FileHash -LiteralPath (Join-Path $sourceRoot $file.file)).Hash.ToLowerInvariant()
     if ($actual -cne $file.sha256) { throw "公共核心与Agent构建快照不同：$($file.file)" }
@@ -39,9 +39,9 @@ try {
     $userDirectory = [Environment]::GetFolderPath('UserProfile')
     $cargoDirectory = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $userDirectory '.cargo' }
     $env:CARGO_TARGET_DIR = $target
-    # 复用同批JLAI的第三方依赖缓存；用户目录映射同时覆盖本次独立源码快照。
-    $env:CARGO_ENCODED_RUSTFLAGS = [string]::Join([char]0x1F, @('-Ctarget-feature=+crt-static', "--remap-path-prefix=$originalBase=/remoteops", "--remap-path-prefix=$(Join-Path $jlai 'product')=/jlai", "--remap-path-prefix=$cargoDirectory=/cargo", "--remap-path-prefix=$userDirectory=/user"))
-    $env:CFLAGS = "/pathmap:$originalBase=/remoteops /pathmap:$(Join-Path $jlai 'product')=/jlai /pathmap:$cargoDirectory=/cargo /pathmap:$userDirectory=/user"
+    # 复用同批构建的第三方依赖缓存；用户目录映射同时覆盖本次独立源码快照。
+    $env:CARGO_ENCODED_RUSTFLAGS = [string]::Join([char]0x1F, @('-Ctarget-feature=+crt-static', "--remap-path-prefix=$originalBase=/remoteops", "--remap-path-prefix=$(Join-Path $baseWork 'product')=/product", "--remap-path-prefix=$cargoDirectory=/cargo", "--remap-path-prefix=$userDirectory=/user"))
+    $env:CFLAGS = "/pathmap:$originalBase=/remoteops /pathmap:$(Join-Path $baseWork 'product')=/product /pathmap:$cargoDirectory=/cargo /pathmap:$userDirectory=/user"
     $env:CXXFLAGS = $env:CFLAGS
     & cargo build --offline --locked --manifest-path (Join-Path $snapshot 'Cargo.toml') --profile release-small -p remoteops-bridge -p remoteops-relay *> (Join-Path $work 'build.log')
     if ($LASTEXITCODE) { throw 'Bridge候选编译失败，详见独立工作目录build.log。' }

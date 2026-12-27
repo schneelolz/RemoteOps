@@ -3613,6 +3613,9 @@ fn operation_summary(operation: &RemoteOperation, translator: &Translator) -> St
         RemoteOperation::VisualObserve { .. } => {
             translator.text("controller.operation.visual_observe")
         }
+        RemoteOperation::VisualFocusWindow { .. } => {
+            translator.text("controller.operation.visual_focus_window")
+        }
         RemoteOperation::VisualWaitFor { .. } => {
             translator.text("controller.operation.visual_wait_for")
         }
@@ -3806,6 +3809,7 @@ mod tests {
             shell: remoteops_domain::ShellKind::WindowsPowerShell,
             command: "Restart-Service Spooler".to_owned(),
             readonly: false,
+            timeout_secs: None,
         };
         assert_eq!(
             super::operation_summary(&operation, &Translator::new(Language::ZhCn)),

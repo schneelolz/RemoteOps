@@ -393,6 +393,7 @@
   "controller.operation.visual_send_input": "发送桌面键鼠输入",
   "controller.operation.visual_invoke": "执行界面控件动作：{action}",
   "controller.operation.visual_observe": "观察桌面窗口状态",
+  "controller.operation.visual_focus_window": "前置激活目标窗口",
   "controller.operation.visual_wait_for": "等待桌面界面状态变化",
   "controller.operation.visual_stop": "停止图形观察会话",
   "controller.operation.fill_browser_password": "填写已绑定的网页密码字段",

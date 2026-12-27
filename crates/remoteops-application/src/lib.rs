@@ -48,6 +48,37 @@ use tracing::warn;
 const CONTROLLER_CONNECT_TIMEOUT: TokioDuration = TokioDuration::from_secs(20);
 const CONTROLLER_HEARTBEAT_TIMEOUT: TokioDuration = TokioDuration::from_secs(45);
 
+/// 默认远程操作等待预算（3 分钟）。
+pub const DEFAULT_OPERATION_WAIT_BUDGET: TokioDuration = TokioDuration::from_mins(3);
+/// 外部资源工具调用（`call_resource_tool`）等待预算：覆盖 Agent 侧 `ResourceTool.timeout_secs` 上限 300 秒 + 15 秒传输缓冲。
+pub const RESOURCE_TOOL_CALL_WAIT_BUDGET: TokioDuration = TokioDuration::from_secs(315);
+/// 单次命令或持久 Shell 命令默认执行超时（秒）。
+pub const DEFAULT_COMMAND_TIMEOUT_SECS: u64 = 120;
+/// 单次命令或持久 Shell 命令允许的最大执行超时（秒）。
+pub const MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
+/// 命令等待预算在 Agent 执行超时之上叠加的传输缓冲（秒）。
+pub const COMMAND_WAIT_BUFFER_SECS: u64 = 30;
+
+/// 按远程操作类型与声明超时计算 Controller/MCP 侧等待预算。
+///
+/// - `CallResourceTool` 使用 315 秒（300 秒工具执行上限 + 15 秒传输缓冲）；
+/// - `RunCommand` / `RunShellCommand` 按 `timeout_secs.unwrap_or(120).clamp(1, 600) + 30` 动态计算（最长 630 秒，在 915 秒硬上限内）；
+/// - 其余普通操作保持默认 3 分钟（180 秒）。
+#[must_use]
+pub fn operation_wait_budget(operation: &RemoteOperation) -> TokioDuration {
+    match operation {
+        RemoteOperation::CallResourceTool { .. } => RESOURCE_TOOL_CALL_WAIT_BUDGET,
+        RemoteOperation::RunCommand { timeout_secs, .. }
+        | RemoteOperation::RunShellCommand { timeout_secs, .. } => {
+            let effective_timeout = timeout_secs
+                .unwrap_or(DEFAULT_COMMAND_TIMEOUT_SECS)
+                .clamp(1, MAX_COMMAND_TIMEOUT_SECS);
+            TokioDuration::from_secs(effective_timeout + COMMAND_WAIT_BUFFER_SECS)
+        }
+        _ => DEFAULT_OPERATION_WAIT_BUDGET,
+    }
+}
+
 /// 应用服务错误。
 #[derive(Debug, Error)]
 pub enum ApplicationError {
@@ -335,7 +366,7 @@ pub struct PendingOperation {
 impl PendingOperation {
     /// 等待远程操作完成。超时或放弃等待只清理本地注册，不代表远端已取消。
     pub async fn wait(self) -> Result<OperationResult, ApplicationError> {
-        self.wait_for(TokioDuration::from_mins(3)).await
+        self.wait_for(DEFAULT_OPERATION_WAIT_BUDGET).await
     }
 
     /// 以明确预算等待同一远端请求，不创建或重放任务。
@@ -1247,6 +1278,7 @@ impl RelayClient {
                 "RemoteOps 协议不允许传递远端秘密".to_owned(),
             ));
         }
+        let wait_budget = operation_wait_budget(&operation);
         self.start_execute(
             target,
             source,
@@ -1256,7 +1288,7 @@ impl RelayClient {
             secret,
         )
         .await?
-        .wait()
+        .wait_for(wait_budget)
         .await
     }
 
@@ -1299,6 +1331,7 @@ impl RelayClient {
         secret: Option<String>,
         control_proof: Option<ControlProof>,
     ) -> Result<OperationResult, ApplicationError> {
+        let wait_budget = operation_wait_budget(&operation);
         self.start_execute_with_control(
             target,
             source,
@@ -1309,7 +1342,7 @@ impl RelayClient {
             control_proof,
         )
         .await?
-        .wait()
+        .wait_for(wait_budget)
         .await
     }
 
@@ -2656,8 +2689,9 @@ fn audit_operation(operation: &RemoteOperation) -> String {
             size,
             sha256,
             overwrite,
+            executable,
         } => format!(
-            "upload_file path_sha256={} size={size} sha256={sha256} overwrite={overwrite}",
+            "upload_file path_sha256={} size={size} sha256={sha256} overwrite={overwrite} executable={executable}",
             sha256_bytes(remote_path.as_bytes())
         ),
         RemoteOperation::BeginUploadFile {
@@ -2666,8 +2700,9 @@ fn audit_operation(operation: &RemoteOperation) -> String {
             size,
             sha256,
             overwrite,
+            executable,
         } => format!(
-            "begin_upload_file transfer_id={transfer_id} path_sha256={} size={size} sha256={sha256} overwrite={overwrite}",
+            "begin_upload_file transfer_id={transfer_id} path_sha256={} size={size} sha256={sha256} overwrite={overwrite} executable={executable}",
             sha256_bytes(remote_path.as_bytes())
         ),
         RemoteOperation::UploadFileChunk {
@@ -2711,8 +2746,9 @@ fn audit_operation(operation: &RemoteOperation) -> String {
             shell,
             command,
             readonly,
+            timeout_secs,
         } => format!(
-            "run_command shell={shell:?} readonly={readonly} command_bytes={} command_sha256={}",
+            "run_command shell={shell:?} readonly={readonly} timeout_secs={timeout_secs:?} command_bytes={} command_sha256={}",
             command.len(),
             sha256_bytes(command.as_bytes())
         ),
@@ -2721,8 +2757,9 @@ fn audit_operation(operation: &RemoteOperation) -> String {
             shell,
             command,
             readonly,
+            timeout_secs,
         } => format!(
-            "run_shell_command shell_id={shell_id} shell={shell:?} readonly={readonly} command_bytes={} command_sha256={}",
+            "run_shell_command shell_id={shell_id} shell={shell:?} readonly={readonly} timeout_secs={timeout_secs:?} command_bytes={} command_sha256={}",
             command.len(),
             sha256_bytes(command.as_bytes())
         ),
@@ -3163,6 +3200,7 @@ mod tests {
                     shell: ShellKind::WindowsPowerShell,
                     command: "Get-NetTCPConnection".to_owned(),
                     readonly: true,
+                    timeout_secs: None,
                 },
                 None,
             )
@@ -3254,6 +3292,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Restart-Computer".to_owned(),
             readonly: false,
+            timeout_secs: None,
         };
         let approval_id = ApprovalId::new();
         let request = core
@@ -3299,6 +3338,7 @@ mod tests {
             shell: ShellKind::WindowsPowerShell,
             command: "Set-ItemProperty HKCU:\\Software\\RemoteOps Enabled 1".to_owned(),
             readonly: true,
+            timeout_secs: None,
         };
 
         assert!(matches!(
@@ -3847,7 +3887,7 @@ mod tests {
     fn target_context_gates_visual_operations_before_transport() {
         let (mut core, session_id) = core_with_connection();
         assert!(matches!(core.prepare_request(session_id, EventSource::Ai,
-            RemoteOperation::VisualObserve { include_screenshot: true, include_ui_tree: true }, None),
+            RemoteOperation::VisualObserve { include_screenshot: true, include_ui_tree: true, display_id: None }, None),
             Err(ApplicationError::Remote { code, .. }) if code == "host_context_unknown"));
         assert!(
             core.prepare_request(
@@ -3900,6 +3940,7 @@ mod tests {
         let observe = RemoteOperation::VisualObserve {
             include_screenshot: false,
             include_ui_tree: false,
+            display_id: None,
         };
         assert!(
             core.prepare_request(session_id, EventSource::Ai, observe.clone(), None)
@@ -4923,6 +4964,7 @@ mod tests {
                     shell: ShellKind::WindowsPowerShell,
                     command: "Get-Process".to_owned(),
                     readonly: true,
+                    timeout_secs: None,
                 },
                 approval_id: None,
                 payload_base64: None,
@@ -5031,6 +5073,7 @@ mod tests {
                             shell: ShellKind::WindowsPowerShell,
                             command: "Get-Process".to_owned(),
                             readonly: true,
+                            timeout_secs: None,
                         },
                         approval_id: None,
                         payload_base64: None,
@@ -5231,6 +5274,7 @@ mod tests {
                 size: 128,
                 sha256: "a".repeat(64),
                 overwrite: true,
+                executable: false,
             },
             RemoteOperation::BeginUploadFile {
                 transfer_id,
@@ -5238,6 +5282,7 @@ mod tests {
                 size: 128,
                 sha256: "a".repeat(64),
                 overwrite: false,
+                executable: true,
             },
             RemoteOperation::DownloadFile {
                 remote_path: secret_path.to_owned(),
@@ -5348,5 +5393,121 @@ mod resource_wait_tests {
             }))
             .unwrap();
         assert_eq!(waiter.await.unwrap().unwrap().response.request_id, id);
+    }
+
+    #[test]
+    fn operation_wait_budget_aligns_resource_calls_and_command_timeouts() {
+        let call = RemoteOperation::CallResourceTool {
+            instance_id: "inst-1".to_owned(),
+            tool_name: "run_report".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        assert_eq!(operation_wait_budget(&call), TokioDuration::from_secs(315));
+
+        let default_cmd = RemoteOperation::RunCommand {
+            shell: remoteops_domain::ShellKind::System,
+            command: "uname -a".to_owned(),
+            readonly: true,
+            timeout_secs: None,
+        };
+        assert_eq!(
+            operation_wait_budget(&default_cmd),
+            TokioDuration::from_secs(150)
+        );
+
+        let clamped_low = RemoteOperation::RunCommand {
+            shell: remoteops_domain::ShellKind::System,
+            command: "echo hi".to_owned(),
+            readonly: false,
+            timeout_secs: Some(0),
+        };
+        assert_eq!(
+            operation_wait_budget(&clamped_low),
+            TokioDuration::from_secs(31)
+        );
+
+        let long_cmd = RemoteOperation::RunCommand {
+            shell: remoteops_domain::ShellKind::System,
+            command: "cargo test".to_owned(),
+            readonly: false,
+            timeout_secs: Some(600),
+        };
+        assert_eq!(
+            operation_wait_budget(&long_cmd),
+            TokioDuration::from_secs(630)
+        );
+
+        let clamped_high = RemoteOperation::RunCommand {
+            shell: remoteops_domain::ShellKind::System,
+            command: "cargo test".to_owned(),
+            readonly: false,
+            timeout_secs: Some(9_999),
+        };
+        assert_eq!(
+            operation_wait_budget(&clamped_high),
+            TokioDuration::from_secs(630)
+        );
+
+        let long_shell = RemoteOperation::RunShellCommand {
+            shell_id: remoteops_domain::ShellId::new(),
+            shell: remoteops_domain::ShellKind::System,
+            command: "make build".to_owned(),
+            readonly: false,
+            timeout_secs: Some(450),
+        };
+        assert_eq!(
+            operation_wait_budget(&long_shell),
+            TokioDuration::from_mins(8)
+        );
+
+        assert_eq!(
+            operation_wait_budget(&RemoteOperation::ListProcesses),
+            TokioDuration::from_mins(3)
+        );
+        assert_eq!(
+            operation_wait_budget(&RemoteOperation::StartResourceTool {
+                tool_id: "tool".to_owned(),
+                version: "1.0.0".to_owned(),
+                sha256: "a".repeat(64),
+            }),
+            TokioDuration::from_mins(3)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_resource_tool_budget_allows_300s_execution_without_premature_timeout() {
+        let id = RequestId::new();
+        let session = SessionId::new();
+        let (sender, receiver) = oneshot::channel();
+        let pending = PendingOperation {
+            request_id: id,
+            receiver,
+            registration: PendingRegistration {
+                request_id: id,
+                pending: Arc::new(PendingRegistry::default()),
+            },
+        };
+        let call = RemoteOperation::CallResourceTool {
+            instance_id: "inst-1".to_owned(),
+            tool_name: "slow_query".to_owned(),
+            arguments: serde_json::json!({}),
+        };
+        let waiter = tokio::spawn(pending.wait_for(operation_wait_budget(&call)));
+        tokio::task::yield_now().await;
+        tokio::time::advance(TokioDuration::from_mins(5)).await;
+        assert!(!waiter.is_finished());
+        sender
+            .send(Ok(RemoteResponse {
+                request_id: id,
+                session_id: session,
+                exit_code: Some(0),
+                summary: "done".into(),
+                error_code: None,
+                payload_base64: None,
+                sha256: None,
+                details: None,
+            }))
+            .unwrap();
+        assert_eq!(waiter.await.unwrap().unwrap().response.summary, "done");
     }
 }

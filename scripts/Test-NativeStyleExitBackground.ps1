@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <# .SYNOPSIS 用实际原生 PNG 像素验证退出提示正文与卡片底色一致，支持旧版负对照。 #>
 [CmdletBinding()]
 param(
@@ -21,7 +21,7 @@ New-Item -ItemType Directory -Path $output|Out-Null
 $checks=[Collections.Generic.List[object]]::new();$frames=[Collections.Generic.List[object]]::new();$failure=$null
 $start=[Diagnostics.ProcessStartInfo]::new($exe);$start.UseShellExecute=$false;$start.WorkingDirectory=$output
 foreach($name in @('APPDATA','LOCALAPPDATA','TEMP','TMP')){$directory=Join-Path $output $name.ToLowerInvariant();New-Item -ItemType Directory -Path $directory|Out-Null;$start.Environment[$name]=$directory}
-foreach($key in @($start.Environment.Keys)){if($key -match '^(REMOTEOPS_|JLAI_)'){$null=$start.Environment.Remove($key)}}
+foreach($key in @($start.Environment.Keys)){if($key -match '^REMOTEOPS_'){$null=$start.Environment.Remove($key)}}
 $app=[Diagnostics.Process]::Start($start);$identity=$app.StartTime.ToUniversalTime().ToString('o')
 function Client([string]$Action='Snapshot',[int]$Id=0,[string]$Path){
     $parameters=@{Action=$Action;ProcessId=$app.Id;ProcessStartUtc=$identity;ExpectedHash=$ExpectedHash;ExpectedVersion=[Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductVersion;ControlId=$Id}

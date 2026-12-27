@@ -393,6 +393,7 @@
   "controller.operation.visual_send_input": "Send desktop input",
   "controller.operation.visual_invoke": "Invoke UI control action: {action}",
   "controller.operation.visual_observe": "Observe desktop window state",
+  "controller.operation.visual_focus_window": "Focus target window",
   "controller.operation.visual_wait_for": "Wait for desktop UI state",
   "controller.operation.visual_stop": "Stop visual session",
   "controller.operation.fill_browser_password": "Fill bound browser password field",
