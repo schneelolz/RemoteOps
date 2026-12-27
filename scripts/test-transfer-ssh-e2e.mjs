@@ -204,7 +204,7 @@ async function main(options) {
     }
     check('fixed_plink_source_hash', sha256(await fs.readFile(options.plink)) === plinkHash);
     fixture = await fs.mkdtemp(path.join(tempParent, 'remoteops-transfer-ssh-e2e-'));
-    cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(REMOTEOPS_|JLAI_)/i.test(key)));
+    cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^REMOTEOPS_/i.test(key)));
     // 新建目录中还没有秘密：先建立并实读核验当前用户专用继承 ACL，再写配置和密码。
     const privacy = await command('pwsh.exe', ['-NoProfile', '-Command',
       `$p=${ps(fixture)}; $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User; `

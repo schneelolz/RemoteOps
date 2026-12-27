@@ -22,9 +22,9 @@ RemoteOps Relay 负责配对、审批、人工接管、键鼠、断开和媒体�
 {
   "schema_version": 1,
   "releases": [
-    { "product": "jlai-desktop-online", "os": "windows", "arch": "x86_64", "version": "0.4.0-jlai.39" },
-    { "product": "jlai-human-desktop", "os": "windows", "arch": "x86_64", "version": "0.1.0-preview.15" },
-    { "product": "jlai-mcp", "os": "windows", "arch": "x86_64", "version": "0.2.0-preview.35" }
+    { "product": "remoteops-agent-gui", "os": "windows", "arch": "x86_64", "version": "0.2.0-preview.38" },
+    { "product": "remoteops-desktop", "os": "windows", "arch": "x86_64", "version": "0.1.0-preview.22" },
+    { "product": "remoteops-mcp", "os": "windows", "arch": "x86_64", "version": "0.2.0-preview.42" }
   ]
 }
 ```

@@ -74,7 +74,7 @@ function storedZip() {
 
 async function main(args) {
   const report = { sdk_version: sdkVersion, ajv_version: '8.17.1', passed: false, checks: [] };
-  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(REMOTEOPS_|JLAI_)/i.test(key)));
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^REMOTEOPS_/i.test(key)));
   const clients = [];
   let child;
   let closed;

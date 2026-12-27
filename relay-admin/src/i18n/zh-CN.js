@@ -867,7 +867,7 @@ export default {
     colOs: "系统（os）",
     colArch: "架构（arch）",
     colVersion: "最新版本号（SemVer）",
-    productPlaceholder: "如 remoteops-mcp / jlai-mcp",
+    productPlaceholder: "如 remoteops-mcp / custom-mcp",
     productAriaLabel: "产品标识",
     osAriaLabel: "系统",
     archAriaLabel: "架构",
@@ -877,7 +877,7 @@ export default {
     savedNotice:
       "已保存并写入 release-catalog.json，新连接的 Agent、MCP 和运维端将立即收到最新版本公告。",
     customEditionNote:
-      "定制版请填写对应产品标识（如 jlai-desktop-online、jlai-mcp、jlai-human-desktop）。",
+      "定制版请填写对应产品标识（如 custom-agent、custom-mcp、custom-desktop）。",
     saveBtn: "保存版本公告",
     loadFailed: "版本目录读取失败",
     saveFailed: "版本目录保存失败",

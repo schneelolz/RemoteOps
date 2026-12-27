@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)]
     [string]$Executable,
@@ -42,7 +42,7 @@ $results = foreach ($case in $cases) {
     $info.StandardErrorEncoding = [Text.UTF8Encoding]::new($false)
     # 定制产品把诊断写到用户目录；同时隔离其配置和日志，避免使用现场资料。
     foreach ($name in @($info.EnvironmentVariables.Keys)) {
-        if ($name -match '^(REMOTEOPS|JLAI)_') { $info.EnvironmentVariables.Remove($name) }
+        if ($name -match '^REMOTEOPS_') { $info.EnvironmentVariables.Remove($name) }
     }
     $info.EnvironmentVariables['LOCALAPPDATA'] = Join-Path $runDirectory 'localappdata'
     $process = New-Object System.Diagnostics.Process

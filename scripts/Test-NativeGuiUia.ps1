@@ -76,7 +76,7 @@ try {
     $startInfo.ArgumentList.Add('--report')
     $startInfo.ArgumentList.Add($applicationReport)
     foreach ($name in @($startInfo.Environment.Keys)) {
-        if ($name -match '^(REMOTEOPS|JLAI)_') { $startInfo.Environment.Remove($name) | Out-Null }
+        if ($name -match '^REMOTEOPS_') { $startInfo.Environment.Remove($name) | Out-Null }
     }
     foreach ($name in @('LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP')) {
         $path = Join-Path $caseDirectory $name.ToLowerInvariant()

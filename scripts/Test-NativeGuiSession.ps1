@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <#
 .SYNOPSIS
 监视独立原生小样的真实会话重连与窗口 DPI，使用标记文件协调人工或客户端操作。
@@ -516,7 +516,7 @@ public static class RemoteOpsNativeSessionProbe
     $startInfo.WindowStyle = [Diagnostics.ProcessWindowStyle]::Normal
     foreach ($argument in @('--demo', '--report', $applicationReportPath, '--stress-lines', [string]$PressureLines)) { $startInfo.ArgumentList.Add($argument) }
     foreach ($environmentName in @($startInfo.Environment.Keys)) {
-        if ($environmentName -match '^(REMOTEOPS|JLAI)_') { $startInfo.Environment.Remove($environmentName) | Out-Null }
+        if ($environmentName -match '^REMOTEOPS_') { $startInfo.Environment.Remove($environmentName) | Out-Null }
     }
     foreach ($environmentName in @('LOCALAPPDATA', 'APPDATA', 'TEMP', 'TMP')) {
         $isolated = Join-Path $runPath ('isolated/' + $environmentName.ToLowerInvariant())

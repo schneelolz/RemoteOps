@@ -10,12 +10,12 @@ internal static class Program
     private static int Main(string[] args) => RunAsync(args).GetAwaiter().GetResult();
     private static async Task<int> RunAsync(string[] args)
     {
-        if (args.Length != 3) { Console.Error.WriteLine("用法: BridgeHost <Bridge.exe> <grclient|udserver> <初始化配置.json>"); return 2; }
+        if (args.Length != 3) { Console.Error.WriteLine("用法: BridgeHost <Bridge.exe> <client|server> <初始化配置.json>"); return 2; }
         var config = JObject.Parse(File.ReadAllText(args[2]));
         string role = args[1];
-        if (role != "grclient" && role != "udserver") return 2;
+        if (role != "client" && role != "server") return 2;
         string instance = (string?)config["instanceId"] ?? Guid.NewGuid().ToString("N");
-        string capability = role == "grclient" ? "client.currentUser" : "store.summary";
+        string capability = role == "client" ? "client.currentUser" : "store.summary";
         config["role"] = role;
         config["instanceId"] = instance;
         config["protocolVersion"] = 1;
@@ -41,7 +41,7 @@ internal static class Program
                 return new JObject { ["addresses"] = JArray.FromObject(Array.ConvertAll(addresses, address => address.ToString())) };
             }
             if (method != capability) throw new InvalidOperationException("capability_not_allowed");
-            return role == "grclient" ? new JObject { ["userId"] = "demo-user", ["displayName"] = "模拟上机用户", ["simulated"] = true }
+            return role == "client" ? new JObject { ["userId"] = "demo-user", ["displayName"] = "模拟上机用户", ["simulated"] = true }
                 : new JObject { ["storeId"] = "demo-store", ["onlineClients"] = 10, ["simulated"] = true };
         })) {
             bridge.Notification += (method, value) => {

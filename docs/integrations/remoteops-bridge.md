@@ -6,9 +6,9 @@
 
 `apps/remoteops-bridge` 是独立 Rust 程序，产出 `RemoteOpsBridge.exe`，直接链接 `remoteops-agent` 公共库。C# 通过子进程标准输入输出接入，不加载 Rust DLL，也不启动普通 Agent EXE。普通九位码 Agent 可与同机两个不同实例的 Bridge 并存。
 
-`crates/remoteops-bridge-protocol` 定义本机消息；`examples/bridge-csharp-host` 提供 .NET Framework 4.6.2 和 .NET 10 宿主、初始化模板、模拟用户/门店数据及实际 IP 查询。正式 GRClient、UDServer、CafeCenter、AI管家业务本轮没有接入。
+`crates/remoteops-bridge-protocol` 定义本机消息；`examples/bridge-csharp-host` 提供 .NET Framework 4.6.2 和 .NET 10 宿主、初始化模板、模拟用户/业务数据及实际 IP 查询。
 
-门店业务流程：AI管家通过既有 CafeCenter 链路唤起目标；GRClient 或 UDServer 启动 Bridge，将就绪控制码经受保护的业务通道交回 AI管家后端。后端使用配套控制端连接 Relay，后续系统查询及业务查询直达目标 Bridge。模型不保存授权码、不直接连接门店。相关业务设计保存在 AI管家项目 `docs/design/RemoteOpsBridge接入方案与实施计划.md`。
+业务集成流程：宿主客户端（`role = "client"`）或业务服务端（`role = "server"`）启动 Bridge，将就绪控制码经受保护的业务通道交回控制后端。后端使用配套控制端连接 Relay，后续系统查询及业务查询直达目标 Bridge。模型不保存授权码、不直接连接现场节点。
 
 ## 控制码与协议
 
@@ -33,15 +33,15 @@
 
 协议支持字符串或整数 ID、超时与 `$/cancelRequest`；默认业务超时 30 秒、并发 16、单条消息最大 256 KiB（含换行）。业务结果另外限制为 240 KiB，为协议外壳预留空间。标准输出只传协议，诊断走标准错误或实例日志。超时、异常或结果未知时不自动重放调用。
 
-控制端类库提供 `describe_host_capabilities`、`query_host_capability` 对应接口；MCP 提供同名工具。业务结果在结构化响应 `details` 中。能力发现包含服务、实例、能力与版本；当前业务扩展只允许声明为只读的查询。输入/输出 Schema 验证实现常用类型、对象字段、必填项、禁用额外字段及数组等子集，不能替代宿主自身业务验证。本轮不创建或发布规划中的 `JLAI.AI.CapabilityProtocol` 包。
+控制端类库提供 `describe_host_capabilities`、`query_host_capability` 对应接口；MCP 提供同名工具。业务结果在结构化响应 `details` 中。能力发现包含服务、实例、能力与版本；当前业务扩展只允许声明为只读的查询。输入/输出 Schema 验证实现常用类型、对象字段、必填项、禁用额外字段及数组等子集，不能替代宿主自身业务验证。
 
 ## 目录、能力与证书
 
-GRClient 默认使用运行账号的 LocalAppData，UDServer 默认使用 ProgramData，可通过绝对 `dataRoot` 显式覆盖。目录继续按角色、实例和 Relay 端点摘要分隔；身份、锁、传输、工具缓存、临时文件、日志、诊断均位于对应实例目录。Bridge 保护实例目录 ACL，拒绝路径中的重解析/符号链接；安装程序仍应妥善管理上级目录。相同实例不能重复启动抢占连接。
+客户端角色（`client`）默认使用运行账号的 LocalAppData，服务端角色（`server`）默认使用 ProgramData，可通过绝对 `dataRoot` 显式覆盖。目录继续按角色、实例和 Relay 端点摘要分隔；身份、锁、传输、工具缓存、临时文件、日志、诊断均位于对应实例目录。Bridge 保护实例目录 ACL，拒绝路径中的重解析/符号链接；安装程序仍应妥善管理上级目录。相同实例不能重复启动抢占连接。
 
 `allowedCapabilities` 支持 `cmd`、`windows_power_shell`、`power_shell`、`ssh`、`serial`、`file_transfer`、`port_probe`、`tcp_exchange`、`tcp_forward`、`system_operations`、`visual`、`resource_tools`、`host_business`。限制同时作用于公告、初始化和执行检查；完全控制也不能开启被宿主禁用的能力。
 
-默认只读、无桌面。初始化传入 `readOnly:false` 时，Bridge 将以完全控制作为 Agent 权限上限，并为新绑定自动申请现场默认完全控制；仅显式人工接管或急停期间暂停 AI 写权限，人工远程桌面观察/键鼠操作不影响 MCP 权限，且原生 MCP、OpsCenter 门户控制码与人工远程桌面三个通道权限相互独立。进程内一旦降级为逐项确认，后续不会再次自动申请默认完全控制。UDServer 禁止启用桌面；GRClient 要开启桌面需显式配置 `visualEnabled` 并允许 `visual`。系统身份不自动提高能力。Shell 查询继续使用现有命令分类与授权检查，不是任意代码的操作系统沙箱。
+默认只读、无桌面。初始化传入 `readOnly:false` 时，Bridge 将以完全控制作为 Agent 权限上限，并为新绑定自动申请现场默认完全控制；仅显式人工接管或急停期间暂停 AI 写权限，人工远程桌面观察/键鼠操作不影响 MCP 权限，且原生 MCP、门户控制码与人工远程桌面三个通道权限相互独立。进程内一旦降级为逐项确认，后续不会再次自动申请默认完全控制。`server` 角色禁止启用桌面；`client` 角色要开启桌面需显式配置 `visualEnabled` 并允许 `visual`。系统身份不自动提高能力。Shell 查询继续使用现有命令分类与授权检查，不是任意代码的操作系统沙箱。
 
 信任方式为系统可信根、预置 CA 或固定 SHA-256 指纹。正式 TLS 连接仍检查名称、有效期及指纹；Bridge 不弹窗、不自动信任未知证书。信任错误以 `tls_trust_failed` 返回。授权码、恢复令牌及控制端凭据不得进入命令行或普通日志。
 

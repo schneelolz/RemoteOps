@@ -370,7 +370,7 @@ try {
   await fs.copyFile(options.agent, agentExe);
   // 不复制任何现场配置、身份或凭据；只使用下面生成的回环 fixture。
   expectedHash = createHash('sha256').update(await fs.readFile(agentExe)).digest('hex');
-  cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^(REMOTEOPS_|JLAI_)/i.test(key)));
+  cleanEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^REMOTEOPS_/i.test(key)));
   const token = randomBytes(32).toString('hex');
   const env = { ...cleanEnv, REMOTEOPS_AI_CONTROLLER_TOKEN: token,
     REMOTEOPS_HUMAN_CONTROLLER_TOKEN: randomBytes(32).toString('hex'),

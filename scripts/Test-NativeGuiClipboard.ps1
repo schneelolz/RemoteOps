@@ -1,4 +1,4 @@
-#requires -Version 7.2
+﻿#requires -Version 7.2
 <#
 .SYNOPSIS
 仅测试已校验原生预览进程的复制；自己持锁或延迟 WM_DESTROYCLIPBOARD，不读取他人剪贴板。
@@ -219,7 +219,7 @@ try {
         if((Get-FileHash -LiteralPath $exe).Hash -ine $ExpectedHash -or [Diagnostics.FileVersionInfo]::GetVersionInfo($exe).ProductName -cne 'RemoteOps Native UI Prototype'){throw 'application_identity_mismatch'}
         $start=[Diagnostics.ProcessStartInfo]::new($exe);$start.UseShellExecute=$false;$start.WorkingDirectory=$run
         $start.ArgumentList.Add('--product-demo');$start.ArgumentList.Add('--report');$start.ArgumentList.Add((Join-Path $run 'application-report.json'))
-        foreach($name in @($start.Environment.Keys)){if($name -match '^(REMOTEOPS|JLAI)_'){$start.Environment.Remove($name)|Out-Null}}
+        foreach($name in @($start.Environment.Keys)){if($name -match '^REMOTEOPS_'){$start.Environment.Remove($name)|Out-Null}}
         foreach($name in @('LOCALAPPDATA','APPDATA','TEMP','TMP')){$directory=Join-Path $run $name.ToLowerInvariant();New-Item -ItemType Directory -Path $directory|Out-Null;$start.Environment[$name]=$directory}
         $application=[Diagnostics.Process]::Start($start);$ProcessId=$application.Id;$ProcessStartUtc=$application.StartTime.ToUniversalTime().ToString('o')
         $wait=[Diagnostics.Stopwatch]::StartNew();while($application.MainWindowHandle -eq [IntPtr]::Zero){if($wait.ElapsedMilliseconds -gt 10000 -or $application.HasExited){throw 'main_window_not_ready'};Start-Sleep -Milliseconds 50;$application.Refresh()}
