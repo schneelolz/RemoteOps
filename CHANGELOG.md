@@ -2,6 +2,13 @@
 
 本变更日志区分实际公开发布版本与未发布候选。重新分发的可执行程序独立递增组件版本；GitHub Release 发布前的内部构建不构成公开版本历史，必要的技术过程记录在项目状态和测试资料中。
 
+## [0.2.0-preview.47] - 2026-12-27
+
+- **组件与协议基线**：Agent `0.2.0-preview.47`、RemoteOps Desktop `0.1.0-preview.23`、Controller MCP `0.2.0-preview.42`、Relay `0.2.0-preview.39`、Agent GUI `0.2.0-preview.38`、Agent Service `0.2.0-preview.19`、Controller GUI `0.2.0-preview.12`、Controller CLI `0.2.0-preview.9`、Credential Prompt `0.2.0-preview.9`、Relay Admin `0.1.12`、独立 Skill `0.1.13`，线协议保持 `v20`（兼容 `v17..=22`）。
+- **Apple Silicon macOS 原生人工远程桌面客户端（`RemoteOps-Desktop-macOS-arm64`）**：
+  - 合入 Apple Silicon macOS 原生人工远程桌面客户端（`RemoteOps.Desktop 0.1.0-preview.23`），完善 macOS 剪贴板同步（`clipboard_macos.mm`）、Command/Option 键位适配、VideoToolbox 硬件解码以及 macOS/Windows 人工运维端应用图标。
+  - 打通 macOS 人工运维端打包（`Build-MacosDesktop.sh`）、`.app` 包与原生 ABI 校验（`Test-MacosDesktopBundle.py`）、Mach-O `@rpath` 路径脱敏及 GitHub Release 自动组装发布，随本次 Release 正式产出 `RemoteOps-Desktop-macOS-arm64-0.2.0-preview.47.zip`（全套 6 个归档 + `SHA256SUMS.txt` 共 7 项资产）。
+
 ## [0.2.0-preview.46] - 2026-12-27
 
 - **组件与协议基线**：Agent `0.2.0-preview.46`、Controller MCP `0.2.0-preview.42`、Relay `0.2.0-preview.39`、Agent GUI `0.2.0-preview.38`、Agent Service `0.2.0-preview.19`、Controller GUI `0.2.0-preview.12`、Controller CLI `0.2.0-preview.9`、Credential Prompt `0.2.0-preview.9`、Relay Admin `0.1.12`、独立 Skill `0.1.13`，线协议保持 `v20`（兼容 `v17..=22`）。
