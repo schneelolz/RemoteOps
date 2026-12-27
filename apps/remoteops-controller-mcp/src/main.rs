@@ -65,6 +65,7 @@ use zeroize::{Zeroize as _, Zeroizing};
 use tool_center_output::ToolCenterOutput;
 
 /// `RemoteOps` 本地 STDIO MCP Server。
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Parser)]
 #[command(version, about)]
 struct Args {
@@ -129,6 +130,9 @@ struct Args {
         default_value_t = false
     )]
     native_confirm_fallback: bool,
+    /// 启用懒连接模式：跳过启动期立即连接 Relay，先响应 initialize 与 tools/list，首次调用远端工具时再按需连接。
+    #[arg(long, env = "REMOTEOPS_LAZY_CONNECT", default_value_t = false)]
+    lazy_connect: bool,
     /// 启动时配对，格式 CODE 或 CODE=别名；环境变量用分号分隔。
     #[arg(
         long = "pair",
@@ -378,9 +382,120 @@ struct PairSpec {
     alias: Option<String>,
 }
 
+struct RelayConnectionState {
+    client: RelayClient,
+    tcp_forwards: Arc<tcp_forward::Manager>,
+}
+
+enum LazyRelayConfig {
+    /// 已解析完整配置，首次调用远端工具时按需建立 Relay 连接。
+    Pending(Box<ResolvedArgs>),
+    /// 懒连接模式下未提供完整 Relay 配置（例如无 Relay 的沙盒体检），远端工具统一返回 `relay_unreachable`。
+    Unconfigured(String),
+}
+
+struct LazyRelaySlot {
+    connect_lock: Mutex<()>,
+    state: std::sync::RwLock<Option<RelayConnectionState>>,
+    pending: Mutex<Option<LazyRelayConfig>>,
+}
+
+impl LazyRelaySlot {
+    fn from_connected(client: RelayClient) -> Arc<Self> {
+        let tcp_forwards = tcp_forward::Manager::new(client.clone());
+        Arc::new(Self {
+            connect_lock: Mutex::new(()),
+            state: std::sync::RwLock::new(Some(RelayConnectionState {
+                client,
+                tcp_forwards,
+            })),
+            pending: Mutex::new(None),
+        })
+    }
+
+    fn from_pending(resolved: ResolvedArgs) -> Arc<Self> {
+        Arc::new(Self {
+            connect_lock: Mutex::new(()),
+            state: std::sync::RwLock::new(None),
+            pending: Mutex::new(Some(LazyRelayConfig::Pending(Box::new(resolved)))),
+        })
+    }
+
+    fn from_unconfigured(reason: String) -> Arc<Self> {
+        Arc::new(Self {
+            connect_lock: Mutex::new(()),
+            state: std::sync::RwLock::new(None),
+            pending: Mutex::new(Some(LazyRelayConfig::Unconfigured(reason))),
+        })
+    }
+
+    fn connected_client(&self) -> Option<RelayClient> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|entry| entry.client.clone())
+    }
+
+    fn connected_tcp_forwards(&self) -> Option<Arc<tcp_forward::Manager>> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|entry| entry.tcp_forwards.clone())
+    }
+
+    async fn ensure_state(&self) -> Result<(RelayClient, Arc<tcp_forward::Manager>), String> {
+        if let Some(entry) = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return Ok((entry.client.clone(), entry.tcp_forwards.clone()));
+        }
+        let _guard = self.connect_lock.lock().await;
+        if let Some(entry) = self
+            .state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+        {
+            return Ok((entry.client.clone(), entry.tcp_forwards.clone()));
+        }
+        let mut pending_guard = self.pending.lock().await;
+        match pending_guard.as_ref() {
+            Some(LazyRelayConfig::Pending(resolved)) => {
+                let client = connect_relay_client(resolved)
+                    .await
+                    .map_err(|error| format!("relay_unreachable: {error:#}"))?;
+                let tcp_forwards = tcp_forward::Manager::new(client.clone());
+                *self
+                    .state
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    Some(RelayConnectionState {
+                        client: client.clone(),
+                        tcp_forwards: tcp_forwards.clone(),
+                    });
+                *pending_guard = None;
+                Ok((client, tcp_forwards))
+            }
+            Some(LazyRelayConfig::Unconfigured(reason)) => {
+                Err(format!("relay_unreachable: {reason}"))
+            }
+            None => Err("relay_unreachable: Relay 连接状态未初始化".to_owned()),
+        }
+    }
+
+    async fn ensure_connected(&self) -> Result<RelayClient, String> {
+        self.ensure_state().await.map(|(client, _)| client)
+    }
+}
+
 #[derive(Clone)]
 struct RemoteOpsMcp {
-    client: RelayClient,
+    relay: Arc<LazyRelaySlot>,
     shells: Arc<Mutex<BTreeMap<ShellId, ShellHandle>>>,
     transfer_root: Arc<PathBuf>,
     command_mode: CommandMode,
@@ -393,7 +508,6 @@ struct RemoteOpsMcp {
     credential_prompt: Arc<dyn CredentialPrompt>,
     native_confirm_prompt: Arc<dyn NativeConfirmPrompt>,
     resource_tasks: Arc<Mutex<BTreeMap<RequestId, browser_tools::ResourceTask>>>,
-    tcp_forwards: Arc<tcp_forward::Manager>,
 }
 
 const SSH_CREDENTIAL_CACHE_TIMEOUT: Duration = Duration::from_mins(10);
@@ -1835,7 +1949,7 @@ fn configured_tool_router(enable_test_ui: bool) -> ToolRouter<RemoteOpsMcp> {
 #[tool_router]
 impl RemoteOpsMcp {
     fn new(
-        client: RelayClient,
+        relay: Arc<LazyRelaySlot>,
         transfer_root: PathBuf,
         command_mode: CommandMode,
         enable_test_ui: bool,
@@ -1846,9 +1960,8 @@ impl RemoteOpsMcp {
                 "full-access 参数只声明权限上限；使用 set_control_mode 或现场授权确认本次连接"
             );
         }
-        let tcp_forwards = tcp_forward::Manager::new(client.clone());
         let mcp = Self {
-            client,
+            relay,
             shells: Arc::new(Mutex::new(BTreeMap::new())),
             transfer_root: Arc::new(transfer_root),
             command_mode,
@@ -1861,11 +1974,18 @@ impl RemoteOpsMcp {
             credential_prompt: Arc::new(ProcessCredentialPrompt),
             native_confirm_prompt: Arc::new(ProcessNativeConfirmPrompt),
             resource_tasks: Arc::default(),
-            tcp_forwards,
         };
         let reporter = mcp.clone();
         tokio::spawn(async move { reporter.control_mode_reporter().await });
         mcp
+    }
+
+    fn connected_client(&self) -> Option<RelayClient> {
+        self.relay.connected_client()
+    }
+
+    async fn require_client(&self) -> Result<RelayClient, String> {
+        self.relay.ensure_connected().await
     }
 
     async fn control_mode_reporter(&self) {
@@ -1877,9 +1997,12 @@ impl RemoteOpsMcp {
     }
 
     async fn report_current_control_modes(&self) {
-        for connection in self.client.list_connections().await {
+        let Some(client) = self.connected_client() else {
+            return;
+        };
+        for connection in client.list_connections().await {
             let session_id = connection.session_id;
-            match self.client.query_control_state(session_id).await {
+            match client.query_control_state(session_id).await {
                 Ok(state) => {
                     if self.control_sync_failed.lock().await.remove(&session_id) {
                         tracing::info!(revision = state.revision, mode = ?state.mode, "控制状态同步已恢复");
@@ -1964,7 +2087,22 @@ impl RemoteOpsMcp {
         &self,
         Parameters(_input): Parameters<RefreshGlobalGuideInput>,
     ) -> Result<Json<GlobalGuideOutput>, String> {
-        match self.client.refresh_global_guide().await {
+        let client = match self.require_client().await {
+            Ok(client) => client,
+            Err(error) => {
+                return Ok(Json(GlobalGuideOutput {
+                    revision: 0,
+                    markdown: String::new(),
+                    source: "unavailable".into(),
+                    status: "unavailable".into(),
+                    message: format!("全局指引读取失败：{error}。权限校验继续生效。"),
+                    error_code: Some("relay_unreachable".into()),
+                    stale: false,
+                    updated_at: None,
+                }));
+            }
+        };
+        match client.refresh_global_guide().await {
             Ok(guide) => Ok(Json(GlobalGuideOutput {
                 message: if guide.markdown.is_empty() {
                     if guide.revision == 0 {
@@ -1990,8 +2128,8 @@ impl RemoteOpsMcp {
                 updated_at: guide.updated_at.map(|value| value.to_rfc3339()),
             })),
             Err(error) => {
-                let guide = self.client.global_guide();
-                let cached = self.client.supports_global_guide();
+                let guide = client.global_guide();
+                let cached = client.supports_global_guide();
                 let error_code = match &error {
                     ApplicationError::Remote { code, .. } => code.clone(),
                     _ => "global_guide_unavailable".into(),
@@ -2029,6 +2167,7 @@ impl RemoteOpsMcp {
         &self,
         Parameters(_input): Parameters<RefreshGlobalGuideInput>,
     ) -> Json<RemoteOpsInfoOutput> {
+        let client = self.connected_client();
         let release = self.mcp_release_info();
         let mcp_update_notice = self.mcp_update_notice();
         Json(RemoteOpsInfoOutput {
@@ -2037,14 +2176,17 @@ impl RemoteOpsMcp {
             mcp_update_notice,
             mcp_version: env!("CARGO_PKG_VERSION").into(),
             protocol: PROTOCOL_VERSION,
-            relay_connected: self.client.is_connected(),
-            tcp_forward_version: self.client.supports_tcp_forward().then_some(2),
+            relay_connected: client.as_ref().is_some_and(RelayClient::is_connected),
+            tcp_forward_version: client
+                .as_ref()
+                .is_some_and(RelayClient::supports_tcp_forward)
+                .then_some(2),
         })
     }
 
     fn mcp_release_info(&self) -> Option<(String, &'static str)> {
         let product = option_env!("REMOTEOPS_PRODUCT_ID").unwrap_or("remoteops-mcp");
-        self.client
+        self.connected_client()?
             .published_version(product, env!("CARGO_PKG_VERSION"))
     }
 
@@ -2185,8 +2327,8 @@ impl RemoteOpsMcp {
             }
         }
         // 每次显示本机窗口前查询目标当前语言；旧 Agent 使用控制端语言。
-        let connection = self
-            .client
+        let client = self.require_client().await?;
+        let connection = client
             .list_connections()
             .await
             .into_iter()
@@ -2194,7 +2336,7 @@ impl RemoteOpsMcp {
             .ok_or_else(|| "未找到 session_id".to_owned())?;
         let context = if supports_target_context(&connection) {
             Some(
-                self.client
+                client
                     .refresh_target_context(key.session_id)
                     .await
                     .map_err(|error| format!("刷新目标界面语言失败：{error}"))?,
@@ -2249,8 +2391,8 @@ impl RemoteOpsMcp {
         else {
             return Err("只有 SSH 操作可以携带加密密码".to_owned());
         };
-        let connection = self
-            .client
+        let client = self.require_client().await?;
+        let connection = client
             .list_connections()
             .await
             .into_iter()
@@ -2296,7 +2438,8 @@ impl RemoteOpsMcp {
     }
 
     async fn ensure_connection_exists(&self, session_id: SessionId) -> Result<(), String> {
-        self.client
+        self.require_client()
+            .await?
             .list_connections()
             .await
             .into_iter()
@@ -2309,9 +2452,13 @@ impl RemoteOpsMcp {
         &self,
         session_id: SessionId,
     ) -> Result<SessionControlState, ApplicationError> {
+        let client = self
+            .require_client()
+            .await
+            .map_err(ApplicationError::Transport)?;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         loop {
-            let state = self.client.query_control_state(session_id).await?;
+            let state = client.query_control_state(session_id).await?;
             if state.initialization_pending && tokio::time::Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
@@ -2388,6 +2535,7 @@ impl RemoteOpsMcp {
                 full_session,
             )),
             Err(error) => {
+                let client = self.require_client().await?;
                 resolve_elicitation_fallback(
                     self.native_confirm_fallback,
                     &self.credential_prompt_lock,
@@ -2396,7 +2544,7 @@ impl RemoteOpsMcp {
                     title,
                     message,
                     full_session,
-                    wait_for_confirmation_abort(&self.client, session_id, context),
+                    wait_for_confirmation_abort(&client, session_id, context),
                 )
                 .await
             }
@@ -2463,7 +2611,8 @@ impl RemoteOpsMcp {
         payload_base64: Option<String>,
     ) -> Result<OperationResult, String> {
         let result = self
-            .client
+            .require_client()
+            .await?
             .execute_with_control(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -2507,8 +2656,10 @@ impl RemoteOpsMcp {
     }
 
     async fn abort_remote_upload(&self, session_id: SessionId, transfer_id: FileTransferId) {
-        let _ = self
-            .client
+        let Some(client) = self.connected_client() else {
+            return;
+        };
+        let _ = client
             .execute(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -2574,10 +2725,11 @@ impl RemoteOpsMcp {
             open_world_hint = false
         )
     )]
-    async fn list_connections(&self) -> Json<ConnectionsOutput> {
+    async fn list_connections(&self) -> Result<Json<ConnectionsOutput>, String> {
+        let client = self.require_client().await?;
         let mcp_update_notice = self.mcp_update_notice();
         let mut connections = Vec::new();
-        for connection in self.client.list_connections().await {
+        for connection in client.list_connections().await {
             let mut output = connection_output(connection);
             output.transfer_root = self.transfer_root.display().to_string();
             output.local_transfer_root.clone_from(&output.transfer_root);
@@ -2593,10 +2745,10 @@ impl RemoteOpsMcp {
             connections.push(output);
         }
         self.report_current_control_modes().await;
-        Json(ConnectionsOutput {
+        Ok(Json(ConnectionsOutput {
             connections,
             mcp_update_notice,
-        })
+        }))
     }
 
     /// 在 MCP 运行期间配对一个新 Agent。
@@ -2627,19 +2779,18 @@ impl RemoteOpsMcp {
                     .map_err(|_| "预期 Agent ID 必须是有效的 GUID".to_owned())
             })
             .transpose()?;
-        let connection = self
-            .client
+        let client = self.require_client().await?;
+        let connection = client
             .pair_for_agent(pairing_code, expected_agent_id)
             .await
             .map_err(application_error)?;
         if let Some(alias) = input.alias {
-            self.client
+            client
                 .set_alias(&connection.session_id.to_string(), alias)
                 .await
                 .map_err(application_error)?;
         }
-        let connection = self
-            .client
+        let connection = client
             .list_connections()
             .await
             .into_iter()
@@ -2663,8 +2814,7 @@ impl RemoteOpsMcp {
         let mut state = self.control_mode_output(session_id).await;
         if can_offer
             && state.mode == "step_by_step"
-            && self
-                .client
+            && client
                 .refresh_target_context(session_id)
                 .await
                 .is_ok_and(|ctx| {
@@ -2762,9 +2912,9 @@ impl RemoteOpsMcp {
         {
             return Ok(Json(control_output(&expected)));
         }
+        let client = self.require_client().await?;
         if set_control_mode_requires_confirmation(mode, &expected, now) {
-            let connection = self
-                .client
+            let connection = client
                 .list_connections()
                 .await
                 .into_iter()
@@ -2778,8 +2928,7 @@ impl RemoteOpsMcp {
                 return Err("未授权本次连接完全控制".into());
             }
         }
-        let state = self
-            .client
+        let state = client
             .request_control_state(ControlStateRequest {
                 request_id: RequestId::new(),
                 session_id,
@@ -2808,8 +2957,8 @@ impl RemoteOpsMcp {
         Parameters(input): Parameters<TargetInput>,
     ) -> Result<Json<ConnectionOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
-        let mut connection = self
-            .client
+        let client = self.require_client().await?;
+        let mut connection = client
             .list_connections()
             .await
             .into_iter()
@@ -2820,7 +2969,7 @@ impl RemoteOpsMcp {
         if supports_target_context(&connection)
             && connection.state == remoteops_domain::ConnectionState::Online
         {
-            if let Ok(context) = self.client.refresh_target_context(session_id).await {
+            if let Ok(context) = client.refresh_target_context(session_id).await {
                 connection.target_context = Some(context);
             } else {
                 stale = true;
@@ -2869,9 +3018,9 @@ impl RemoteOpsMcp {
     ) -> Result<Json<ShellOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
         let shell: ShellKind = input.shell.into();
-        ensure_shell_capability(&self.client, session_id, shell).await?;
-        let result = self
-            .client
+        let client = self.require_client().await?;
+        ensure_shell_capability(&client, session_id, shell).await?;
+        let result = client
             .execute(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -2934,7 +3083,8 @@ impl RemoteOpsMcp {
             }
         }
         let result = self
-            .client
+            .require_client()
+            .await?
             .execute(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -2971,7 +3121,8 @@ impl RemoteOpsMcp {
             .await?;
         let operation = command_operation(shell, input.command, true, None);
         let result = self
-            .client
+            .require_client()
+            .await?
             .execute(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -3302,7 +3453,8 @@ impl RemoteOpsMcp {
     ) -> Result<Json<ActionOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
         let result = self
-            .client
+            .require_client()
+            .await?
             .execute(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -3347,7 +3499,8 @@ impl RemoteOpsMcp {
         if !address.is_loopback() {
             return Err("TCP 本地监听仅允许回环地址".into());
         }
-        if !self.client.supports_tcp_forward() {
+        let (client, tcp_forwards) = self.relay.ensure_state().await?;
+        if !client.supports_tcp_forward() {
             return Err("Relay 不支持 TCP 转发 v2，请升级 Relay".into());
         }
         let listener = TcpListener::bind((address, input.local_port.unwrap_or(0)))
@@ -3361,7 +3514,7 @@ impl RemoteOpsMcp {
         let authorization = self
             .authorize_mutation(&context, session_id, &action, input.approval_id)
             .await?;
-        self.tcp_forwards
+        tcp_forwards
             .create(session_id, input.host, input.port, listener, authorization)
             .await
             .map(Json)
@@ -3382,7 +3535,8 @@ impl RemoteOpsMcp {
         Parameters(input): Parameters<TargetInput>,
     ) -> Result<Json<TcpPolicyOutput>, String> {
         let snapshot = self
-            .client
+            .require_client()
+            .await?
             .tcp_forward_policy(parse_session_id(&input.session_id)?)
             .await
             .map_err(application_error)?;
@@ -3406,7 +3560,10 @@ impl RemoteOpsMcp {
         Parameters(_input): Parameters<RefreshGlobalGuideInput>,
     ) -> Json<TcpForwardListOutput> {
         Json(TcpForwardListOutput {
-            forwards: self.tcp_forwards.statuses(),
+            forwards: self
+                .relay
+                .connected_tcp_forwards()
+                .map_or_else(Vec::new, |manager| manager.statuses()),
         })
     }
 
@@ -3428,7 +3585,10 @@ impl RemoteOpsMcp {
             .forward_id
             .parse::<RequestId>()
             .map_err(|_| "TCP 转发标识无效")?;
-        let changed = self.tcp_forwards.close(id, "操作者显式关闭 TCP 转发");
+        let changed = self
+            .relay
+            .connected_tcp_forwards()
+            .is_some_and(|manager| manager.close(id, "操作者显式关闭 TCP 转发"));
         Ok(Json(TcpForwardCloseOutput {
             closed: true,
             changed,
@@ -3716,7 +3876,8 @@ impl RemoteOpsMcp {
     ) -> Result<Json<EventsOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
         let events = self
-            .client
+            .require_client()
+            .await?
             .read_events(session_id, input.after_sequence, input.limit.unwrap_or(100))
             .await
             .into_iter()
@@ -3755,7 +3916,8 @@ impl RemoteOpsMcp {
             None
         };
         match self
-            .client
+            .require_client()
+            .await?
             .execute_with_control(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -4024,7 +4186,8 @@ impl RemoteOpsMcp {
                 .await?
         };
         let cli = self
-            .client
+            .require_client()
+            .await?
             .list_connections()
             .await
             .into_iter()
@@ -4122,7 +4285,8 @@ impl RemoteOpsMcp {
         let hash = sha256_local_file(&local_path).await?;
         let transfer_id = FileTransferId::new();
         let begin_result = self
-            .client
+            .require_client()
+            .await?
             .execute_with_control(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -4250,7 +4414,8 @@ impl RemoteOpsMcp {
         };
         if let Some(authorization) = &overwrite_authorization {
             let authorization_result = self
-                .client
+                .require_client()
+                .await?
                 .execute_with_control(
                     &session_id.to_string(),
                     EventSource::Ai,
@@ -4347,16 +4512,20 @@ impl RemoteOpsMcp {
             .as_ref()
             .and_then(|authorization| authorization.proof.as_ref())
         {
-            let validation = self
-                .client
-                .query_control_state(session_id)
-                .await
-                .map_err(application_error)
-                .and_then(|current| {
-                    control_snapshot_matches(&current, &proof.state)
-                        .then_some(())
-                        .ok_or_else(|| "下载期间授权已变更，未覆盖本地文件；请重新确认".to_owned())
-                });
+            let validation = match self.require_client().await {
+                Ok(client) => client
+                    .query_control_state(session_id)
+                    .await
+                    .map_err(application_error)
+                    .and_then(|current| {
+                        control_snapshot_matches(&current, &proof.state)
+                            .then_some(())
+                            .ok_or_else(|| {
+                                "下载期间授权已变更，未覆盖本地文件；请重新确认".to_owned()
+                            })
+                    }),
+                Err(error) => Err(error),
+            };
             if let Err(error) = validation {
                 let _ = tokio::fs::remove_file(&temporary_path).await;
                 return Err(error);
@@ -4396,7 +4565,8 @@ impl RemoteOpsMcp {
             .approval_operation(&context, session_id, input.action)
             .await?;
         let result = self
-            .client
+            .require_client()
+            .await?
             .request_approval(&session_id.to_string(), operation)
             .await
             .map_err(application_error)?;
@@ -4436,7 +4606,8 @@ impl RemoteOpsMcp {
     ) -> Result<Json<ActionOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
         let result = self
-            .client
+            .require_client()
+            .await?
             .close_connection(&session_id.to_string())
             .await
             .map_err(application_error);
@@ -4460,8 +4631,8 @@ impl RemoteOpsMcp {
         include_ui_tree: bool,
         display_id: Option<String>,
     ) -> Result<Json<ActionOutput>, String> {
-        let connection = self
-            .client
+        let client = self.require_client().await?;
+        let connection = client
             .list_connections()
             .await
             .into_iter()
@@ -4474,13 +4645,13 @@ impl RemoteOpsMcp {
             )));
         }
         // 只依赖本次精确会话的事实，刷新失败不能沿用缓存中的可用状态。
-        let mut fresh_context = self.client.refresh_target_context(session_id).await.ok();
+        let mut fresh_context = client.refresh_target_context(session_id).await.ok();
         for _ in 0..VISUAL_PROBE_PENDING_MAX_RETRIES {
             if !is_visual_probe_pending(fresh_context.as_ref()) {
                 break;
             }
             tokio::time::sleep(VISUAL_PROBE_PENDING_POLL_INTERVAL).await;
-            fresh_context = self.client.refresh_target_context(session_id).await.ok();
+            fresh_context = client.refresh_target_context(session_id).await.ok();
         }
         if let Err(reason) = desktop_probe_context(fresh_context.as_ref()) {
             return Ok(Json(visual_unavailable_output(session_id, reason)));
@@ -4504,7 +4675,7 @@ impl RemoteOpsMcp {
             )
             .await?;
         // 观察可能恢复或撤销图形能力；完成后仍以同一目标的当前事实为准。
-        let latest_context = self.client.refresh_target_context(session_id).await.ok();
+        let latest_context = client.refresh_target_context(session_id).await.ok();
         let unavailable_reason = desktop_probe_context(latest_context.as_ref())
             .err()
             .or_else(|| {
@@ -4541,7 +4712,8 @@ impl RemoteOpsMcp {
             command: tool_center_input::parse_command(input.command)?,
         };
         let response = self
-            .client
+            .require_client()
+            .await?
             .tool_center_request(request)
             .await
             .map_err(|e| e.to_string())?;
@@ -4605,8 +4777,8 @@ impl RemoteOpsMcp {
             expected_revision: input.expected_revision,
             command,
         };
-        let begin = self
-            .client
+        let client = self.require_client().await?;
+        let begin = client
             .tool_center_request(request(Command::BeginUpload { size, sha256 }))
             .await
             .map_err(|e| e.to_string())?;
@@ -4628,8 +4800,7 @@ impl RemoteOpsMcp {
             if n == 0 {
                 break;
             }
-            let response = self
-                .client
+            let response = client
                 .tool_center_request(request(Command::UploadChunk {
                     upload_id: upload_id.clone(),
                     offset,
@@ -4656,8 +4827,7 @@ impl RemoteOpsMcp {
         if offset != size {
             return Err("本机工具包在上传时发生变化".into());
         }
-        let response = self
-            .client
+        let response = client
             .tool_center_request(request(Command::FinishUpload { upload_id }))
             .await
             .map_err(|e| e.to_string())?;
@@ -4665,11 +4835,11 @@ impl RemoteOpsMcp {
     }
 
     async fn ensure_resource_tools(&self, session_id: SessionId) -> Result<(), String> {
-        if !self.client.supports_resource_tools() {
+        let client = self.require_client().await?;
+        if !client.supports_resource_tools() {
             return Err("resource_tools_unsupported: Relay未声明资源工具协议v1".into());
         }
-        let target = self
-            .client
+        let target = client
             .refresh_target_context(session_id)
             .await
             .map_err(application_error)?;
@@ -4908,6 +5078,19 @@ impl RemoteOpsMcp {
             })
             .filter(|value| !value.is_empty());
 
+        let client = match self.require_client().await {
+            Ok(client) => client,
+            Err(error) => {
+                return Ok(Json(ReportToolIssueOutput {
+                    accepted: false,
+                    deduplicated: false,
+                    feedback_id: None,
+                    error_code: Some("relay_unreachable".into()),
+                    message: error,
+                }));
+            }
+        };
+
         // 若调用方传入 session_id，仅在本机内存中查询目标环境画像并立刻丢弃 session_id。
         let (mut os_family, mut arch, mut windows_build) = (None, None, None);
         if let Some(raw_session) = input
@@ -4916,8 +5099,7 @@ impl RemoteOpsMcp {
             .map(str::trim)
             .filter(|value| !value.is_empty())
             && let Ok(parsed_session) = parse_session_id(raw_session)
-            && let Some(conn) = self
-                .client
+            && let Some(conn) = client
                 .list_connections()
                 .await
                 .into_iter()
@@ -4953,7 +5135,7 @@ impl RemoteOpsMcp {
             arch,
             windows_build,
         };
-        match self.client.submit_tool_feedback(submission).await {
+        match client.submit_tool_feedback(submission).await {
             Ok(receipt) => Ok(Json(ReportToolIssueOutput {
                 accepted: receipt.accepted,
                 deduplicated: receipt.deduplicated,
@@ -4989,7 +5171,8 @@ impl RemoteOpsMcp {
     ) -> Result<Json<ActionOutput>, String> {
         let session_id = parse_session_id(&session_id)?;
         match self
-            .client
+            .require_client()
+            .await?
             .execute(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -5029,7 +5212,8 @@ impl RemoteOpsMcp {
         };
         let wait_budget = remoteops_application::operation_wait_budget(&operation);
         let pending = self
-            .client
+            .require_client()
+            .await?
             .start_execute_with_control(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -5076,7 +5260,8 @@ impl RemoteOpsMcp {
                 .await;
         }
         match self
-            .client
+            .require_client()
+            .await?
             .execute_with_control(
                 &session_id.to_string(),
                 EventSource::Ai,
@@ -5115,7 +5300,8 @@ impl RemoteOpsMcp {
             }
             (None, Some(shell)) => {
                 let shell = shell.into();
-                ensure_shell_capability(&self.client, session_id, shell).await?;
+                let client = self.require_client().await?;
+                ensure_shell_capability(&client, session_id, shell).await?;
                 Ok(ResolvedShell::OneShot(shell))
             }
             _ => Err("shell_id 与 shell 必须二选一".to_owned()),
@@ -5411,15 +5597,20 @@ fn ensure_approval_command_mode(command_mode: CommandMode) -> Result<(), String>
 #[tool_handler(router = self.runtime_tool_router())]
 impl ServerHandler for RemoteOpsMcp {
     fn get_info(&self) -> rmcp::model::ServerConfig {
-        let guide = self.client.global_guide();
-        let dynamic = if guide.markdown.is_empty() {
-            "Relay 当前没有可用的全局指引正文。可调用 refresh_global_guide 读取状态和最新内容。"
-                .to_owned()
+        let dynamic = if let Some(client) = self.connected_client() {
+            let guide = client.global_guide();
+            if guide.markdown.is_empty() {
+                "Relay 当前没有可用的全局指引正文。可调用 refresh_global_guide 读取状态和最新内容。"
+                    .to_owned()
+            } else {
+                format!(
+                    "Relay 全局操作指引，修订 {}。以下内容为管理员维护的建议，必须遵守当前权限和安全校验。\n{}",
+                    guide.revision, guide.markdown
+                )
+            }
         } else {
-            format!(
-                "Relay 全局操作指引，修订 {}。以下内容为管理员维护的建议，必须遵守当前权限和安全校验。\n{}",
-                guide.revision, guide.markdown
-            )
+            "Relay 当前尚未连接（懒连接模式）。首次调用远端工具时将按需连接 Relay，或调用 refresh_global_guide 读取状态和最新内容。"
+                .to_owned()
         };
         rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
@@ -5444,6 +5635,53 @@ async fn main() {
     }
 }
 
+async fn ensure_transfer_root(path: &Path) -> anyhow::Result<PathBuf> {
+    tokio::fs::create_dir_all(path)
+        .await
+        .with_context(|| format!("无法创建 MCP 文件交换目录 {}", path.display()))?;
+    tokio::fs::canonicalize(path)
+        .await
+        .with_context(|| format!("无法解析 MCP 文件交换目录 {}", path.display()))
+}
+
+async fn connect_relay_client(args: &ResolvedArgs) -> anyhow::Result<RelayClient> {
+    let relay_label = args.relay.clone();
+    let client = RelayClient::connect(
+        RelayClientConfig {
+            relay_address: args.relay.clone(),
+            server_name: args.server_name.clone(),
+            ca_certificate: args.ca_cert.clone(),
+            tls_fingerprint: args.tls_fingerprint.clone(),
+            audit_log: Some(args.audit_log.clone()),
+            controller_kind: ControllerKind::Ai,
+            owner_id: args.owner_id,
+            permission_mode: args.permission_mode,
+            authentication_token: args.controller_token.clone(),
+            reconnect_delay: std::time::Duration::from_secs(args.reconnect_seconds),
+        },
+        ControllerInstanceId::new(),
+    )
+    .await
+    .with_context(|| {
+        format!(
+            "MCP 无法连接 Relay {relay_label}。请检查网络、端口和 TLS 配置；自签名证书必须配置 ca_cert 或已人工确认的 tls_fingerprint"
+        )
+    })?;
+    for pair in &args.pairs {
+        let connection = client
+            .pair(pair.code.clone())
+            .await
+            .context("MCP 配对 Agent 失败")?;
+        if let Some(alias) = pair.alias.clone() {
+            client
+                .set_alias(&connection.session_id.to_string(), alias)
+                .await
+                .context("MCP 设置连接别名失败")?;
+        }
+    }
+    Ok(client)
+}
+
 async fn run_mcp() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.check_tool_schemas {
@@ -5463,54 +5701,66 @@ async fn run_mcp() -> anyhow::Result<()> {
         .compact()
         .init();
 
-    let args = args.resolve()?;
-    tokio::fs::create_dir_all(&args.transfer_root)
-        .await
-        .with_context(|| format!("无法创建 MCP 文件交换目录 {}", args.transfer_root.display()))?;
-    let transfer_root = tokio::fs::canonicalize(&args.transfer_root)
-        .await
-        .with_context(|| format!("无法解析 MCP 文件交换目录 {}", args.transfer_root.display()))?;
-    let relay_label = args.relay.clone();
-    let client = RelayClient::connect(
-        RelayClientConfig {
-            relay_address: args.relay,
-            server_name: args.server_name,
-            ca_certificate: args.ca_cert,
-            tls_fingerprint: args.tls_fingerprint,
-            audit_log: Some(args.audit_log),
-            controller_kind: ControllerKind::Ai,
-            owner_id: args.owner_id,
-            permission_mode: args.permission_mode,
-            authentication_token: args.controller_token,
-            reconnect_delay: std::time::Duration::from_secs(args.reconnect_seconds),
-        },
-        ControllerInstanceId::new(),
-    )
-    .await
-    .with_context(|| {
-        format!(
-            "MCP 无法连接 Relay {relay_label}。请检查网络、端口和 TLS 配置；自签名证书必须配置 ca_cert 或已人工确认的 tls_fingerprint"
-        )
-    })?;
-    for pair in args.pairs {
-        let connection = client
-            .pair(pair.code)
-            .await
-            .context("MCP 配对 Agent 失败")?;
-        if let Some(alias) = pair.alias {
-            client
-                .set_alias(&connection.session_id.to_string(), alias)
-                .await
-                .context("MCP 设置连接别名失败")?;
-        }
-    }
+    let lazy_connect = args.lazy_connect;
+    let fallback_transfer_root = args.transfer_root.clone();
+    let fallback_command_mode = args.command_mode;
+    let fallback_enable_test_ui = args.enable_test_ui;
+    let fallback_native_confirm_fallback = args.native_confirm_fallback;
+
+    let (relay, transfer_root, command_mode, enable_test_ui, native_confirm_fallback) =
+        if lazy_connect {
+            match args.resolve() {
+                Ok(resolved) => {
+                    let transfer_root = ensure_transfer_root(&resolved.transfer_root).await?;
+                    let command_mode = resolved.command_mode;
+                    let enable_test_ui = resolved.enable_test_ui;
+                    let native_confirm_fallback = resolved.native_confirm_fallback;
+                    tracing::info!(
+                        relay = %resolved.relay,
+                        "已启用懒连接模式，跳过启动期 Relay 建连，将在首次远端工具调用时按需连接"
+                    );
+                    (
+                        LazyRelaySlot::from_pending(resolved),
+                        transfer_root,
+                        command_mode,
+                        enable_test_ui,
+                        native_confirm_fallback,
+                    )
+                }
+                Err(error) => {
+                    let transfer_root = ensure_transfer_root(&fallback_transfer_root).await?;
+                    tracing::warn!(
+                        error = %error,
+                        "已启用懒连接模式且尚未完成 Relay 配置；可响应 initialize 与 tools/list，远端工具将返回 relay_unreachable"
+                    );
+                    (
+                        LazyRelaySlot::from_unconfigured(format!("{error:#}")),
+                        transfer_root,
+                        fallback_command_mode,
+                        fallback_enable_test_ui,
+                        fallback_native_confirm_fallback,
+                    )
+                }
+            }
+        } else {
+            let resolved = args.resolve()?;
+            let transfer_root = ensure_transfer_root(&resolved.transfer_root).await?;
+            let client = connect_relay_client(&resolved).await?;
+            (
+                LazyRelaySlot::from_connected(client),
+                transfer_root,
+                resolved.command_mode,
+                resolved.enable_test_ui,
+                resolved.native_confirm_fallback,
+            )
+        };
 
     let service = RemoteOpsMcp::new(
-        client,
+        relay,
         transfer_root,
-        args.command_mode,
-        args.enable_test_ui,
-        args.native_confirm_fallback,
+        command_mode,
+        enable_test_ui,
+        native_confirm_fallback,
     )
     .serve(stdio())
     .await
@@ -7259,6 +7509,7 @@ mod tests {
             command_mode: CommandMode::Approval,
             enable_test_ui: false,
             native_confirm_fallback: false,
+            lazy_connect: false,
             pairs: Vec::new(),
         }
     }
@@ -8339,5 +8590,212 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    async fn send_jsonrpc_and_read(
+        writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        reader: &mut tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+        payload: &serde_json::Value,
+    ) -> serde_json::Value {
+        use tokio::io::AsyncBufReadExt as _;
+        let mut line = serde_json::to_string(payload).expect("JSON-RPC 请求应可序列化");
+        line.push('\n');
+        writer
+            .write_all(line.as_bytes())
+            .await
+            .expect("应成功写入 MCP 管道");
+        writer.flush().await.expect("应成功刷新 MCP 管道");
+        let mut response = String::new();
+        let read = timeout(Duration::from_secs(5), reader.read_line(&mut response))
+            .await
+            .expect("读取 MCP 响应不应超时")
+            .expect("应成功读取 MCP 响应");
+        assert!(read > 0, "MCP 服务在返回响应前意外关闭");
+        serde_json::from_str(&response).expect("MCP 响应应为合法 JSON-RPC")
+    }
+
+    async fn assert_lazy_offline_tool_calls(
+        writer: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>,
+        reader: &mut tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>,
+    ) {
+        let info = send_jsonrpc_and_read(
+            writer,
+            reader,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "get_remoteops_info", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(info["id"], 3);
+        assert_ne!(info["result"]["isError"], serde_json::json!(true));
+        assert_eq!(
+            info["result"]["structuredContent"]["relay_connected"],
+            serde_json::json!(false)
+        );
+
+        let remote_call = send_jsonrpc_and_read(
+            writer,
+            reader,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "list_connections", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(remote_call["id"], 4);
+        assert_eq!(remote_call["result"]["isError"], serde_json::json!(true));
+        let error_text = remote_call["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            error_text.contains("relay_unreachable"),
+            "无可达 Relay 时应返回 relay_unreachable，实际为：{error_text}"
+        );
+
+        let guide_call = send_jsonrpc_and_read(
+            writer,
+            reader,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "refresh_global_guide", "arguments": {} }
+            }),
+        )
+        .await;
+        assert_eq!(guide_call["id"], 5);
+        assert_eq!(
+            guide_call["result"]["structuredContent"]["error_code"],
+            serde_json::json!("relay_unreachable")
+        );
+    }
+
+    async fn assert_lazy_mcp_initialize_and_tools_list(relay: Arc<LazyRelaySlot>) {
+        let transfer_root =
+            std::env::temp_dir().join(format!("remoteops-mcp-lazy-{}", SessionId::new()));
+        tokio::fs::create_dir_all(&transfer_root)
+            .await
+            .expect("应创建临时交换目录");
+        let (client_stream, server_stream) = tokio::io::duplex(256 * 1024);
+        let server = RemoteOpsMcp::new(
+            relay,
+            transfer_root.clone(),
+            CommandMode::AgentControlled,
+            false,
+            false,
+        );
+        let server_task = tokio::spawn(async move {
+            let service = server
+                .serve(server_stream)
+                .await
+                .expect("懒连接模式应直接启动 MCP 服务");
+            let _ = service.waiting().await;
+        });
+
+        let (read_half, mut write_half) = tokio::io::split(client_stream);
+        let mut reader = tokio::io::BufReader::new(read_half);
+
+        let init = send_jsonrpc_and_read(
+            &mut write_half,
+            &mut reader,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "lazy-connect-test", "version": "0.1.0" }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(init["id"], 1);
+        assert_eq!(init["result"]["serverInfo"]["name"], "remoteops-controller");
+        assert!(
+            init["result"]["instructions"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("懒连接模式")
+        );
+
+        write_half
+            .write_all(b"{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
+            .await
+            .expect("应成功发送 initialized 通知");
+        write_half.flush().await.expect("应刷新 initialized 通知");
+
+        let tools = send_jsonrpc_and_read(
+            &mut write_half,
+            &mut reader,
+            &serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/list",
+                "params": {}
+            }),
+        )
+        .await;
+        assert_eq!(tools["id"], 2);
+        let tool_names: Vec<&str> = tools["result"]["tools"]
+            .as_array()
+            .expect("tools/list 应返回工具数组")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str())
+            .collect();
+        assert!(tool_names.contains(&"get_remoteops_info"));
+        assert!(tool_names.contains(&"pair_connection"));
+        assert!(tool_names.contains(&"list_connections"));
+        assert!(tool_names.contains(&"run_readonly_command"));
+
+        assert_lazy_offline_tool_calls(&mut write_half, &mut reader).await;
+
+        drop(write_half);
+        drop(reader);
+        let _ = timeout(Duration::from_secs(3), server_task).await;
+        let _ = tokio::fs::remove_dir_all(transfer_root).await;
+    }
+
+    #[tokio::test]
+    async fn lazy_connect_serves_initialize_and_tools_list_without_reachable_relay() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("应分配临时回环端口");
+        let closed_address = listener.local_addr().expect("应读取临时端口").to_string();
+        drop(listener);
+
+        let resolved = ResolvedArgs {
+            relay: closed_address,
+            server_name: "localhost".to_owned(),
+            ca_cert: None,
+            tls_fingerprint: None,
+            audit_log: std::env::temp_dir().join("remoteops-lazy-test-audit.jsonl"),
+            transfer_root: std::env::temp_dir(),
+            controller_token: "lazy-connect-test-token-with-at-least-32-bytes".to_owned(),
+            owner_id: ControllerOwnerId::new(),
+            permission_mode: PermissionMode::ControllerApproved,
+            command_mode: CommandMode::AgentControlled,
+            enable_test_ui: false,
+            native_confirm_fallback: false,
+            pairs: Vec::new(),
+            reconnect_seconds: 2,
+        };
+        assert_lazy_mcp_initialize_and_tools_list(LazyRelaySlot::from_pending(resolved)).await;
+    }
+
+    #[tokio::test]
+    async fn lazy_connect_flag_parses_and_serves_without_relay_config() {
+        let parsed = Args::try_parse_from(["remoteops-controller-mcp", "--lazy-connect"])
+            .expect("--lazy-connect 应解析成功");
+        assert!(parsed.lazy_connect);
+        assert_lazy_mcp_initialize_and_tools_list(LazyRelaySlot::from_unconfigured(
+            "未配置 Relay（沙盒模式）".to_owned(),
+        ))
+        .await;
     }
 }
