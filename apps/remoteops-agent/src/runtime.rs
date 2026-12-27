@@ -433,7 +433,7 @@ impl RuntimeBoundary {
         } else {
             match tokio::time::timeout(
                 budget,
-                provider.observe(RequestId::new(), SessionId::new(), false, false),
+                provider.observe(RequestId::new(), SessionId::new(), false, false, None),
             )
             .await
             {
@@ -823,9 +823,23 @@ impl VisualProvider for DeferredVisualProvider {
         session_id: SessionId,
         screenshot: bool,
         tree: bool,
+        display_id: Option<&str>,
     ) -> Result<remoteops_domain::VisualObservation, VisualProviderError> {
         self.get()?
-            .observe(request_id, session_id, screenshot, tree)
+            .observe(request_id, session_id, screenshot, tree, display_id)
+            .await
+    }
+    async fn focus_window(
+        &self,
+        request_id: RequestId,
+        session_id: SessionId,
+        window_fingerprint: &str,
+    ) -> Result<remoteops_domain::VisualActionResult, VisualProviderError> {
+        self.check(&RemoteOperation::VisualFocusWindow {
+            window_fingerprint: window_fingerprint.to_owned(),
+        })?;
+        self.get()?
+            .focus_window(request_id, session_id, window_fingerprint)
             .await
     }
     async fn wait_for(
@@ -957,6 +971,10 @@ pub(crate) fn visual_operations() -> Vec<RemoteOperation> {
         RemoteOperation::VisualObserve {
             include_screenshot: true,
             include_ui_tree: true,
+            display_id: None,
+        },
+        RemoteOperation::VisualFocusWindow {
+            window_fingerprint: "window".into(),
         },
         RemoteOperation::VisualWaitFor {
             condition: r#"{"kind":"window","title":"test"}"#.into(),
@@ -1066,6 +1084,7 @@ mod tests {
             session_id: SessionId,
             screenshot: bool,
             tree: bool,
+            display_id: Option<&str>,
         ) -> Result<remoteops_domain::VisualObservation, remoteops_visual::VisualProviderError>
         {
             self.0.fetch_add(1, Ordering::SeqCst);
@@ -1078,7 +1097,7 @@ mod tests {
                 ));
             }
             let mut observation = remoteops_visual::MockVisualProvider
-                .observe(request_id, session_id, screenshot, tree)
+                .observe(request_id, session_id, screenshot, tree, display_id)
                 .await?;
             observation.active_window_fingerprint = Some("window".into());
             observation.windows.push(remoteops_domain::VisualWindow {
@@ -1095,6 +1114,17 @@ mod tests {
                 fingerprint: "window".into(),
             });
             Ok(observation)
+        }
+        async fn focus_window(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            window_fingerprint: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .focus_window(request_id, session_id, window_fingerprint)
+                .await
         }
         async fn wait_for(
             &self,
@@ -1449,7 +1479,13 @@ mod tests {
                 );
                 assert!(
                     provider
-                        .observe(RequestId::new(), SessionId::new(), true, true)
+                        .observe(RequestId::new(), SessionId::new(), true, true, None)
+                        .await
+                        .is_err()
+                );
+                assert!(
+                    provider
+                        .focus_window(RequestId::new(), SessionId::new(), "window")
                         .await
                         .is_err()
                 );
@@ -1504,6 +1540,7 @@ mod tests {
                 shell: remoteops_domain::ShellKind::PowerShell,
                 command: "Remove-Item important.txt".into(),
                 readonly,
+                timeout_secs: None,
             };
             assert_eq!(
                 boundary

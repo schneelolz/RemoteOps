@@ -188,6 +188,7 @@ mod tests {
                         shell: ShellKind::WindowsPowerShell,
                         command: "ipconfig".to_owned(),
                         readonly: true,
+                        timeout_secs: None,
                     },
                 },
             ),

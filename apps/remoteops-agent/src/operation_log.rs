@@ -1799,6 +1799,7 @@ fn operation_label(operation: &RemoteOperation, english: bool) -> &'static str {
             RemoteOperation::EmergencyStop => "Emergency stop",
             RemoteOperation::CancelRequest { .. } => "Cancel request",
             RemoteOperation::VisualObserve { .. } => "Visual observe",
+            RemoteOperation::VisualFocusWindow { .. } => "Focus visual window",
             RemoteOperation::VisualWaitFor { .. } => "Wait for visual state",
             RemoteOperation::VisualInvoke { .. } => "Visual control action",
             RemoteOperation::VisualTypeText { .. } => "Visual text input",
@@ -1849,6 +1850,7 @@ fn operation_label(operation: &RemoteOperation, english: bool) -> &'static str {
         RemoteOperation::EmergencyStop => "紧急停止",
         RemoteOperation::CancelRequest { .. } => "取消请求",
         RemoteOperation::VisualObserve { .. } => "图形观察",
+        RemoteOperation::VisualFocusWindow { .. } => "前置激活窗口",
         RemoteOperation::VisualWaitFor { .. } => "等待图形状态",
         RemoteOperation::VisualInvoke { .. } => "图形控件操作",
         RemoteOperation::VisualTypeText { .. } => "图形文本输入",
@@ -2004,6 +2006,7 @@ mod tests {
             shell: ShellKind::PowerShell,
             command: "产生中文JSON，不带末尾换行".into(),
             readonly: true,
+            timeout_secs: None,
         });
         observer.record_request(&request, Some(ShellKind::PowerShell));
         let literal = r#"{"shell_id":"user-output","shell_closed":false,"中文":"正常"}"#;
@@ -2059,6 +2062,7 @@ mod tests {
                 shell: ShellKind::PowerShell,
                 command: "测试终端结束".into(),
                 readonly: false,
+                timeout_secs: None,
             });
             observer.record_request(&request, Some(ShellKind::PowerShell));
             observe(
@@ -2208,6 +2212,7 @@ mod tests {
             shell: ShellKind::Cmd,
             command: "echo command".into(),
             readonly: true,
+            timeout_secs: None,
         });
         observer.record_request(&request, None);
         observe(
@@ -2277,6 +2282,7 @@ mod tests {
             shell: ShellKind::Cmd,
             command: "echo password=command-secret".into(),
             readonly: true,
+            timeout_secs: None,
         });
         observer.record_request(&request, None);
         observe(
@@ -2344,6 +2350,7 @@ mod tests {
                 shell,
                 command: "echo PowerShell bash cmd.exe".into(),
                 readonly: true,
+                timeout_secs: None,
             });
             observer.record_request(&request, None);
             let contexts: Vec<_> = receiver.try_iter().filter_map(metadata_context).collect();
@@ -2376,6 +2383,7 @@ mod tests {
             shell: ShellKind::Cmd,
             command: "echo requested CMD but actual PowerShell".into(),
             readonly: true,
+            timeout_secs: None,
         });
         observer.record_request(&request, Some(ShellKind::WindowsPowerShell));
         assert_eq!(
@@ -3646,6 +3654,7 @@ mod tests {
             shell: ShellKind::PowerShell,
             command: "Get-Date".into(),
             readonly: false,
+            timeout_secs: None,
         });
         observer.record_request(&cmd_req, Some(ShellKind::PowerShell));
         observe(
@@ -3687,6 +3696,7 @@ mod tests {
             shell: ShellKind::Cmd,
             command: "dir".into(),
             readonly: true,
+            timeout_secs: None,
         });
         observer.record_request(&fail_req, None);
         observe(
@@ -3852,6 +3862,10 @@ mod tests {
             RemoteOperation::VisualObserve {
                 include_screenshot: false,
                 include_ui_tree: false,
+                display_id: None,
+            },
+            RemoteOperation::VisualFocusWindow {
+                window_fingerprint: "window".into(),
             },
             RemoteOperation::VisualWaitFor {
                 condition: "{}".into(),

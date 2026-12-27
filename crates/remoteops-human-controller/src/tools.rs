@@ -123,6 +123,7 @@ impl Tools {
                         shell: ShellKind::WindowsPowerShell,
                         command: required("command")?,
                         readonly,
+                        timeout_secs: None,
                     },
                     None,
                     !readonly,

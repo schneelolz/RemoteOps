@@ -1161,6 +1161,8 @@ struct FileUploadRuntime {
     upload: SystemFileUploadSession,
     /// 创建会话时已由 Device 验证的目标相对路径，完成回执不能依赖 Controller 猜测。
     remote_path: String,
+    /// 上传到 Unix/Linux 目标后是否赋予可执行权限位。
+    executable: bool,
 }
 
 #[derive(Clone)]
@@ -3534,7 +3536,13 @@ async fn wait_for_visual_condition(
         }
         let observation = timeout(
             remaining,
-            provider.observe(request_id, session_id, include_screenshot, include_ui_tree),
+            provider.observe(
+                request_id,
+                session_id,
+                include_screenshot,
+                include_ui_tree,
+                None,
+            ),
         )
         .await
         .map_err(|_| anyhow!("图形观察超出等待截止时间"))?
@@ -4043,8 +4051,10 @@ async fn execute_operation(
             shell_id,
             shell,
             command,
-            ..
+            readonly,
+            timeout_secs,
         } => {
+            let effective_timeout = resolve_command_timeout_secs(*timeout_secs, *readonly)?;
             let runtime = shell_sessions
                 .lock()
                 .await
@@ -4066,7 +4076,12 @@ async fn execute_operation(
             );
             let result = runtime
                 .session
-                .run(command, &request.request_id.to_string(), 120, output_sender)
+                .run(
+                    command,
+                    &request.request_id.to_string(),
+                    effective_timeout,
+                    output_sender,
+                )
                 .await;
             let _ = output_task.await;
             let shell_closed = runtime.session.is_closed();
@@ -4081,11 +4096,21 @@ async fn execute_operation(
             })?;
             response.exit_code = result.exit_code;
             response.summary = command_summary(&result.stdout, &result.stderr);
-            response.details = Some(serde_json::json!({
+            let mut details = serde_json::json!({
                 "shell_id": shell_id.to_string(),
                 "shell": format!("{:?}", runtime.shell),
                 "shell_closed": shell_closed,
-            }));
+            });
+            if result.truncated
+                && let Some(object) = details.as_object_mut()
+            {
+                object.insert("truncated".to_owned(), serde_json::Value::Bool(true));
+                object.insert(
+                    "omitted_bytes".to_owned(),
+                    serde_json::Value::from(result.omitted_bytes),
+                );
+            }
+            response.details = Some(details);
         }
         RemoteOperation::CloseShell { shell_id } => {
             let runtime = shell_sessions
@@ -4104,7 +4129,13 @@ async fn execute_operation(
             result?;
             response.summary = format!("持久 Shell {shell_id} 已关闭");
         }
-        RemoteOperation::RunCommand { shell, command, .. } => {
+        RemoteOperation::RunCommand {
+            shell,
+            command,
+            readonly,
+            timeout_secs,
+        } => {
+            let effective_timeout = resolve_command_timeout_secs(*timeout_secs, *readonly)?;
             let (output_sender, output_receiver) = mpsc::unbounded_channel();
             let output_task = spawn_command_output_forwarder(
                 output_receiver,
@@ -4113,12 +4144,18 @@ async fn execute_operation(
                 request.clone(),
             );
             let result = device
-                .run_streaming(*shell, command, 120, output_sender)
+                .run_streaming(*shell, command, effective_timeout, output_sender)
                 .await;
             let _ = output_task.await;
             let result = result?;
             response.exit_code = result.exit_code;
             response.summary = command_summary(&result.stdout, &result.stderr);
+            if result.truncated {
+                response.details = Some(serde_json::json!({
+                    "truncated": true,
+                    "omitted_bytes": result.omitted_bytes,
+                }));
+            }
         }
         RemoteOperation::TestPort { host, port } => {
             let result = device.test_port(host, *port, 5_000).await?;
@@ -4135,6 +4172,7 @@ async fn execute_operation(
             size,
             sha256,
             overwrite,
+            executable,
         } => {
             let payload = request
                 .payload_base64
@@ -4152,10 +4190,11 @@ async fn execute_operation(
                 bail!("上传文件 SHA-256 校验失败");
             }
             device
-                .write_file_with_control(
+                .write_file_with_control_and_mode(
                     remote_path,
                     &bytes,
                     *overwrite,
+                    *executable,
                     &runtime_state.file_commit,
                 )
                 .await?;
@@ -4165,6 +4204,7 @@ async fn execute_operation(
                 remote_path,
                 bytes.len() as u64,
                 &actual_hash,
+                *executable,
             )?);
             response.sha256 = Some(actual_hash);
         }
@@ -4174,6 +4214,7 @@ async fn execute_operation(
             size,
             sha256,
             overwrite,
+            executable,
         } => {
             if *size > MAX_TRANSFER_BYTES {
                 bail!("上传文件超过 {MAX_TRANSFER_BYTES} 字节限制");
@@ -4191,7 +4232,13 @@ async fn execute_operation(
                     bail!("文件上传会话达到安全上限或 transfer_id 重复");
                 }
             }
-            let upload = device.begin_file_upload(remote_path, *size, sha256, *overwrite)?;
+            let upload = device.begin_file_upload_with_mode(
+                remote_path,
+                *size,
+                sha256,
+                *overwrite,
+                *executable,
+            )?;
             let mut uploads = file_uploads.lock().await;
             let session_count = uploads
                 .values()
@@ -4211,6 +4258,7 @@ async fn execute_operation(
                     session_id: request.session_id,
                     upload,
                     remote_path: remote_path.clone(),
+                    executable: *executable,
                 },
             );
             response.summary = format!("已开始接收 {size} 字节文件");
@@ -4218,6 +4266,7 @@ async fn execute_operation(
                 "transfer_id": transfer_id.to_string(),
                 "size": size,
                 "chunk_size_bytes": MAX_FILE_CHUNK_BYTES,
+                "executable": executable,
             }));
         }
         RemoteOperation::UploadFileChunk {
@@ -4281,6 +4330,7 @@ async fn execute_operation(
                 &runtime.remote_path,
                 runtime.upload.written(),
                 &actual_hash,
+                runtime.executable,
             )?);
             response.sha256 = Some(actual_hash);
         }
@@ -4884,6 +4934,7 @@ async fn execute_operation(
         RemoteOperation::VisualObserve {
             include_screenshot,
             include_ui_tree,
+            display_id,
         } => {
             let observation = runtime_state
                 .visual_provider
@@ -4892,11 +4943,21 @@ async fn execute_operation(
                     request.session_id,
                     *include_screenshot,
                     *include_ui_tree,
+                    display_id.as_deref(),
                 )
                 .await
                 .map_err(|error| anyhow!(error.to_string()))?;
             "图形观察已完成".clone_into(&mut response.summary);
             response.details = Some(serde_json::to_value(observation)?);
+        }
+        RemoteOperation::VisualFocusWindow { window_fingerprint } => {
+            let result = runtime_state
+                .visual_provider
+                .focus_window(request.request_id, request.session_id, window_fingerprint)
+                .await
+                .map_err(|error| anyhow!(error.to_string()))?;
+            "目标窗口前置激活已处理".clone_into(&mut response.summary);
+            response.details = Some(serde_json::to_value(result)?);
         }
         RemoteOperation::VisualWaitFor {
             condition,
@@ -5038,11 +5099,22 @@ fn runtime_target_context(
     context
 }
 
+fn resolve_command_timeout_secs(timeout_secs: Option<u64>, readonly: bool) -> anyhow::Result<u64> {
+    let default_timeout = 120_u64;
+    let max_timeout = if readonly { 120_u64 } else { 600_u64 };
+    match timeout_secs {
+        None => Ok(default_timeout),
+        Some(seconds @ 1..=600) => Ok(seconds.min(max_timeout)),
+        Some(seconds) => bail!("命令超时 timeout_secs 必须在 1..=600 秒之间，收到 {seconds}"),
+    }
+}
+
 fn upload_receipt(
     device: &SystemDevice,
     remote_path: &str,
     size: u64,
     sha256: &str,
+    executable: bool,
 ) -> anyhow::Result<serde_json::Value> {
     let absolute = device.resolved_transfer_file(remote_path)?;
     let relative = absolute
@@ -5051,7 +5123,10 @@ fn upload_receipt(
     Ok(serde_json::json!({
         "agent_transfer_root": remoteops_device::path_for_child_process(device.transfer_root()),
         "remote_path": relative.to_string_lossy().replace('\\', "/"),
-        "remote_absolute_path": remoteops_device::path_for_child_process(&absolute), "size": size, "sha256": sha256,
+        "remote_absolute_path": remoteops_device::path_for_child_process(&absolute),
+        "size": size,
+        "sha256": sha256,
+        "executable": executable,
     }))
 }
 
@@ -7317,6 +7392,7 @@ mod tests {
                         shell,
                         command: "echo REMOTEOPS_AGENT_TRANSPORT".to_owned(),
                         readonly: true,
+                        timeout_secs: None,
                     },
                     approval_id: None,
                     payload_base64: None,
@@ -7433,6 +7509,7 @@ mod tests {
                 shell,
                 command: "echo remoteops".to_owned(),
                 readonly: true,
+                timeout_secs: None,
             },
             approval_id: None,
             payload_base64: None,
@@ -7492,6 +7569,7 @@ mod tests {
                 size: contents.len() as u64,
                 sha256: hash.clone(),
                 overwrite: false,
+                executable: false,
             },
             None,
         )
@@ -8085,6 +8163,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Set-Content a.txt ok".into(),
                 readonly: false,
+                timeout_secs: None,
             },
             None,
             ApprovalState::NotRequired,
@@ -8098,6 +8177,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Set-Content b.txt ok".into(),
                 readonly: false,
+                timeout_secs: None,
             },
             None,
             ApprovalState::NotRequired,
@@ -8353,6 +8433,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Set-Content status.txt ok".into(),
                 readonly: false,
+                timeout_secs: None,
             },
             None,
             ApprovalState::NotRequired,
@@ -8482,6 +8563,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Set-Content -Path status.txt -Value ok".to_owned(),
                 readonly: false,
+                timeout_secs: None,
             },
             None,
             ApprovalState::NotRequired,
@@ -8511,6 +8593,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Get-Process".to_owned(),
                 readonly: true,
+                timeout_secs: None,
             },
             None,
             ApprovalState::NotRequired,
@@ -8544,6 +8627,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Set-Content -Path status.txt -Value ok".to_owned(),
                 readonly: false,
+                timeout_secs: None,
             },
             None,
             ApprovalState::NotRequired,
@@ -8589,6 +8673,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Set-Content -Path status.txt -Value ok".to_owned(),
                 readonly: false,
+                timeout_secs: None,
             },
             None,
             ApprovalState::NotRequired,
@@ -8706,6 +8791,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Remove-Item C:\\temp\\a.txt".to_owned(),
                 readonly: false,
+                timeout_secs: None,
             },
             Some(ApprovalId::new()),
             ApprovalState::NotRequired,
@@ -8965,6 +9051,7 @@ mod tests {
                 shell,
                 command,
                 readonly: true,
+                timeout_secs: None,
             },
         )
         .await;
@@ -9039,6 +9126,7 @@ mod tests {
                 shell: ShellKind::PowerShell,
                 command: "echo metadata only; no execution".into(),
                 readonly: true,
+                timeout_secs: None,
             },
         );
         assert_eq!(
@@ -9221,6 +9309,7 @@ mod tests {
                 shell,
                 command: "echo must-not-run".to_owned(),
                 readonly: false,
+                timeout_secs: None,
             },
         )
         .await;
@@ -9518,6 +9607,8 @@ mod tests {
                 stdout: "ok".to_owned(),
                 stderr: String::new(),
                 exit_code: Some(0),
+                truncated: false,
+                omitted_bytes: 0,
             })
         }
     }
@@ -9978,6 +10069,7 @@ mod tests {
                 shell: ShellKind::System,
                 command: "test-output".into(),
                 readonly: true,
+                timeout_secs: None,
             },
             approval_id: None,
             payload_base64: None,
@@ -10170,6 +10262,7 @@ mod tests {
                 size: bytes.len() as u64,
                 sha256: hash.clone(),
                 overwrite: false,
+                executable: true,
             },
             Some(BASE64.encode(bytes)),
         )
@@ -10183,6 +10276,7 @@ mod tests {
         assert_eq!(receipt["remote_path"], "nested/tool.exe");
         assert_eq!(receipt["size"], bytes.len() as u64);
         assert_eq!(receipt["sha256"], hash);
+        assert_eq!(receipt["executable"], true);
         assert_eq!(
             receipt["remote_absolute_path"],
             remoteops_device::path_for_child_process(
@@ -10196,7 +10290,12 @@ mod tests {
         );
         assert!(context.ssh_trust_cli.is_none());
         assert!(context.validate().is_ok());
-        assert!(upload_receipt(&device, "../outside.exe", 1, &hash).is_err());
+        assert!(upload_receipt(&device, "../outside.exe", 1, &hash, false).is_err());
+        assert_eq!(resolve_command_timeout_secs(None, false).unwrap(), 120);
+        assert_eq!(resolve_command_timeout_secs(Some(600), false).unwrap(), 600);
+        assert_eq!(resolve_command_timeout_secs(Some(600), true).unwrap(), 120);
+        assert!(resolve_command_timeout_secs(Some(0), false).is_err());
+        assert!(resolve_command_timeout_secs(Some(601), false).is_err());
     }
 
     struct RecordingVisualProvider {
@@ -10223,10 +10322,28 @@ mod tests {
             session_id: SessionId,
             include_screenshot: bool,
             include_ui_tree: bool,
+            display_id: Option<&str>,
         ) -> Result<remoteops_domain::VisualObservation, remoteops_visual::VisualProviderError>
         {
             remoteops_visual::MockVisualProvider
-                .observe(request_id, session_id, include_screenshot, include_ui_tree)
+                .observe(
+                    request_id,
+                    session_id,
+                    include_screenshot,
+                    include_ui_tree,
+                    display_id,
+                )
+                .await
+        }
+        async fn focus_window(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            window_fingerprint: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .focus_window(request_id, session_id, window_fingerprint)
                 .await
         }
         async fn wait_for(
@@ -10404,6 +10521,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Set-Content a.txt hi".into(),
                 readonly: false,
+                timeout_secs: None,
             },
             RemoteOperation::UploadFileChunk {
                 transfer_id: FileTransferId::new(),
@@ -10532,6 +10650,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Set-Content x.txt 1".into(),
                 readonly: false,
+                timeout_secs: None,
             },
             None,
             ApprovalState::Approved,
@@ -10559,6 +10678,7 @@ mod tests {
                 shell: ShellKind::WindowsPowerShell,
                 command: "Set-Content x.txt 1".into(),
                 readonly: false,
+                timeout_secs: None,
             },
             Some(ApprovalId::new()),
             ApprovalState::Approved,

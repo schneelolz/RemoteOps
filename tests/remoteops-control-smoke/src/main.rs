@@ -131,6 +131,7 @@ fn operation() -> RemoteOperation {
         shell: ShellKind::Cmd,
         command: "mkdir control-smoke-simulated-only".into(),
         readonly: false,
+        timeout_secs: None,
     }
 }
 
