@@ -17,8 +17,9 @@ install -m 0755 deploy/agent-service/linux/*.sh "$package/"
 install -m 0644 deploy/agent-service/linux/{remoteops-agent.service,agent-config.example.json,README.md} LICENSE "$package/"
 python3 scripts/linux-agent-package.py "$package"
 (cd "$package"; find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS; sha256sum -c SHA256SUMS)
-archive="$release_root/RemoteOps-Agent-linux-x64-$version.tar.gz"
+archive_name="RemoteOps-Agent-linux-x64-$version.tar.gz"
+archive="$release_root/$archive_name"
 tar -C "$package" -czf "$archive" .
-sha256sum "$archive" > "$archive.sha256"
+(cd "$release_root" && sha256sum "$archive_name" > "$archive_name.sha256")
 echo "PACKAGE_DIR=$package"
 echo "ARCHIVE=$archive"
