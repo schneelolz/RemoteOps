@@ -7,6 +7,7 @@ import argparse
 import ctypes
 import json
 import plistlib
+import subprocess
 import sys
 import zipfile
 from pathlib import Path
@@ -47,6 +48,17 @@ def main() -> int:
         for legal in ("LICENSE", "THIRD_PARTY_LICENSES.txt", "DEPENDENCIES.json"):
             if not (res_dir / legal).is_file():
                 raise SystemExit(f"Missing required legal file in bundle Resources: {legal}")
+
+    if sys.platform == "darwin":
+        for dylib_name in ("libremoteops_human_controller.dylib", "libremoteops_view_decoder.dylib"):
+            dylib_path = bin_dir / dylib_name
+            otool_output = subprocess.check_output(["otool", "-D", str(dylib_path)], text=True)
+            install_lines = [line.strip() for line in otool_output.splitlines() if line.strip()]
+            expected_id = f"@rpath/{dylib_name}"
+            if len(install_lines) < 2 or install_lines[1] != expected_id:
+                raise SystemExit(
+                    f"Unexpected Mach-O install name for {dylib_name}: {install_lines!r} (expected {expected_id!r})"
+                )
 
     # Load VideoToolbox decoder dylib and verify C ABI lifecycle.
     decoder_lib = ctypes.CDLL(str(bin_dir / "libremoteops_view_decoder.dylib"))

@@ -70,11 +70,13 @@ target_dir="$(cargo metadata --no-deps --locked --format-version 1 | python3 -c 
 find "$bin" -type f -name '*.pdb' -delete
 
 install -m 755 "$target_dir/$rust_target/release/libremoteops_human_controller.dylib" "$bin/"
+install_name_tool -id @rpath/libremoteops_human_controller.dylib "$bin/libremoteops_human_controller.dylib"
 xcrun clang++ -std=c++17 -fobjc-arc -dynamiclib -arch "$clang_arch" \
     -mmacosx-version-min="$MACOSX_DEPLOYMENT_TARGET" \
     -install_name @rpath/libremoteops_view_decoder.dylib apps/RemoteOps.Desktop/native/decoder.mm \
     -framework Foundation -framework VideoToolbox -framework CoreMedia -framework CoreVideo \
     -o "$bin/libremoteops_view_decoder.dylib"
+strip -x "$bin/libremoteops_human_controller.dylib" "$bin/libremoteops_view_decoder.dylib"
 
 lipo -archs "$bin/RemoteOps.Desktop" | grep -qw "$clang_arch"
 lipo -archs "$bin/libremoteops_human_controller.dylib" | grep -qw "$clang_arch"
