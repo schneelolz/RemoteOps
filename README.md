@@ -61,7 +61,7 @@ Whenever a remote Windows client or Linux server breaks — or when you're itera
 | **Cross-Platform Shells** | Streaming UTF-8 one-shot & persistent shells: CMD / Windows PowerShell / PowerShell 7 on Windows; `/bin/sh` on Ubuntu Headless (configurable 1–600s timeout & 4 MiB head/tail truncation) |
 | **Tool Center Ecosystem** | Relay-managed, SHA-256 verified native packages (`db-query` & `host-diag` from [RemoteOps-Tools](https://github.com/schneelolz/RemoteOps-Tools) for Windows & Linux; `agent-browser` & `playwright-mcp` on interactive Windows desktops) with built-in PowerShell/CLI fallback |
 | **Files, SSH & Serial** | Integrity-checked chunked file transfer (up to 16 GiB, optional Linux `executable` bit) inside restricted `transfer_root`; jump-host access to internal SSH targets and hardware serial ports |
-| **AI Desktop Vision & Human Remote Desktop** | Interactive Windows Agents support AI visual observation (MCP image blocks + UIA tree) and guarded GUI control (`focus_window`, `invoke_control`, `type_text`, `send_input`), alongside `RemoteOps.Desktop` human streaming (LAN direct or relayed); headless/service Agents stay strictly non-graphical |
+| **AI Desktop Vision & Human Remote Desktop** | Interactive Windows Agents support AI visual observation (MCP image blocks + UIA tree) and guarded GUI control (`focus_window`, `invoke_control`, `type_text`, `send_input`), alongside `RemoteOps.Desktop` human streaming (Windows x64 / macOS, LAN direct or relayed, bidirectional clipboard, and macOS VideoToolbox decoding); headless/service Agents stay strictly non-graphical |
 | **Security & Guardrails** | Control modes (`readonly` / `step_by_step` / `full_access` / `external_approval`), human approval for mutations, least-privilege service scoping helpers, session/owner isolation, and redacted audit logs |
 
 ---
@@ -81,6 +81,7 @@ Whenever a remote Windows client or Linux server breaks — or when you're itera
 | **Windows Agent** | Windows x64 CLI / GUI / Windows Service | Core tests pass; native Windows build & runtime regression ongoing |
 | **Linux Agent** | Ubuntu 24.04 x86_64 CLI / `systemd` | Native build, 50 isolated E2E checks & service lifecycle pass |
 | **Relay & Admin UI** | Linux x64 + Docker + standalone bilingual Vue frontend (`relay-admin`) | Core & three-machine validation pass |
+| **Human Desktop Client** | Windows x64, macOS (Apple Silicon / Intel) | Windows native and macOS (VideoToolbox decode, Keychain, bidirectional clipboard, key mapping) CI verified |
 | **Controller / MCP** | Windows x64, Apple Silicon macOS | macOS MCP & Linux connection verified; Windows verified via native CI |
 | **Devices & Tool Center** | Windows, Linux, SSH, Serial, Tool Center | Local regression & Linux PTY serial tests pass |
 
@@ -178,6 +179,13 @@ Build release assets (Windows) and native Linux Agent:
 bash scripts/Build-LinuxAgent.sh
 cargo build --locked -p remoteops-relay -p remoteops-controller-mcp
 python3 scripts/Test-LinuxAgentE2E.py --output artifacts/acceptance/linux-e2e.json
+```
+
+Build the macOS Human Desktop app (Apple Silicon or Intel; requires .NET 10 SDK and Xcode Command Line Tools):
+
+```bash
+bash scripts/Build-MacosDesktop.sh
+# For Intel macOS: REMOTEOPS_MACOS_ARCH=x86_64 bash scripts/Build-MacosDesktop.sh
 ```
 
 ---

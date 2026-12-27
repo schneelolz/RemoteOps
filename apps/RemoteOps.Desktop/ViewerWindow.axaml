@@ -37,6 +37,8 @@
                   <MenuItem Header="CrossDesk · 自动选择路径" Name="BackendCrossDesk" Tag="crossdesk" ToggleType="Radio" Click="SelectBackend"/>
                   <MenuItem Header="MiniRTC · TURN/UDP" Name="BackendRtc" Tag="minirtc" ToggleType="Radio" Click="SelectBackend"/>
                 </MenuItem>
+                <MenuItem Header="Command 映射为远端 Ctrl" Name="MacCommandAsCtrlItem" ToggleType="CheckBox" IsVisible="False" Click="ToggleMacCommandAsCtrl"/>
+                <MenuItem Header="发送远端 Win 键" Name="SendWinKeyItem" IsVisible="False" Click="SendRemoteWinKey"/>
                 <MenuItem Header="性能信息" ToggleType="CheckBox" Click="ToggleStatistics"/>
               </MenuFlyout>
             </Button.Flyout>

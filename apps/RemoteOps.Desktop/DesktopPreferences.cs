@@ -7,7 +7,10 @@ using Avalonia.Styling;
 namespace RemoteOps.Desktop;
 
 // 保存本机的界面偏好，与连接参数及凭据独立。
-internal sealed record DesktopPreferences(string Theme = "auto", HashSet<string>? ClipboardOff = null)
+internal sealed record DesktopPreferences(
+    string Theme = "auto",
+    HashSet<string>? ClipboardOff = null,
+    bool? MacCommandAsCtrl = null)
 {
     // 窗口冒烟测试可为当前进程指定独立的偏好文件。
     internal static readonly string FilePath = AppContext.GetData("RemoteOps.Desktop.AppearancePath") as string
@@ -27,9 +30,39 @@ internal sealed record DesktopPreferences(string Theme = "auto", HashSet<string>
 
     internal static void Change(Func<DesktopPreferences, DesktopPreferences> update)
     {
-        using var guard = new Mutex(false, "RemoteOps.HumanDesktop.Preferences");
-        try { if (!guard.WaitOne(TimeSpan.FromSeconds(2))) throw new IOException("本机设置正在保存，请重试"); }
-        catch (AbandonedMutexException) { }
+        if (OperatingSystem.IsWindows())
+        {
+            using var guard = new Mutex(false, "RemoteOps.HumanDesktop.Preferences");
+            try { if (!guard.WaitOne(TimeSpan.FromSeconds(2))) throw new IOException("本机设置正在保存，请重试"); }
+            catch (AbandonedMutexException) { }
+            try { WriteUpdated(update); }
+            finally { guard.ReleaseMutex(); }
+            return;
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(FilePath)!);
+        var lockPath = FilePath + ".lock";
+        var deadline = Environment.TickCount64 + 2000;
+        FileStream? fileLock = null;
+        while (fileLock == null)
+        {
+            try
+            {
+                fileLock = new FileStream(lockPath, FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
+            }
+            catch (IOException) when (Environment.TickCount64 < deadline)
+            {
+                Thread.Sleep(20);
+            }
+        }
+        using (fileLock)
+        {
+            WriteUpdated(update);
+        }
+    }
+
+    private static void WriteUpdated(Func<DesktopPreferences, DesktopPreferences> update)
+    {
         var temp = FilePath + "." + Guid.NewGuid().ToString("N");
         try
         {
@@ -41,7 +74,6 @@ internal sealed record DesktopPreferences(string Theme = "auto", HashSet<string>
         }
         finally
         {
-            guard.ReleaseMutex();
             if (File.Exists(temp)) File.Delete(temp);
         }
     }
@@ -86,6 +118,11 @@ internal sealed record DesktopPreferences(string Theme = "auto", HashSet<string>
         if (enabled) off.Remove(device); else off.Add(device);
         return current with { ClipboardOff = off };
     });
+
+    internal static bool MacCommandAsCtrlEnabled() => Load().MacCommandAsCtrl ?? true;
+
+    internal static void SaveMacCommandAsCtrl(bool enabled) =>
+        Change(current => current with { MacCommandAsCtrl = enabled });
 }
 
 /// <summary>从任意控制端窗口设置全应用的外观。</summary>

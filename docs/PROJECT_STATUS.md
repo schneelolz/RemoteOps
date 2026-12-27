@@ -9,7 +9,7 @@
 - 协议版本：主线线协议 `v20`，Relay 兼容 `v17..=22`（`v17` 旧自动签码兼容、`v20` 主线能力、`v21` 专用测试控制码扩展、`v22` RemoteOpsBridge 扩展）
 - 现场端：Windows x64 Agent（CLI / GUI / Windows Service / 原生 Win32 宿主）、Ubuntu 24.04 x86_64 Linux Headless Agent（systemd）、独立进程 `RemoteOpsBridge`
 - Relay 与管理台：Linux x64 + Docker（`remoteops-relay` 与独立 Vue 3 `relay-admin` 容器）
-- 工程师控制端：Windows x64 / Apple Silicon macOS Codex MCP、Windows Controller CLI / GUI、Windows 人工运维端 `RemoteOps.Desktop`
+- 工程师控制端：Windows x64 / Apple Silicon macOS Codex MCP、Windows Controller CLI / GUI、Windows x64 / macOS（Apple Silicon / Intel）人工运维端 `RemoteOps.Desktop`
 
 ### 当前源码组件版本
 
@@ -25,7 +25,7 @@
 | `remoteops-protocol` | `0.2.0-preview.11` | 线协议 `v20`（兼容 `v17..=22`） |
 | `relay-admin` | `0.1.12` | Vue 3 中英双语独立管理台前端 |
 | `remoteops` Skill | `0.1.13` | 独立版本与发布体系（唯一源码 `deploy/skills/remoteops`） |
-| `RemoteOps.Desktop` | `0.1.0-preview.22` | Windows 人工协同远程桌面运维端 |
+| `RemoteOps.Desktop` | `0.1.0-preview.23` | Windows / macOS 人工协同远程桌面运维端 |
 | `remoteops-agent-native-prototype` | `0.5.6` | Windows 原生 Win32 宿主 |
 
 公开版本以实际 GitHub Release 为准；上述源码版本反映当前仓库最新基线，不自动等同于已创建的公开 Release 或已部署环境。迁移前 `4.x` 属于早期内部开发历史。
@@ -44,7 +44,7 @@
 - **受控固定白名单 TCP 转发 v2**：仅允许管理员策略白名单内的明确目标主机/网段与端口，支持连接数预算、流量背压、状态查询（`list_tcp_forwards`）和独立关闭（`close_tcp_forward`），拒绝回环与元数据网段逃逸。
 - **Shell、文件与 SSH 能力**：统一处理 CMD / Windows PowerShell 5.1 / PowerShell 7 中文 UTF-8 与无控制台黑框；支持 1 MiB 分块、16 GiB 单文件上限、超过 1 GiB 提前确认与可恢复原子提交的文件传输；Windows 密码 SSH 随包集成已核验摘要的 Plink 0.83 与命名管道凭据传递，密码仅由控制端本机安全窗口输入并经 HPKE 端到端加密。
 - **串口批量执行与脱敏**：支持串口枚举、打开、只读查询、结构化批量执行（`run_serial_batch`）、分页处理、写入审批与输出脱敏。
-- **人工协同远程桌面通道**：Windows 人工运维端 `RemoteOps.Desktop`（`0.1.0-preview.22`）通过现场控制码配对，默认观察模式、工具栏显式切控；自动模式优先局域网直连，直连不可用时经 MiniRTC/TURN 中继，UDP 中断可在同一窗口回退 TCP；人工观察/控制与 AI 通道保持明确权限隔离。
+- **人工协同远程桌面通道**：Windows x64 / macOS 人工运维端 `RemoteOps.Desktop`（`0.1.0-preview.23`）通过现场控制码配对，默认观察模式、工具栏显式切控；Windows 端自动模式优先局域网直连，直连不可用时经 MiniRTC/TURN 中继，UDP 中断可在同一窗口回退 TCP；macOS 端支持 VideoToolbox 硬件解码、Keychain 凭据存储、双向剪贴板与 `Command` 键位适配；人工观察/控制与 AI 通道保持明确权限隔离。
 - **Windows UIA / 视觉观察、桌面操控与单次浏览器凭据填充**：提供 `desktop_capabilities`、`observe_window`（返回标准 MCP 图片块与 UIA 树，支持多屏 `display_id`）、`focus_window`、`wait_for_visual_state`、`invoke_control`（支持 10 种 UIA 语义动作并与 CrossDesk 无缝分流）、`type_text`（非密码框支持 Unicode `SendInput` 兜底）、`send_input`（支持坐标鼠标、扩展快捷键与非密码焦点文本输入）、`stop_visual_session` 等受控桌面能力与交互桌面/会话安全门禁，并支持 `fill_browser_password` 单次浏览器凭据安全填充（凭据不进入对话与日志）。
 - **公共底座、薄产品与 RemoteOpsBridge**：提供 `remoteops-product` / `remoteops-build` 公共底座接口、门户受管接入 API v1 以及独立进程 `RemoteOpsBridge`（协议 `v22`）。
 - **工程与发布门禁**：GitHub Actions 覆盖 Rust 格式化、严格 Clippy、跨平台构建、Markdown 零断链检查、Gitleaks 秘密扫描、许可证/依赖清单生成与 SHA-256 资产复算。
@@ -62,7 +62,7 @@
 ## 下一次公开发布前门禁
 
 1. 确认秘密扫描（含 `.gitleaks.toml` 自定义防泄露规则）与文档断链检查在干净工作区和 CI 全绿。
-2. 在 GitHub Actions 干净检出环境中生成 Windows、Linux Agent、Linux Relay、Windows MCP、Apple Silicon macOS MCP 与 `relay-admin` 完整产物并复算 SHA-256。
+2. 在 GitHub Actions 干净检出环境中生成 Windows、Linux Agent、Linux Relay、Windows MCP、Apple Silicon macOS MCP、Apple Silicon macOS Desktop 与 `relay-admin` 完整产物并复算 SHA-256。
 3. 在真实 Apple Silicon Mac 与低权限 Windows 账户复验安装、凭据存储、MCP 57 项默认工具发现（含测试 UI 共 59 项）及只读/审批链路。
 4. 复核管理员环境下 Windows Agent Service（`LocalService`）与 Ubuntu 24.04 systemd Service 的安装、重启恢复与卸载边界。
 5. 明确并披露 Windows Authenticode 与 macOS Developer ID / Notarization 签名状态。

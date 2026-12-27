@@ -61,14 +61,25 @@ public partial class ViewerWindow : Window
     }
     private readonly DispatcherTimer moveTimer=new(){Interval=TimeSpan.FromMilliseconds(16)};
     private (int x,int y)? pendingMove;
-    private readonly HashSet<Key> pressed = [];
+    private readonly Dictionary<Key,int> pressed = [];
     private readonly HashSet<int> buttons = [];
+    private bool macCommandAsCtrl = OperatingSystem.IsMacOS();
 
     internal ViewerWindow(DesktopCore core,string session,string name,bool writable,string deviceKey)
     {
         InitializeComponent();
         statsTimer.Tick+=(_,_)=>RefreshStatistics();
         this.core=core;Session=session;this.writable=writable;this.deviceKey=deviceKey;
+        if (OperatingSystem.IsMacOS())
+        {
+            macCommandAsCtrl = DesktopPreferences.MacCommandAsCtrlEnabled();
+            MacCommandAsCtrlItem.IsVisible = true;
+            MacCommandAsCtrlItem.IsChecked = macCommandAsCtrl;
+            SendWinKeyItem.IsVisible = true;
+            BackendAuto.Header = "自动（局域网直连优先，否则 TCP 中继）";
+            BackendCrossDesk.IsVisible = false;
+            BackendRtc.IsVisible = false;
+        }
         ClipboardShare.IsChecked=DesktopPreferences.ClipboardEnabled(deviceKey);
         ClipboardShare.IsCheckedChanged+=(_,_)=>{
             var enabled=ClipboardShare.IsChecked==true;
@@ -128,9 +139,24 @@ public partial class ViewerWindow : Window
     private void SelectBackend(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if(sender is not MenuItem {Tag:string choice} || choice == transportBackend)return;
+        if(!OperatingSystem.IsWindows() && choice is not ("auto" or "tcp"))return;
         transportBackend = choice;
         SetBackendChecks();
         Start();
+    }
+    private void ToggleMacCommandAsCtrl(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if(sender is not MenuItem item)return;
+        macCommandAsCtrl = item.IsChecked;
+        try { DesktopPreferences.SaveMacCommandAsCtrl(macCommandAsCtrl); }
+        catch(Exception ex) when (ex is IOException or UnauthorizedAccessException) { Mode.Text="当前键位设置已生效，偏好写入失败"; }
+    }
+    private void SendRemoteWinKey(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
+    {
+        if(!controlled)return;
+        FlushMove();
+        Input(new {Key=new {vk=0x5B,down=true}});
+        Input(new {Key=new {vk=0x5B,down=false}});
     }
     private void SetBackendChecks()
     {
@@ -169,13 +195,16 @@ public partial class ViewerWindow : Window
     }
     private void UpdateClipboard()
     {
-        bool windows=OperatingSystem.IsWindows();
-        ClipboardShare.IsEnabled=windows;
-        string status=!windows?"此平台不支持剪贴板共享":
+        bool supportedPlatform=OperatingSystem.IsWindows() || OperatingSystem.IsMacOS();
+        ClipboardShare.IsEnabled=supportedPlatform;
+        string activeStatus=OperatingSystem.IsMacOS()
+            ?"已允许双向复制文本和图片"
+            :"已允许双向复制文本和文件；两端更新后也可复制图片";
+        string status=!supportedPlatform?"此平台不支持剪贴板共享":
             ClipboardShare.IsChecked!=true?"剪贴板共享已关闭":
             clipboardSupported==false?"当前连接未提供剪贴板共享":
             clipboardSupported==null?"正在确认剪贴板能力":
-            !controlled || !writable?"剪贴板将在控制模式下共享":"已允许双向复制文本和文件；两端更新后也可复制图片";
+            !controlled || !writable?"剪贴板将在控制模式下共享":activeStatus;
         ClipboardState.Text=status;
         ClipboardState.IsVisible=ClipboardShare.IsChecked==true && clipboardSupported==false;
         ToolTip.SetTip(ClipboardShare,status);
@@ -290,8 +319,12 @@ public partial class ViewerWindow : Window
         return ((int)Math.Round(Math.Clamp(x/Math.Max(1,width-1),0,1)*65535),
                 (int)Math.Round(Math.Clamp(y/Math.Max(1,height-1),0,1)*65535));
     }
-    internal static int VirtualKey(Key key) => key switch
+    internal static int VirtualKey(Key key) => VirtualKey(key, false);
+
+    internal static int VirtualKey(Key key, bool mapCommandToCtrl) => key switch
     {
+        Key.LWin when mapCommandToCtrl => 0xA2,
+        Key.RWin when mapCommandToCtrl => 0xA3,
         >=Key.A and <=Key.Z => 0x41+(key-Key.A),
         >=Key.D0 and <=Key.D9 => 0x30+(key-Key.D0),
         >=Key.NumPad0 and <=Key.Divide => 0x60+(key-Key.NumPad0),
@@ -312,11 +345,23 @@ public partial class ViewerWindow : Window
     private void SendKey(KeyEventArgs e,bool down)
     {
         if(!controlled)return;
-        int vk=VirtualKey(e.Key);
-        if(vk is <=0 or >255)return;
-        FlushMove();
-        if(down){if(pressed.Add(e.Key))Input(new {Key=new {vk,down}});}
-        else if(pressed.Remove(e.Key))Input(new {Key=new {vk,down}});
+        bool mapCmd=OperatingSystem.IsMacOS() && macCommandAsCtrl;
+        if(down)
+        {
+            int vk=VirtualKey(e.Key,mapCmd);
+            if(vk is <=0 or >255)return;
+            FlushMove();
+            if(pressed.TryAdd(e.Key,vk))Input(new {Key=new {vk,down=true}});
+        }
+        else if(pressed.Remove(e.Key,out int vk))
+        {
+            FlushMove();
+            Input(new {Key=new {vk,down=false}});
+        }
+        else
+        {
+            return;
+        }
         e.Handled=true;
     }
 

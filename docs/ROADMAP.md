@@ -2,7 +2,7 @@
 
 路线图区分“已落地持续打磨”“下一阶段演进”和“暂不做边界”，不把尚未验证的想法描述成已承诺功能。
 
-当前对齐基线：`remoteops-agent 0.2.0-preview.45` / `remoteops-controller-mcp 0.2.0-preview.41` / `remoteops-relay 0.2.0-preview.38` / `relay-admin 0.1.11` / `RemoteOps.Desktop 0.1.0-preview.22` / `remoteops` Skill `0.1.12` / 线协议 `v20`（兼容 `v17..=22`）。各组件详细状态见 [项目状态](PROJECT_STATUS.md)。
+当前对齐基线：`remoteops-agent 0.2.0-preview.46` / `remoteops-controller-mcp 0.2.0-preview.42` / `remoteops-relay 0.2.0-preview.39` / `relay-admin 0.1.12` / `RemoteOps.Desktop 0.1.0-preview.23` / `remoteops` Skill `0.1.13` / 线协议 `v20`（兼容 `v17..=22`）。各组件详细状态见 [项目状态](PROJECT_STATUS.md)。
 
 ## 阶段 1：已落地持续打磨
 
@@ -12,7 +12,7 @@
 - **Relay Admin Web 独立管理台（已落地）**：Vue 3 中英双语独立前端（`relay-admin`）与 Relay 后端前后端分离，持续完善会话观测、MCP 一次性设置码管理、门户资产管理、权限控制与移动端适配。
 - **Linux Headless Agent（已落地，Ubuntu 24.04 x86_64）**：systemd 服务化运行、无图形上限与原生构建流程已落地，持续完善服务恢复、权限边界与运维文档。
 - **Windows 桌面视觉 Provider（已落地）**：UIA / 视觉观察、窗口状态等待、交互桌面安全门禁及单次浏览器凭据填充已落地，继续扩充多分辨率/DPI、RDP 场景与复杂控件实机回归。
-- **人工协同远程桌面通道（已落地）**：`RemoteOps.Desktop` 支持现场控制码配对、默认观察/显式切控、局域网直连优先、MiniRTC/TURN 中继回退与 TCP 恢复，持续打磨弱网恢复、多显示器与现场体验。
+- **人工协同远程桌面通道（已落地）**：`RemoteOps.Desktop`（Windows x64 / macOS）支持现场控制码配对、默认观察/显式切控、局域网直连优先、MiniRTC/TURN 中继回退与 TCP 恢复，以及 macOS VideoToolbox 解码、双向剪贴板与键位映射，持续打磨弱网恢复、多显示器与现场体验。
 - **中继工具中心与全局指引/公告（已落地）**：集中工具目录、分块包托管、CLI/STDIO MCP/浏览器适配、使用统计与问题反馈、全局指引及客户端版本公告已落地，继续完善包治理与平台验收记录。
 - **受控固定白名单 TCP 转发 v2（已落地）**：管理员策略白名单、背压与连接预算已落地，下一轮按 [TCP 转发下一版需求](tcp-forward-next-version.md) 推进长时生命周期与多端状态协同查询/关闭。
 - **串口与网络设备诊断**：串口批量执行与脱敏、Plink 0.83 / HPKE 安全密码 SSH 链路已落地，持续补充更多厂商交换机与真实 COM 现场验证。

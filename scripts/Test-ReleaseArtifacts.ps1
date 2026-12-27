@@ -201,12 +201,27 @@ foreach ($manifestFile in Get-ChildItem -LiteralPath $resolvedArtifactRoot -Recu
     }
 }
 
+function Test-IsThirdPartyMacosDesktopRuntimeLibrary {
+    param([Parameter(Mandatory)][string]$RelativePath)
+    $normalized = $RelativePath.Replace('\', '/')
+    # 仅针对 macOS Desktop .app 内随 .NET / Avalonia 原样拷贝的第三方预编译 dylib：
+    # 在 GitHub Actions macOS runner（UserProfile 为 /Users/runner）下，上游官方二进制自带的
+    # /Users/runner/... 编译路径会与当前宿主家目录同名；我方自研库（libremoteops_*.dylib）与主程序不做豁免。
+    return $normalized -cmatch '(?:^|/)[^/]+\.app/Contents/MacOS/lib(?!remoteops_)[^/]+\.dylib$'
+}
+
 $userProfile = [Environment]::GetFolderPath('UserProfile')
 $cargoHome = if ([string]::IsNullOrWhiteSpace($env:CARGO_HOME)) {
     Join-Path $userProfile '.cargo'
 }
 else {
     [IO.Path]::GetFullPath($env:CARGO_HOME)
+}
+$rustupHome = if ([string]::IsNullOrWhiteSpace($env:RUSTUP_HOME)) {
+    if ([string]::IsNullOrWhiteSpace($userProfile)) { '' } else { Join-Path $userProfile '.rustup' }
+}
+else {
+    [IO.Path]::GetFullPath($env:RUSTUP_HOME)
 }
 $privatePaths = @($workspaceRoot, $cargoHome, $userProfile) |
     Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
@@ -215,15 +230,33 @@ $privatePaths = @($workspaceRoot, $cargoHome, $userProfile) |
         $_.Replace('\', '/')
     } |
     Sort-Object -Unique
+$thirdPartyMacosRuntimePrivatePaths = if ($userProfile -ceq '/Users/runner') {
+    @($workspaceRoot, $cargoHome, $rustupHome) |
+        Where-Object { -not [string]::IsNullOrWhiteSpace($_) } |
+        ForEach-Object {
+            $_
+            $_.Replace('\', '/')
+        } |
+        Sort-Object -Unique
+}
+else {
+    $privatePaths
+}
 
 $leaks = [System.Collections.Generic.List[string]]::new()
 foreach ($file in Get-ChildItem -LiteralPath $resolvedArtifactRoot -Recurse -File) {
+    $relativePath = Get-CompatibleRelativePath $resolvedArtifactRoot $file.FullName
+    $pathsToCheck = if (Test-IsThirdPartyMacosDesktopRuntimeLibrary -RelativePath $relativePath) {
+        $thirdPartyMacosRuntimePrivatePaths
+    }
+    else {
+        $privatePaths
+    }
     $content = [Text.Encoding]::GetEncoding(28591).GetString(
         [IO.File]::ReadAllBytes($file.FullName)
     )
-    foreach ($privatePath in $privatePaths) {
+    foreach ($privatePath in $pathsToCheck) {
         if ($content.IndexOf($privatePath, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
-            $relativePath = Get-CompatibleRelativePath $resolvedArtifactRoot $file.FullName
             $leaks.Add("$relativePath contains a local absolute build path")
             break
         }

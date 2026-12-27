@@ -128,6 +128,42 @@ try {
     Remove-Item -LiteralPath (Join-Path $fixtureRoot 'remoteops-ssh-askpass.exe')
     Assert-GateRejects 'Windows Agent GUI 发布目录缺少 remoteops-ssh-askpass.exe'
 
+    # Verify macOS Desktop .app path sanitization boundaries: first-party dylibs must not
+    # leak user profile paths, and third-party runtime dylibs must still reject workspace paths.
+    $macosFixtureRoot = Join-Path $fixtureRoot 'macos-desktop-bundle'
+    $macosBinDir = Join-Path $macosFixtureRoot 'RemoteOps Desktop.app/Contents/MacOS'
+    New-Item -ItemType Directory -Path $macosBinDir -Force | Out-Null
+    $thirdPartyLib = Join-Path $macosBinDir 'libcoreclr.dylib'
+    $firstPartyLib = Join-Path $macosBinDir 'libremoteops_human_controller.dylib'
+    $workspaceRoot = [IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
+    $userProfile = [Environment]::GetFolderPath('UserProfile')
+    $shellExe = (Get-Process -Id $PID).Path
+    $shellArgs = @('-NoProfile')
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        $shellArgs += @('-ExecutionPolicy', 'Bypass')
+    }
+
+    [IO.File]::WriteAllText($thirdPartyLib, '/Users/runner/work/1/s/src/coreclr/vm/appdomain.cpp')
+    [IO.File]::WriteAllText($firstPartyLib, '@rpath/libremoteops_human_controller.dylib')
+    $cleanOutput = & $shellExe @shellArgs -File $gate -ArtifactRoot $macosFixtureRoot 2>&1 | Out-String
+    if ($LASTEXITCODE -ne 0) {
+        throw "Artifact gate unexpectedly rejected clean macOS Desktop bundle fixture: $cleanOutput"
+    }
+
+    [IO.File]::WriteAllText($thirdPartyLib, "$workspaceRoot/leaked-path")
+    $leakOutput = & $shellExe @shellArgs -File $gate -ArtifactRoot $macosFixtureRoot 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -or -not $leakOutput.Contains('libcoreclr.dylib contains a local absolute build path')) {
+        throw "Artifact gate failed to reject workspace path in third-party dylib: $leakOutput"
+    }
+
+    [IO.File]::WriteAllText($thirdPartyLib, '/Users/runner/work/1/s/src/coreclr/vm/appdomain.cpp')
+    [IO.File]::WriteAllText($firstPartyLib, "$userProfile/leaked-first-party")
+    $leakOutput = & $shellExe @shellArgs -File $gate -ArtifactRoot $macosFixtureRoot 2>&1 | Out-String
+    if ($LASTEXITCODE -eq 0 -or -not $leakOutput.Contains('libremoteops_human_controller.dylib contains a local absolute build path')) {
+        throw "Artifact gate failed to reject user profile path in first-party dylib: $leakOutput"
+    }
+    $global:LASTEXITCODE = 0
+
     Write-Host 'Release artifact gate regression checks passed.'
 }
 finally {

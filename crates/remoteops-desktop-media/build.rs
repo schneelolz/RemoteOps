@@ -1,5 +1,20 @@
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    let target_os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if target_os == "macos" {
+        let mut build = cc::Build::new();
+        build
+            .cpp(true)
+            .std("c++17")
+            .flag("-fobjc-arc")
+            .file("native/clipboard_macos.mm");
+        println!("cargo:rerun-if-changed=native/clipboard_macos.mm");
+        build.compile("remoteops_desktop");
+        for framework in ["Foundation", "AppKit", "CoreGraphics", "ImageIO"] {
+            println!("cargo:rustc-link-lib=framework={framework}");
+        }
+        return;
+    }
+    if target_os != "windows" {
         return;
     }
     let mut build = cc::Build::new();
