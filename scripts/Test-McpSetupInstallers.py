@@ -27,6 +27,8 @@ import unittest
 ROOT = Path(__file__).resolve().parents[1]
 with (ROOT / "apps/remoteops-controller-mcp/Cargo.toml").open("rb") as manifest:
     VERSION = tomllib.load(manifest)["package"]["version"]
+with (ROOT / "apps/remoteops-credential-prompt/Cargo.toml").open("rb") as manifest:
+    PROMPT_VERSION = tomllib.load(manifest)["package"]["version"]
 DUMMY_GRANT = "installer-test-only-not-a-real-grant-0000000000000000"
 SETUP = json.dumps({"version": 1, "grant": DUMMY_GRANT, "fixture_label": "測試"}, ensure_ascii=False)
 # The fake deliberately writes only nonsecret outputs. Credential logic belongs
@@ -71,7 +73,7 @@ fn main() {
     if args.iter().any(|a| a == "--version") {
         if args[0].contains("credential-prompt") {
             println!("remoteops-credential-prompt {}", env::var("INSTALLER_TEST_PROMPT_VERSION")
-                .unwrap_or_else(|_| "0.2.0-preview.8".to_owned()));
+                .unwrap_or_else(|_| "@PROMPT_VERSION@".to_owned()));
         } else { println!("remoteops-controller-mcp {}", env::var("INSTALLER_TEST_MCP_VERSION")
             .unwrap_or_else(|_| "@MCP_VERSION@".to_owned())); }
         return;
@@ -237,7 +239,10 @@ class InstallerTests(unittest.TestCase):
         cls.fixture = tempfile.TemporaryDirectory(prefix="remoteops-installer-tests-")
         cls.fixture_root = Path(cls.fixture.name)
         source = cls.fixture_root / "helper.rs"
-        source.write_text(HELPER_SOURCE.replace("@MCP_VERSION@", VERSION), encoding="utf-8")
+        source.write_text(
+            HELPER_SOURCE.replace("@MCP_VERSION@", VERSION).replace("@PROMPT_VERSION@", PROMPT_VERSION),
+            encoding="utf-8",
+        )
         cls.binary = cls.fixture_root / ("helper.exe" if os.name == "nt" else "helper")
         subprocess.run(["rustc", "--edition", "2021", str(source), "-o", str(cls.binary)], check=True)
 
@@ -638,7 +643,7 @@ class InstallerTests(unittest.TestCase):
             content = (directory / name).read_bytes()
             entries.append({"file": name, "bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()})
         manifest = {"schema_version": 1, "component": "remoteops-mcp", "version": VERSION,
-                    "credential_prompt_version": "0.2.0-preview.8", "protocol": 20,
+                    "credential_prompt_version": PROMPT_VERSION, "protocol": 20,
                     "contains_credentials": False, "files": entries}
         path = directory / "manifest.json"
         path.write_text(json.dumps(manifest), encoding="utf-8")
