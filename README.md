@@ -12,7 +12,10 @@
 
 [![CI](https://github.com/schneelolz/RemoteOps/actions/workflows/ci.yml/badge.svg)](https://github.com/schneelolz/RemoteOps/actions/workflows/ci.yml)
 [![Security](https://github.com/schneelolz/RemoteOps/actions/workflows/security.yml/badge.svg)](https://github.com/schneelolz/RemoteOps/actions/workflows/security.yml)
+[![Glama MCP Server](https://glama.ai/mcp/servers/schneelolz/RemoteOps/badges/score.svg)](https://glama.ai/mcp/servers/schneelolz/RemoteOps)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-f97316)](LICENSE)
+
+Users can browse all 57 tools, check quality/security scores, or inspect the server on [Glama](https://glama.ai/mcp/servers/schneelolz/RemoteOps).
 
 </div>
 
@@ -202,7 +205,3 @@ bash scripts/Build-MacosDesktop.sh
 ## License
 
 RemoteOps is licensed under [AGPL-3.0-only](LICENSE). It remains self-hosted and vendor-neutral; verify the license terms of any third-party AI or visual provider separately.
-
----
-
-<sub>**Sponsor:** RemoteOps is independently built and maintained by the creator of <a href="https://coderplant.com">CoderPlant</a> — a pay-as-you-go AI API gateway for Claude Code, Codex CLI, Cline, and Gemini built for solo devs & small teams (no per-seat fees, non-expiring credits, crypto accepted). RemoteOps works with any official or custom AI provider.</sub>
