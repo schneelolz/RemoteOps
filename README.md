@@ -12,6 +12,9 @@
 
 [![CI](https://github.com/schneelolz/RemoteOps/actions/workflows/ci.yml/badge.svg)](https://github.com/schneelolz/RemoteOps/actions/workflows/ci.yml)
 [![Security](https://github.com/schneelolz/RemoteOps/actions/workflows/security.yml/badge.svg)](https://github.com/schneelolz/RemoteOps/actions/workflows/security.yml)
+[![Release](https://img.shields.io/github/v/release/schneelolz/RemoteOps?include_prereleases&label=release&color=7387ff)](https://github.com/schneelolz/RemoteOps/releases)
+![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-64748b)
+![Built with Rust](https://img.shields.io/badge/built%20with-Rust-dea584)
 [![Glama MCP Server](https://glama.ai/mcp/servers/schneelolz/RemoteOps/badges/score.svg)](https://glama.ai/mcp/servers/schneelolz/RemoteOps)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-f97316)](LICENSE)
 
