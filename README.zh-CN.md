@@ -12,7 +12,10 @@
 
 [![CI](https://github.com/schneelolz/RemoteOps/actions/workflows/ci.yml/badge.svg)](https://github.com/schneelolz/RemoteOps/actions/workflows/ci.yml)
 [![Security](https://github.com/schneelolz/RemoteOps/actions/workflows/security.yml/badge.svg)](https://github.com/schneelolz/RemoteOps/actions/workflows/security.yml)
+[![Glama MCP Server](https://glama.ai/mcp/servers/schneelolz/RemoteOps/badges/score.svg)](https://glama.ai/mcp/servers/schneelolz/RemoteOps)
 [![License](https://img.shields.io/badge/license-AGPL--3.0--only-f97316)](LICENSE)
+
+可在 [Glama](https://glama.ai/mcp/servers/schneelolz/RemoteOps) 浏览全部 57 个工具、查看质量与安全评分并在线检查服务端信息。
 
 </div>
 
