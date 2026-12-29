@@ -11,13 +11,13 @@
               <Button Name="Observe" AutomationProperties.Name="观察" Classes="tool" IsEnabled="False">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                   <PathIcon Width="15" Height="15" Data="M12 4C6.3 4 2.4 8.2 0.7 12C2.4 15.8 6.3 20 12 20C17.7 20 21.6 15.8 23.3 12C21.6 8.2 17.7 4 12 4ZM12 6C16.3 6 19.6 9.1 21.1 12C19.6 14.9 16.3 18 12 18C7.7 18 4.4 14.9 2.9 12C4.4 9.1 7.7 6 12 6ZM12 8A4 4 0 1 0 12 16A4 4 0 1 0 12 8Z" VerticalAlignment="Center"/>
-                  <TextBlock Text="观察" VerticalAlignment="Center"/>
+                  <TextBlock Name="ObserveLabel" Text="观察" VerticalAlignment="Center"/>
                 </StackPanel>
               </Button>
               <Button Name="Control" AutomationProperties.Name="控制" Classes="tool" IsEnabled="False">
                 <StackPanel Orientation="Horizontal" Spacing="6">
                   <PathIcon Width="15" Height="15" Data="M4 2L20 13L13.7 14L17 20.4L14 22L10.8 15.6L6.3 20Z" VerticalAlignment="Center"/>
-                  <TextBlock Text="控制" VerticalAlignment="Center"/>
+                  <TextBlock Name="ControlLabel" Text="控制" VerticalAlignment="Center"/>
                 </StackPanel>
               </Button>
             </StackPanel>
@@ -26,12 +26,12 @@
           <Button Name="PictureQuality" Content="画质 · 自动" Classes="tool" AutomationProperties.Name="画质" Margin="0,0,3,0">
             <Button.Flyout>
               <MenuFlyout>
-                <MenuItem Header="自动" Tag="auto" ToggleType="Radio" IsChecked="True" Click="SelectQuality"/>
-                <MenuItem Header="流畅" Tag="smooth" ToggleType="Radio" Click="SelectQuality"/>
-                <MenuItem Header="均衡" Tag="balanced" ToggleType="Radio" Click="SelectQuality"/>
-                <MenuItem Header="高清（文字优先）" Tag="high" ToggleType="Radio" Click="SelectQuality"/>
+                <MenuItem Name="QualityAutoItem" Header="自动" Tag="auto" ToggleType="Radio" IsChecked="True" Click="SelectQuality"/>
+                <MenuItem Name="QualitySmoothItem" Header="流畅" Tag="smooth" ToggleType="Radio" Click="SelectQuality"/>
+                <MenuItem Name="QualityBalancedItem" Header="均衡" Tag="balanced" ToggleType="Radio" Click="SelectQuality"/>
+                <MenuItem Name="QualityHighItem" Header="高清（文字优先）" Tag="high" ToggleType="Radio" Click="SelectQuality"/>
                 <Separator/>
-                <MenuItem Header="传输方式">
+                <MenuItem Name="TransportMenuItem" Header="传输方式">
                   <MenuItem Header="自动（直连优先，中继优先 MiniRTC）" Name="BackendAuto" Tag="auto" ToggleType="Radio" Click="SelectBackend"/>
                   <MenuItem Header="TCP 中继" Name="BackendTcp" Tag="tcp" ToggleType="Radio" Click="SelectBackend"/>
                   <MenuItem Header="CrossDesk · 自动选择路径" Name="BackendCrossDesk" Tag="crossdesk" ToggleType="Radio" Click="SelectBackend"/>
@@ -39,7 +39,7 @@
                 </MenuItem>
                 <MenuItem Header="Command 映射为远端 Ctrl" Name="MacCommandAsCtrlItem" ToggleType="CheckBox" IsVisible="False" Click="ToggleMacCommandAsCtrl"/>
                 <MenuItem Header="发送远端 Win 键" Name="SendWinKeyItem" IsVisible="False" Click="SendRemoteWinKey"/>
-                <MenuItem Header="性能信息" ToggleType="CheckBox" Click="ToggleStatistics"/>
+                <MenuItem Name="PerformanceMenuItem" Header="性能信息" ToggleType="CheckBox" Click="ToggleStatistics"/>
               </MenuFlyout>
             </Button.Flyout>
           </Button>
@@ -54,7 +54,7 @@
           <Button Name="End" AutomationProperties.Name="结束共享" Classes="tool end">
             <StackPanel Orientation="Horizontal" Spacing="6">
               <PathIcon Width="15" Height="15" Data="M5 4H19Q20 4 20 5V19Q20 20 19 20H5Q4 20 4 19V5Q4 4 5 4ZM6 6V18H18V6Z" VerticalAlignment="Center"/>
-              <TextBlock Text="结束共享" VerticalAlignment="Center"/>
+              <TextBlock Name="EndLabel" Text="结束共享" VerticalAlignment="Center"/>
             </StackPanel>
           </Button>
         </WrapPanel>

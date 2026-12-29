@@ -56,7 +56,9 @@ public partial class ViewerWindow : Window
         var display=seconds>0 ? presented/seconds : 0;
         string decoded=presented>0 ? (decodeTime/presented).ToString("F1") : "—";
         string pending=presented>0 ? (queueTime/presented).ToString("F1") : "—";
-        PerformanceText.Text=$"采集 {capture}  ·  接收 {receive}  ·  显示 {display:F1} FPS\n解码 {decoded} ms  ·  界面排队 {pending} ms  ·  解码队列 {waiting} 帧";
+        PerformanceText.Text=DesktopStrings.T(
+            $"采集 {capture}  ·  接收 {receive}  ·  显示 {display:F1} FPS\n解码 {decoded} ms  ·  界面排队 {pending} ms  ·  解码队列 {waiting} 帧",
+            $"Capture {capture}  ·  Recv {receive}  ·  Display {display:F1} FPS\nDecode {decoded} ms  ·  UI queue {pending} ms  ·  Queue {waiting}");
         windowStart=Stopwatch.GetTimestamp(); presented=0; queueTime=decodeTime=0;
     }
     private readonly DispatcherTimer moveTimer=new(){Interval=TimeSpan.FromMilliseconds(16)};
@@ -64,10 +66,14 @@ public partial class ViewerWindow : Window
     private readonly Dictionary<Key,int> pressed = [];
     private readonly HashSet<int> buttons = [];
     private bool macCommandAsCtrl = OperatingSystem.IsMacOS();
+    private readonly string viewerName;
+    private string? lastRouteRaw;
+    private string? lastStateCode, lastStateRaw;
 
     internal ViewerWindow(DesktopCore core,string session,string name,bool writable,string deviceKey)
     {
         InitializeComponent();
+        viewerName = name;
         statsTimer.Tick+=(_,_)=>RefreshStatistics();
         this.core=core;Session=session;this.writable=writable;this.deviceKey=deviceKey;
         if (OperatingSystem.IsMacOS())
@@ -76,7 +82,6 @@ public partial class ViewerWindow : Window
             MacCommandAsCtrlItem.IsVisible = true;
             MacCommandAsCtrlItem.IsChecked = macCommandAsCtrl;
             SendWinKeyItem.IsVisible = true;
-            BackendAuto.Header = "自动（局域网直连优先，否则 TCP 中继）";
             BackendCrossDesk.IsVisible = false;
             BackendRtc.IsVisible = false;
         }
@@ -84,15 +89,16 @@ public partial class ViewerWindow : Window
         ClipboardShare.IsCheckedChanged+=(_,_)=>{
             var enabled=ClipboardShare.IsChecked==true;
             try{DesktopPreferences.SaveClipboard(deviceKey,enabled);}
-            catch(Exception e) when(e is IOException or UnauthorizedAccessException){Mode.Text="当前选择已生效，偏好写入失败";}
+            catch(Exception e) when(e is IOException or UnauthorizedAccessException){Mode.Text=DesktopStrings.T("当前选择已生效，偏好写入失败", "Applied for this session; failed to save preference");}
             SyncClipboard();
         };
-        UpdateClipboard();
+        ApplyLocalization();
+        DesktopStrings.Changed += ApplyLocalization;
         Toolbar.SizeChanged+=(_,e)=>ArrangeToolbar(e.NewSize.Width);
         moveTimer.Tick+=(_,_)=>FlushMove();
-        Title=$"实时桌面 · {name} · v{Program.DisplayVersion}"; NameLabel.Text=name;
+        NameLabel.Text=name;
         Opened+=(_,_)=>Start();
-        Closed+=(_,_)=>{closed=true;Stop(true);};
+        Closed+=(_,_)=>{closed=true;DesktopStrings.Changed -= ApplyLocalization;Stop(true);};
         Deactivated+=(_,_)=>ReleaseHeld();
         CanvasArea.LostFocus+=(_,_)=>ReleaseHeld();
         CanvasArea.PointerCaptureLost+=(_,_)=>ReleaseHeld();
@@ -100,7 +106,7 @@ public partial class ViewerWindow : Window
         Control.Click+=(_,_)=>{
             if(!writable || pending || controlled || !hasFrame)return;
             if(Post(new {op="control",session=Session,view,epoch})){
-                pending=true;Mode.Text="正在切换至控制";UpdateModeButtons();
+                pending=true;Mode.Text=DesktopStrings.T("正在切换至控制", "Switching to control…");UpdateModeButtons();
             }
         };
         Zoom.Click+=(_,_)=>{originalPixels=!originalPixels;SizeCanvas();};
@@ -144,12 +150,69 @@ public partial class ViewerWindow : Window
         SetBackendChecks();
         Start();
     }
+    private void ApplyLocalization()
+    {
+        Title = DesktopStrings.T($"实时桌面 · {viewerName} · v{Program.DisplayVersion}", $"Live Desktop · {viewerName} · v{Program.DisplayVersion}");
+        var clipLabel = DesktopStrings.T("共享剪贴板", "Clipboard");
+        ClipboardShare.OnContent = clipLabel;
+        ClipboardShare.OffContent = clipLabel;
+        Avalonia.Automation.AutomationProperties.SetName(ClipboardShare, clipLabel);
+
+        ObserveLabel.Text = DesktopStrings.T("观察", "View");
+        Avalonia.Automation.AutomationProperties.SetName(Observe, ObserveLabel.Text);
+        ControlLabel.Text = DesktopStrings.T("控制", "Take Control");
+        Avalonia.Automation.AutomationProperties.SetName(Control, ControlLabel.Text);
+
+        QualityAutoItem.Header = DesktopStrings.T("自动", "Auto");
+        QualitySmoothItem.Header = DesktopStrings.T("流畅", "Smooth");
+        QualityBalancedItem.Header = DesktopStrings.T("均衡", "Balanced");
+        QualityHighItem.Header = DesktopStrings.T("高清（文字优先）", "High (Text sharp)");
+        TransportMenuItem.Header = DesktopStrings.T("传输方式", "Transport");
+        BackendAuto.Header = OperatingSystem.IsMacOS()
+            ? DesktopStrings.T("自动（局域网直连优先，否则 TCP 中继）", "Auto (LAN direct, fallback TCP relay)")
+            : DesktopStrings.T("自动（直连优先，中继优先 MiniRTC）", "Auto (Direct first, MiniRTC relay)");
+        BackendTcp.Header = DesktopStrings.T("TCP 中继", "TCP Relay");
+        BackendCrossDesk.Header = DesktopStrings.T("CrossDesk · 自动选择路径", "CrossDesk · Auto route");
+        BackendRtc.Header = "MiniRTC · TURN/UDP";
+        MacCommandAsCtrlItem.Header = DesktopStrings.T("Command 映射为远端 Ctrl", "Map Command to remote Ctrl");
+        SendWinKeyItem.Header = DesktopStrings.T("发送远端 Win 键", "Send remote Win key");
+        PerformanceMenuItem.Header = DesktopStrings.T("性能信息", "Performance stats");
+        Avalonia.Automation.AutomationProperties.SetName(PictureQuality, DesktopStrings.T("画质", "Quality"));
+        UpdateQualityButtonLabel();
+
+        Zoom.Content = originalPixels ? DesktopStrings.T("适应窗口", "Fit") : "100%";
+        FullscreenLabel.Text = WindowState == WindowState.FullScreen
+            ? DesktopStrings.T("退出全屏", "Exit Full")
+            : DesktopStrings.T("全屏", "Fullscreen");
+        Avalonia.Automation.AutomationProperties.SetName(Fullscreen, FullscreenLabel.Text);
+        EndLabel.Text = DesktopStrings.T("结束共享", "Stop");
+        Avalonia.Automation.AutomationProperties.SetName(End, EndLabel.Text);
+        Retry.Content = DesktopStrings.T("重新打开", "Reconnect");
+
+        if (lastRouteRaw != null) Route.Text = DesktopStrings.TranslateBackendText(lastRouteRaw);
+        if (lastStateCode != null) Mode.Text = DesktopStrings.DesktopStateLabel(lastStateCode, lastStateRaw);
+        UpdateClipboard();
+        UpdateModeButtons();
+    }
+
+    private void UpdateQualityButtonLabel()
+    {
+        var label = pictureMode switch
+        {
+            "smooth" => DesktopStrings.T("流畅", "Smooth"),
+            "balanced" => DesktopStrings.T("均衡", "Balanced"),
+            "high" => DesktopStrings.T("高清", "High"),
+            _ => DesktopStrings.T("自动", "Auto")
+        };
+        PictureQuality.Content = DesktopStrings.T($"画质 · {label}", $"Quality · {label}");
+    }
+
     private void ToggleMacCommandAsCtrl(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
         if(sender is not MenuItem item)return;
         macCommandAsCtrl = item.IsChecked;
         try { DesktopPreferences.SaveMacCommandAsCtrl(macCommandAsCtrl); }
-        catch(Exception ex) when (ex is IOException or UnauthorizedAccessException) { Mode.Text="当前键位设置已生效，偏好写入失败"; }
+        catch(Exception ex) when (ex is IOException or UnauthorizedAccessException) { Mode.Text=DesktopStrings.T("当前键位设置已生效，偏好写入失败", "Applied for this session; failed to save preference"); }
     }
     private void SendRemoteWinKey(object? sender, Avalonia.Interactivity.RoutedEventArgs e)
     {
@@ -172,7 +235,7 @@ public partial class ViewerWindow : Window
         if(pictureMode!=mode && opened && !Post(new {op="quality",session=Session,view,quality=mode}))return;
         pictureMode=mode;
         foreach(var entry in menu.Items.OfType<MenuItem>().Where(entry=>entry.Tag is string))entry.IsChecked=entry==item;
-        PictureQuality.Content="画质 · "+(mode=="high"?"高清":item.Header);
+        UpdateQualityButtonLabel();
     }
 
     private void ArrangeToolbar(double width)
@@ -198,13 +261,13 @@ public partial class ViewerWindow : Window
         bool supportedPlatform=OperatingSystem.IsWindows() || OperatingSystem.IsMacOS();
         ClipboardShare.IsEnabled=supportedPlatform;
         string activeStatus=OperatingSystem.IsMacOS()
-            ?"已允许双向复制文本和图片"
-            :"已允许双向复制文本和文件；两端更新后也可复制图片";
-        string status=!supportedPlatform?"此平台不支持剪贴板共享":
-            ClipboardShare.IsChecked!=true?"剪贴板共享已关闭":
-            clipboardSupported==false?"当前连接未提供剪贴板共享":
-            clipboardSupported==null?"正在确认剪贴板能力":
-            !controlled || !writable?"剪贴板将在控制模式下共享":activeStatus;
+            ? DesktopStrings.T("已允许双向复制文本和图片", "Bidirectional text and image clipboard enabled")
+            : DesktopStrings.T("已允许双向复制文本和文件；两端更新后也可复制图片", "Bidirectional text, file, and image clipboard enabled");
+        string status=!supportedPlatform ? DesktopStrings.T("此平台不支持剪贴板共享", "Clipboard sync is unsupported on this platform") :
+            ClipboardShare.IsChecked!=true ? DesktopStrings.T("剪贴板共享已关闭", "Clipboard sync is off") :
+            clipboardSupported==false ? DesktopStrings.T("当前连接未提供剪贴板共享", "Remote agent does not offer clipboard sync") :
+            clipboardSupported==null ? DesktopStrings.T("正在确认剪贴板能力", "Checking clipboard capability…") :
+            !controlled || !writable ? DesktopStrings.T("剪贴板将在控制模式下共享", "Clipboard sync activates in control mode") : activeStatus;
         ClipboardState.Text=status;
         ClipboardState.IsVisible=ClipboardShare.IsChecked==true && clipboardSupported==false;
         ToolTip.SetTip(ClipboardShare,status);
@@ -246,13 +309,15 @@ public partial class ViewerWindow : Window
             WindowState = WindowState.FullScreen;
         }
         else WindowState = beforeFullscreen;
-        FullscreenLabel.Text=enter?"退出全屏":"全屏";
+        FullscreenLabel.Text=enter
+            ? DesktopStrings.T("退出全屏", "Exit Full")
+            : DesktopStrings.T("全屏", "Fullscreen");
         Avalonia.Automation.AutomationProperties.SetName(Fullscreen,FullscreenLabel.Text);
     }
     private bool Post(object cmd)
     {
         try{core.Post(cmd);return true;}
-        catch(Exception ex){Stop(true);Failure(ex.Message);return false;}
+        catch(Exception ex){Stop(true);Failure(DesktopStrings.TranslateBackendText(ex.Message));return false;}
     }
     private void UpdateModeButtons()
     {
@@ -260,7 +325,9 @@ public partial class ViewerWindow : Window
         Observe.IsEnabled=hasFrame && !pending;
         Control.Classes.Set("primary",controlled);
         Observe.Classes.Set("primary",!controlled);
-        ToolTip.SetTip(Control,writable?"使用本机键鼠操作远程桌面":"当前会话只有观察权限");
+        ToolTip.SetTip(Control,writable
+            ? DesktopStrings.T("使用本机键鼠操作远程桌面", "Take control of the remote desktop with local keyboard and mouse")
+            : DesktopStrings.T("当前会话只有观察权限", "This session is view-only"));
     }
     internal void SetWritable(bool allowed)
     {
@@ -275,7 +342,7 @@ public partial class ViewerWindow : Window
         controlled=false;
         pending=true;
         UpdateModeButtons();
-        Mode.Text="正在切回观察";
+        Mode.Text=DesktopStrings.T("正在切回观察", "Returning to view-only…");
         Post(new {op="release",session=Session,view});
     }
     private void Input(object item)
@@ -369,7 +436,7 @@ public partial class ViewerWindow : Window
     {
         Stop(true);
         SetBackendChecks();
-        Info.Text="正在准备本机观看组件";Mode.Text=Info.Text;Overlay.IsVisible=true;Retry.IsVisible=false;
+        Info.Text=DesktopStrings.T("正在准备本机观看组件", "Preparing local desktop viewer…");Mode.Text=Info.Text;Overlay.IsVisible=true;Retry.IsVisible=false;
         var cts=new CancellationTokenSource();
         cancellation=cts;
         lastSample=0; presented=0; queueTime=decodeTime=0; captureRate=null;
@@ -391,7 +458,7 @@ public partial class ViewerWindow : Window
             });
             while(!token.IsCancellationRequested){
                 int count=core.ReadFrame(attempt,packet);
-                if(count<0)throw new InvalidOperationException("媒体读取失败");
+                if(count<0)throw new InvalidOperationException(DesktopStrings.T("媒体读取失败", "Media stream read failed"));
                 if(count==0){Thread.Sleep(4);continue;}
                 long beforeDecode=Stopwatch.GetTimestamp();
                 if(!decoder.Decode(packet,count,pixels,out int w,out int h))continue;
@@ -415,7 +482,7 @@ public partial class ViewerWindow : Window
         Viewport.HorizontalScrollBarVisibility=Viewport.VerticalScrollBarVisibility=bars;
         CanvasArea.Width=actual?encodedWidth/RenderScaling:double.NaN;
         CanvasArea.Height=actual?encodedHeight/RenderScaling:double.NaN;
-        Zoom.Content=originalPixels?"适应窗口":"100%";
+        Zoom.Content=originalPixels ? DesktopStrings.T("适应窗口", "Fit") : "100%";
     }
 
     private void Present(byte[] pixels,int w,int h)
@@ -440,12 +507,14 @@ public partial class ViewerWindow : Window
     internal bool Matches(JsonElement e) => e.TryGetProperty("view",out var id) && id.TryGetInt64(out var value) && value==view;
     internal void SetRoute(JsonElement e,string text)
     {
-        if(Matches(e)){CancelMove();Route.Text=text;}
+        if(Matches(e)){CancelMove();lastRouteRaw=text;Route.Text=DesktopStrings.TranslateBackendText(text);}
     }
     internal void State(JsonElement e)
     {
         if(!Matches(e))return;
-        var state=e.GetProperty("state").GetString();var text=e.GetProperty("text").GetString()??"";
+        var state=e.GetProperty("state").GetString();var raw=e.GetProperty("text").GetString()??"";
+        lastStateCode=state; lastStateRaw=raw;
+        var text=DesktopStrings.DesktopStateLabel(state,raw);
         Mode.Text=text;Info.Text=text;
         if(state is "ended" or "error"){Stop(false);Failure(text);return;}
         var nextEpoch=e.GetProperty("epoch").GetInt64();
@@ -456,7 +525,7 @@ public partial class ViewerWindow : Window
         UpdateModeButtons();
         SyncClipboard();
         if(controlled)CanvasArea.Focus();
-        if(!hasFrame){Overlay.IsVisible=true;if(state=="view")Info.Text="观察模式 · 正在等待首帧";}
+        if(!hasFrame){Overlay.IsVisible=true;if(state=="view")Info.Text=DesktopStrings.T("观察模式 · 正在等待首帧", "View-only · Waiting for first video frame…");}
     }
     private void Failure(string text)
     {
@@ -464,7 +533,8 @@ public partial class ViewerWindow : Window
     }
     private void Stop(bool notify)
     {
-        statsTimer.Stop(); PerformanceText.Text="等待实时画面";
+        statsTimer.Stop(); PerformanceText.Text=DesktopStrings.T("等待实时画面", "Waiting for live video");
+        lastRouteRaw=null; lastStateCode=null; lastStateRaw=null;
         cancellation?.Cancel();cancellation?.Dispose();cancellation=null;
         if(opened && notify){try{core.Post(new {op="end",session=Session,view});}catch(InvalidOperationException){}}
         clipboardSupported=null;UpdateClipboard();
