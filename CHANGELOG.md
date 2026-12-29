@@ -2,6 +2,17 @@
 
 本变更日志区分实际公开发布版本与未发布候选。重新分发的可执行程序独立递增组件版本；GitHub Release 发布前的内部构建不构成公开版本历史，必要的技术过程记录在项目状态和测试资料中。
 
+## [0.2.0-preview.48] - 2026-12-29
+
+- **组件与协议基线**：Agent `0.2.0-preview.48`、RemoteOps Desktop `0.1.0-preview.24`、Controller MCP `0.2.0-preview.42`、Relay `0.2.0-preview.39`、Agent GUI `0.2.0-preview.38`、Agent Service `0.2.0-preview.19`、Controller GUI `0.2.0-preview.12`、Controller CLI `0.2.0-preview.9`、Credential Prompt `0.2.0-preview.9`、Relay Admin `0.1.12`、独立 Skill `0.1.13`，线协议保持 `v20`（兼容 `v17..=22`）。
+- **人工远程桌面客户端中英双语界面（`RemoteOps.Desktop 0.1.0-preview.24`）**：
+  - 为 Windows x64 与 Apple Silicon macOS 的 `RemoteOps.Desktop` 补齐完整英文/中文界面与运行时切换（非中文系统默认英文、支持 `REMOTEOPS_LANG` 覆盖并持久化语言偏好，同步英文映射原生状态与路由提示，不改变底层协议与媒体通道）。
+- **MCP 延迟连接与公开展示文档**：
+  - `remoteops-controller-mcp` 新增 `--lazy-connect` 参数，支持无 Relay 凭据/离线环境下直接响应 `initialize` 与 `tools/list`，便于工具发现与 Glama 等 MCP 注册表校验。
+  - 中英文首页 README 嵌入 19 秒真实界面操作演示动图（`assets/remoteops-demo.webp`）及 Release / 平台 / Rust / Glama 徽章。
+- **依赖安全更新**：
+  - 升级 `zbus` 至 `5.19.1`（修复 `RUSTSEC-2026-0724` / `GHSA-pw6x-mf6v-82h4`）。
+
 ## [0.2.0-preview.47] - 2026-12-27
 
 - **组件与协议基线**：Agent `0.2.0-preview.47`、RemoteOps Desktop `0.1.0-preview.23`、Controller MCP `0.2.0-preview.42`、Relay `0.2.0-preview.39`、Agent GUI `0.2.0-preview.38`、Agent Service `0.2.0-preview.19`、Controller GUI `0.2.0-preview.12`、Controller CLI `0.2.0-preview.9`、Credential Prompt `0.2.0-preview.9`、Relay Admin `0.1.12`、独立 Skill `0.1.13`，线协议保持 `v20`（兼容 `v17..=22`）。

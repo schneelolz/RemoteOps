@@ -2,7 +2,7 @@
 
 路线图区分“已落地持续打磨”“下一阶段演进”和“暂不做边界”，不把尚未验证的想法描述成已承诺功能。
 
-当前对齐基线：`remoteops-agent 0.2.0-preview.46` / `remoteops-controller-mcp 0.2.0-preview.42` / `remoteops-relay 0.2.0-preview.39` / `relay-admin 0.1.12` / `RemoteOps.Desktop 0.1.0-preview.23` / `remoteops` Skill `0.1.13` / 线协议 `v20`（兼容 `v17..=22`）。各组件详细状态见 [项目状态](PROJECT_STATUS.md)。
+当前对齐基线：`remoteops-agent 0.2.0-preview.48` / `remoteops-controller-mcp 0.2.0-preview.42` / `remoteops-relay 0.2.0-preview.39` / `relay-admin 0.1.12` / `RemoteOps.Desktop 0.1.0-preview.24` / `remoteops` Skill `0.1.13` / 线协议 `v20`（兼容 `v17..=22`）。各组件详细状态见 [项目状态](PROJECT_STATUS.md)。
 
 ## 阶段 1：已落地持续打磨
 
