@@ -20,6 +20,12 @@
 
 可在 [Glama](https://glama.ai/mcp/servers/schneelolz/RemoteOps) 浏览全部 57 个工具、查看质量与安全评分并在线检查服务端信息。
 
+<br />
+
+<img src="assets/remoteops-demo.webp" alt="RemoteOps 真实操作演示：AI 通过 9 位配对码只读诊断、现场端透明日志审计、同会话人工实时接管桌面与双端急停" width="100%" />
+
+<sub><i>19 秒真实界面实录：AI 通过 9 位配对码在只读模式下完成原生诊断，现场端实时滚出透明审计日志，随后在同一会话无缝交接给人工实时接管桌面并保留双端急停。</i></sub>
+
 </div>
 
 ---

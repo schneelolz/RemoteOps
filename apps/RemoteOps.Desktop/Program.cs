@@ -20,6 +20,7 @@ public partial class App : Application
     public override void Initialize()
     {
         AvaloniaXamlLoader.Load(this);
+        DesktopStrings.Reload();
         DesktopPreferences.Apply(DesktopPreferences.Load().Theme);
     }
     public override void OnFrameworkInitializationCompleted()

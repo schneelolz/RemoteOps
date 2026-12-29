@@ -10,7 +10,8 @@ namespace RemoteOps.Desktop;
 internal sealed record DesktopPreferences(
     string Theme = "auto",
     HashSet<string>? ClipboardOff = null,
-    bool? MacCommandAsCtrl = null)
+    bool? MacCommandAsCtrl = null,
+    string? Language = null)
 {
     // 窗口冒烟测试可为当前进程指定独立的偏好文件。
     internal static readonly string FilePath = AppContext.GetData("RemoteOps.Desktop.AppearancePath") as string
@@ -123,29 +124,45 @@ internal sealed record DesktopPreferences(
 
     internal static void SaveMacCommandAsCtrl(bool enabled) =>
         Change(current => current with { MacCommandAsCtrl = enabled });
+
+    internal static bool SetLanguage(string language)
+    {
+        var normalized = DesktopStrings.Normalize(language) ?? DesktopStrings.Current;
+        try
+        {
+            Change(preferences => preferences with { Language = normalized });
+            DesktopStrings.Apply(normalized);
+            return true;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            DesktopStrings.Apply(normalized);
+            return false;
+        }
+    }
 }
 
 /// <summary>从任意控制端窗口设置全应用的外观。</summary>
 public sealed class AppearanceButton : Button
 {
+    private readonly Dictionary<string, MenuItem> choices = new();
+
     /// <inheritdoc/>
     protected override Type StyleKeyOverride => typeof(Button);
 
     /// <summary>创建三种主题选择。</summary>
     public AppearanceButton()
     {
-        Content = "外观";
-        AutomationProperties.SetName(this, "外观主题");
-        ToolTip.SetTip(this, "选择自动、浅色或深色外观");
         var menu = new MenuFlyout();
-        var choices = new Dictionary<string, MenuItem>();
-        foreach (var (id, label) in new[] { ("auto", "自动（跟随系统）"), ("light", "浅色"), ("dark", "深色") })
+        foreach (var id in new[] { "auto", "light", "dark" })
         {
-            var item = new MenuItem { Header = label, ToggleType = MenuItemToggleType.Radio };
+            var item = new MenuItem { ToggleType = MenuItemToggleType.Radio };
             item.Click += (_, _) =>
             {
                 var saved = DesktopPreferences.SetTheme(id);
-                ToolTip.SetTip(this, saved ? "选择自动、浅色或深色外观" : "本次已切换，偏好写入失败");
+                ToolTip.SetTip(this, saved
+                    ? DesktopStrings.T("选择自动、浅色或深色外观", "Choose Auto, Light, or Dark theme")
+                    : DesktopStrings.T("本次已切换，偏好写入失败", "Applied for this session; failed to save preference"));
             };
             choices.Add(id, item);
             menu.Items.Add(item);
@@ -156,5 +173,18 @@ public sealed class AppearanceButton : Button
             foreach (var (id, item) in choices) item.IsChecked = id == selected;
         };
         Flyout = menu;
+        ApplyLocalization();
+        DesktopStrings.Changed += ApplyLocalization;
+        DetachedFromVisualTree += (_, _) => DesktopStrings.Changed -= ApplyLocalization;
+    }
+
+    internal void ApplyLocalization()
+    {
+        Content = DesktopStrings.T("外观", "Theme");
+        AutomationProperties.SetName(this, DesktopStrings.T("外观主题", "Appearance theme"));
+        ToolTip.SetTip(this, DesktopStrings.T("选择自动、浅色或深色外观", "Choose Auto, Light, or Dark theme"));
+        choices["auto"].Header = DesktopStrings.T("自动（跟随系统）", "Auto (System)");
+        choices["light"].Header = DesktopStrings.T("浅色", "Light");
+        choices["dark"].Header = DesktopStrings.T("深色", "Dark");
     }
 }

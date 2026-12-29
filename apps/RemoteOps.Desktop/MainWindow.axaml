@@ -59,8 +59,8 @@
     </Style>
   </Window.Styles>
   <Grid RowDefinitions="Auto,*,Auto">
-    <Border Background="{DynamicResource DeskBar}" BorderBrush="{DynamicResource DeskRule}" BorderThickness="0,0,0,1" Padding="28,12">
-      <Grid ColumnDefinitions="*,Auto,Auto,Auto" ColumnSpacing="10">
+    <Border Background="{DynamicResource DeskBar}" BorderBrush="{DynamicResource DeskRule}" BorderThickness="0,0,0,1" Padding="24,12">
+      <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto" ColumnSpacing="8">
         <Grid ColumnDefinitions="Auto,*" ColumnSpacing="10" VerticalAlignment="Center">
           <Image Width="36" Height="36" Source="/Assets/remoteops.png"/>
           <TextBlock Grid.Column="1" Name="ProductName" Text="RemoteOps" FontSize="18" FontWeight="Bold"
@@ -74,25 +74,26 @@
           </StackPanel>
         </Border>
         <Button Grid.Column="2" Name="SettingsButton" Content="导入授权串" Classes="tool" VerticalAlignment="Center"/>
-        <Border Grid.Column="3" Name="AppearancePicker" Classes="segment-group" VerticalAlignment="Center">
+        <Button Grid.Column="3" Name="LanguageButton" Content="EN" Classes="tool" Padding="9,5" VerticalAlignment="Center" ToolTip.Tip="切换中英文界面 / Switch language"/>
+        <Border Grid.Column="4" Name="AppearancePicker" Classes="segment-group" VerticalAlignment="Center">
           <StackPanel Orientation="Horizontal" Spacing="2">
             <RadioButton Name="AppearanceAuto" Theme="{StaticResource AppearanceOption}" GroupName="DesktopAppearance"
                          AutomationProperties.Name="自动（跟随系统）" ToolTip.Tip="跟随系统外观">
               <StackPanel Orientation="Horizontal" Spacing="5">
                 <PathIcon Data="{StaticResource MonitorIcon}" Width="14" Height="14"/>
-                <TextBlock Text="自动" VerticalAlignment="Center"/>
+                <TextBlock Name="AppearanceAutoLabel" Text="自动" VerticalAlignment="Center"/>
               </StackPanel>
             </RadioButton>
             <RadioButton Name="AppearanceLight" Theme="{StaticResource AppearanceOption}" GroupName="DesktopAppearance" AutomationProperties.Name="浅色">
               <StackPanel Orientation="Horizontal" Spacing="5">
                 <PathIcon Data="M12,7 A5,5 0 1 0 12,17 A5,5 0 1 0 12,7 Z M12,9 A3,3 0 1 1 12,15 A3,3 0 1 1 12,9 Z M11,1 H13 V5 H11 Z M11,19 H13 V23 H11 Z M1,11 H5 V13 H1 Z M19,11 H23 V13 H19 Z M3,4.4 L4.4,3 L7.2,5.8 L5.8,7.2 Z M16.8,18.2 L18.2,16.8 L21,19.6 L19.6,21 Z M16.8,5.8 L19.6,3 L21,4.4 L18.2,7.2 Z M3,19.6 L5.8,16.8 L7.2,18.2 L4.4,21 Z" Width="14" Height="14"/>
-                <TextBlock Text="浅色" VerticalAlignment="Center"/>
+                <TextBlock Name="AppearanceLightLabel" Text="浅色" VerticalAlignment="Center"/>
               </StackPanel>
             </RadioButton>
             <RadioButton Name="AppearanceDark" Theme="{StaticResource AppearanceOption}" GroupName="DesktopAppearance" AutomationProperties.Name="深色">
               <StackPanel Orientation="Horizontal" Spacing="5">
                 <PathIcon Data="M10,2 A10,10 0 1 0 22,14 A8,8 0 0 1 10,2 Z M7,5.5 A10,10 0 0 0 18.5,17 A8,8 0 1 1 7,5.5 Z" Width="14" Height="14"/>
-                <TextBlock Text="深色" VerticalAlignment="Center"/>
+                <TextBlock Name="AppearanceDarkLabel" Text="深色" VerticalAlignment="Center"/>
               </StackPanel>
             </RadioButton>
           </StackPanel>
@@ -104,8 +105,8 @@
       <StackPanel Margin="28,24" Spacing="20">
         <Border Name="SetupPanel" IsVisible="False" Background="{DynamicResource DeskConnectSurface}" BorderBrush="{DynamicResource DeskConnectBorder}" BorderThickness="1" CornerRadius="12" Padding="26">
           <StackPanel Spacing="10">
-            <TextBlock Text="尚未配置人工运维端" FontSize="26" FontWeight="Bold"/>
-            <TextBlock Text="首次使用，请向管理员获取这台电脑的授权串。导入后即可输入现场控制码。" TextWrapping="Wrap"/>
+            <TextBlock Name="SetupTitle" Text="尚未配置人工运维端" FontSize="26" FontWeight="Bold"/>
+            <TextBlock Name="SetupSubtitle" Text="首次使用，请向管理员获取这台电脑的授权串。导入后即可输入现场控制码。" TextWrapping="Wrap"/>
             <Button Name="FirstImport" Content="导入授权串" Classes="primary" HorizontalAlignment="Left" MinHeight="42"/>
           </StackPanel>
         </Border>
@@ -118,20 +119,20 @@
                 <PathIcon Width="19" Height="19" Foreground="{DynamicResource DeskAccentInk}"
                           Data="M9,7 H7 A5,5 0 0 0 7,17 H9 V15 H7 A3,3 0 0 1 7,9 H9 Z M15,7 H17 A5,5 0 0 1 17,17 H15 V15 H17 A3,3 0 0 0 17,9 H15 Z M8,11 H16 V13 H8 Z"/>
               </Border>
-              <TextBlock Text="连接远程设备" FontSize="29" FontWeight="Bold" TextWrapping="Wrap"/>
-              <TextBlock Text="输入现场端显示的临时控制码。" Classes="muted" FontSize="13"/>
+              <TextBlock Name="PairHeroTitle" Text="连接远程设备" FontSize="29" FontWeight="Bold" TextWrapping="Wrap"/>
+              <TextBlock Name="PairHeroSubtitle" Text="输入现场端显示的临时控制码。" Classes="muted" FontSize="13"/>
             </StackPanel>
             <Border Grid.Column="1" Background="{DynamicResource DeskCard}" BorderBrush="{DynamicResource DeskConnectBorder}"
                     BorderThickness="1" CornerRadius="10" Padding="16" VerticalAlignment="Center">
               <StackPanel Spacing="8">
-                <TextBlock Text="现场控制码" FontSize="13" FontWeight="SemiBold"/>
+                <TextBlock Name="PairCodeLabel" Text="现场控制码" FontSize="13" FontWeight="SemiBold"/>
                 <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                   <TextBox Name="Code" Watermark="A2C-D3E-F4G" MaxLength="16" MinHeight="44" FontSize="16" Padding="12,4,12,8"
                            Background="{DynamicResource DeskSurface}" FontFamily="Cascadia Code, Consolas, Microsoft YaHei UI"
                            AutomationProperties.Name="现场控制码"/>
                   <Button Name="Pair" Grid.Column="1" IsEnabled="False" Classes="primary" MinHeight="44" AutomationProperties.Name="连接">
                     <StackPanel Orientation="Horizontal" Spacing="6">
-                      <TextBlock Text="连接" VerticalAlignment="Center"/>
+                      <TextBlock Name="PairButtonLabel" Text="连接" VerticalAlignment="Center"/>
                       <PathIcon Data="M3,11 H17 L12,6 L13.4,4.6 L21,12 L13.4,19.4 L12,18 L17,13 H3 Z" Width="14" Height="14"/>
                     </StackPanel>
                   </Button>
@@ -146,13 +147,13 @@
         <StackPanel Spacing="8">
           <Grid ColumnDefinitions="*,Auto">
             <StackPanel Orientation="Horizontal" Spacing="9" VerticalAlignment="Center">
-              <TextBlock Text="已配对设备" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
+              <TextBlock Name="DevicesSectionTitle" Text="已配对设备" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center"/>
               <TextBlock Name="DeviceCount" Text="0" Classes="muted" FontSize="12" VerticalAlignment="Center"/>
             </StackPanel>
             <Button Grid.Column="1" Name="Refresh" MinHeight="36" AutomationProperties.Name="刷新设备">
               <StackPanel Orientation="Horizontal" Spacing="6">
                 <PathIcon Data="M20,4 V10 H14 L16.4,7.6 A6,6 0 0 0 6.3,10 H4.2 A8,8 0 0 1 17.8,6.2 Z M4,20 V14 H10 L7.6,16.4 A6,6 0 0 0 17.7,14 H19.8 A8,8 0 0 1 6.2,17.8 Z" Width="15" Height="15"/>
-                <TextBlock Text="刷新设备" VerticalAlignment="Center"/>
+                <TextBlock Name="RefreshButtonLabel" Text="刷新设备" VerticalAlignment="Center"/>
               </StackPanel>
             </Button>
           </Grid>
@@ -165,7 +166,7 @@
                 <Border Width="38" Height="38" CornerRadius="8" Background="{DynamicResource DeskCardSubtle}">
                   <PathIcon Data="{StaticResource MonitorIcon}" Width="18" Height="18" Foreground="{DynamicResource DeskSubtle}"/>
                 </Border>
-                <TextBlock Text="暂无已配对设备" Classes="muted" FontSize="13" VerticalAlignment="Center"/>
+                <TextBlock Name="EmptyDevicesLabel" Text="暂无已配对设备" Classes="muted" FontSize="13" VerticalAlignment="Center"/>
               </StackPanel>
             </Grid>
           </Border>
@@ -200,7 +201,7 @@
               <Border Name="ToolsPanel" Classes="subcard" IsVisible="False">
                 <StackPanel Spacing="14">
                   <StackPanel Spacing="8">
-                    <TextBlock Text="人工命令执行" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource DeskInk}"/>
+                    <TextBlock Name="ManualCommandTitle" Text="人工命令执行" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource DeskInk}"/>
                     <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
                       <TextBox Name="Command" Watermark="输入 Windows PowerShell 命令" FontFamily="Cascadia Code, Consolas, Microsoft YaHei UI"/>
                       <Button Grid.Column="1" Name="Run" Classes="primary" Content="执行"/>
@@ -210,7 +211,7 @@
                   <Border Height="1" Background="{DynamicResource DeskRuleSubtle}"/>
 
                   <StackPanel Spacing="8">
-                    <TextBlock Text="串口调试终端" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource DeskInk}"/>
+                    <TextBlock Name="SerialTitle" Text="串口调试终端" FontSize="14.5" FontWeight="SemiBold" Foreground="{DynamicResource DeskInk}"/>
                     <WrapPanel>
                       <Button Name="ListPorts" Content="列出串口" Margin="0,0,8,6"/>
                       <TextBox Name="Port" Width="104" Watermark="COM3" FontFamily="Cascadia Code, Consolas, Microsoft YaHei UI" Margin="0,0,8,6"/>
@@ -237,7 +238,7 @@
         <StackPanel Orientation="Horizontal" Spacing="8">
           <PathIcon Data="M13,3 A9,9 0 1 1 4.5,15 H6.6 A7,7 0 1 0 7.3,8 H10 V10 H4 V4 H6 V6.1 A9,9 0 0 1 13,3 Z M12,7 H14 V11.5 L17,13.2 L16,14.9 L12,12.6 Z" Width="16" Height="16"
                     Foreground="{DynamicResource DeskSubtle}"/>
-          <TextBlock Text="操作记录" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
+          <TextBlock Name="LogHeaderLabel" Text="操作记录" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"/>
         </StackPanel>
       </Expander.Header>
       <TextBox Name="Log" Watermark="暂无操作记录" IsReadOnly="True" AcceptsReturn="True" TextWrapping="Wrap" Height="150"

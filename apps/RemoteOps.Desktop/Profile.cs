@@ -40,7 +40,7 @@ internal sealed record Profile(string relay="", string server="", string ca="", 
         using var held = new FileStream(Path.Combine(UserDirectory, "human-import.lock"), FileMode.OpenOrCreate, FileAccess.Write, FileShare.None);
         var preview = DesktopCore.Enroll(code, false);
         if (Load().registration_key == preview.GetProperty("registration_key").GetString())
-            throw new InvalidOperationException("这台电脑已经完成登记，可以直接重连。");
+            throw new InvalidOperationException(DesktopStrings.T("这台电脑已经完成登记，可以直接重连。", "This computer is already enrolled and ready to reconnect."));
         var result = DesktopCore.Enroll(code, true);
         var key = result.GetProperty("registration_key").GetString()!;
         string ca = "";
@@ -56,21 +56,21 @@ internal sealed record Profile(string relay="", string server="", string ca="", 
 
     public static Task<Profile?> Edit(Window parent)
     {
-        var dialog = new Window { Title="导入人工运维授权串", Width=560, MinWidth=420, MaxHeight=560, SizeToContent=SizeToContent.Height,
+        var dialog = new Window { Title=DesktopStrings.T("导入人工运维授权串", "Import Operator Setup Code"), Width=560, MinWidth=420, MaxHeight=560, SizeToContent=SizeToContent.Height,
             WindowStartupLocation=WindowStartupLocation.CenterOwner };
         var panel = new StackPanel { Margin=new Thickness(24,20,24,16), Spacing=10 };
-        panel.Children.Add(new TextBlock { Text="导入人工运维授权串", FontSize=21, FontWeight=FontWeight.SemiBold });
-        panel.Children.Add(new TextBlock { Text="粘贴管理员在中继后台为这台电脑生成的授权串。", TextWrapping=TextWrapping.Wrap });
+        panel.Children.Add(new TextBlock { Text=DesktopStrings.T("导入人工运维授权串", "Import Operator Setup Code"), FontSize=21, FontWeight=FontWeight.SemiBold });
+        panel.Children.Add(new TextBlock { Text=DesktopStrings.T("粘贴管理员在中继后台为这台电脑生成的授权串。", "Paste the setup code issued from the Relay Admin console for this computer."), TextWrapping=TextWrapping.Wrap });
         var input = new TextBox {
-            Watermark="粘贴人工运维授权串", PasswordChar='●', MaxLength=131072,
+            Watermark=DesktopStrings.T("粘贴人工运维授权串", "Paste operator setup code"), PasswordChar='●', MaxLength=131072,
             AcceptsReturn=true, TextWrapping=TextWrapping.Wrap, Height=104,
             VerticalContentAlignment=VerticalAlignment.Top
         };
         ScrollViewer.SetHorizontalScrollBarVisibility(input, Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled);
         ScrollViewer.SetVerticalScrollBarVisibility(input, Avalonia.Controls.Primitives.ScrollBarVisibility.Auto);
-        Avalonia.Automation.AutomationProperties.SetName(input, "人工运维授权串");
+        Avalonia.Automation.AutomationProperties.SetName(input, DesktopStrings.T("人工运维授权串", "Operator setup code"));
         panel.Children.Add(input);
-        var reveal = new CheckBox { Content="显示授权串" };
+        var reveal = new CheckBox { Content=DesktopStrings.T("显示授权串", "Show setup code") };
         reveal.IsCheckedChanged += (_,_) => input.RevealPassword = reveal.IsChecked == true;
         panel.Children.Add(reveal);
         var feedback = new TextBlock { TextWrapping=TextWrapping.Wrap, IsVisible=false };
@@ -81,14 +81,14 @@ internal sealed record Profile(string relay="", string server="", string ca="", 
         }
         panel.Children.Add(feedback);
         var actions = new StackPanel { Orientation=Orientation.Horizontal, Spacing=10 };
-        var cancel = new Button { Content="取消" };
-        var submit = new Button { Content="查看接入地址", Classes={ "primary" }, IsEnabled=false };
+        var cancel = new Button { Content=DesktopStrings.T("取消", "Cancel") };
+        var submit = new Button { Content=DesktopStrings.T("查看接入地址", "Inspect endpoint"), Classes={ "primary" }, IsEnabled=false };
         actions.Children.Add(cancel);
         actions.Children.Add(submit);
         panel.Children.Add(actions);
         bool previewed=false, importing=false;
         input.TextChanged += (_,_) => {
-            previewed=false; SetFeedback(""); submit.Content="查看接入地址";
+            previewed=false; SetFeedback(""); submit.Content=DesktopStrings.T("查看接入地址", "Inspect endpoint");
             submit.IsEnabled=!string.IsNullOrWhiteSpace(input.Text);
         };
         cancel.Click += (_,_) => dialog.Close(null);
@@ -98,13 +98,15 @@ internal sealed record Profile(string relay="", string server="", string ca="", 
             try {
                 if (!previewed) {
                     var info=DesktopCore.Enroll(code, false);
-                    SetFeedback($"登记服务　{info.GetProperty("enrollment_url").GetString()}\n运维中继　{info.GetProperty("relay").GetString()}");
-                    previewed=true; submit.Content="确认导入并连接";
+                    SetFeedback(DesktopStrings.T(
+                        $"登记服务　{info.GetProperty("enrollment_url").GetString()}\n运维中继　{info.GetProperty("relay").GetString()}",
+                        $"Enrollment: {info.GetProperty("enrollment_url").GetString()}\nRelay: {info.GetProperty("relay").GetString()}"));
+                    previewed=true; submit.Content=DesktopStrings.T("确认导入并连接", "Confirm & Connect");
                     return;
                 }
                 importing=true; reveal.IsChecked=false;
                 reveal.IsEnabled=input.IsEnabled=cancel.IsEnabled=submit.IsEnabled=false;
-                SetFeedback("正在登记这台电脑…");
+                SetFeedback(DesktopStrings.T("正在登记这台电脑…", "Enrolling this computer…"));
                 var profile=await Task.Run(() => Import(code));
                 importing=false; input.Clear(); dialog.Close(profile);
             } catch(Exception error) {

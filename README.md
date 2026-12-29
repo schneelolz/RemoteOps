@@ -20,6 +20,12 @@
 
 Users can browse all 57 tools, check quality/security scores, or inspect the server on [Glama](https://glama.ai/mcp/servers/schneelolz/RemoteOps).
 
+<br />
+
+<img src="assets/remoteops-demo.webp" alt="RemoteOps live demo: AI read-only MCP diagnostics, transparent field logs, and human desktop takeover with dual-end emergency stop" width="100%" />
+
+<sub><i>19-second live capture: AI pairs via 9-digit code in read-only mode, streams transparent host logs, then hands off the same session to human desktop takeover with dual-end emergency stop.</i></sub>
+
 </div>
 
 ---
