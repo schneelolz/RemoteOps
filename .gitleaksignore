@@ -1,2 +1,10 @@
 # Synthetic truncated PEM unit-test fixture in audit redactor tests (subsequently replaced with low-entropy concat fixture)
 813264397e3c64d2d314284f421cfa88092d7f90:crates/remoteops-audit/src/lib.rs:private-key:599
+
+# Synthetic portal test target IDs ("hybrid-reclaim-1" / "hybrid-close-1") adjacent to &principal.token
+f1da11fd0ce2ee7078f878eb9f0f9e4fc169c9c3:apps/remoteops-relay/src/relay_portal_tests.rs:generic-api-key:3102
+f1da11fd0ce2ee7078f878eb9f0f9e4fc169c9c3:apps/remoteops-relay/src/relay_portal_tests.rs:generic-api-key:3115
+f1da11fd0ce2ee7078f878eb9f0f9e4fc169c9c3:apps/remoteops-relay/src/relay_portal_tests.rs:generic-api-key:3143
+f1da11fd0ce2ee7078f878eb9f0f9e4fc169c9c3:apps/remoteops-relay/src/relay_portal_tests.rs:generic-api-key:3163
+f1da11fd0ce2ee7078f878eb9f0f9e4fc169c9c3:apps/remoteops-relay/src/relay_portal_tests.rs:generic-api-key:3176
+f1da11fd0ce2ee7078f878eb9f0f9e4fc169c9c3:apps/remoteops-relay/src/relay_portal_tests.rs:generic-api-key:4560
