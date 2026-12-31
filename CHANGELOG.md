@@ -2,6 +2,20 @@
 
 本变更日志区分实际公开发布版本与未发布候选。重新分发的可执行程序独立递增组件版本；GitHub Release 发布前的内部构建不构成公开版本历史，必要的技术过程记录在项目状态和测试资料中。
 
+## [0.2.0-preview.51] - 2026-12-31
+
+- **组件与协议基线**：Agent `0.2.0-preview.51`、RemoteOps Desktop `0.1.0-preview.24`、Controller MCP `0.2.0-preview.45`、Relay `0.2.0-preview.40`、Windows 原生 Win32 宿主 `0.5.9`（`remoteops-agent-native-prototype`）、Agent GUI（遗留 egui）`0.2.0-preview.39`、Agent Service `0.2.0-preview.19`、RemoteOpsBridge `0.1.2`、Controller GUI `0.2.0-preview.12`、Controller CLI `0.2.0-preview.9`、Credential Prompt `0.2.0-preview.9`、Relay Admin `0.1.12`、独立 Skill `0.1.13`，线协议保持 `v20`（兼容 `v17..=22`）。
+- **纯 Rust 原生 SSH 引擎（`russh 0.67.1`）**：
+  - Windows 端 SSH 主机指纹扫描（`--ssh-key-scan`）与认证执行全面迁移至进程内纯 Rust `russh` 引擎（`remoteops-device 0.2.0-preview.8`），不再依赖或随包打包外部 `plink.exe`、`ssh-keyscan.exe`、`libcrypto.dll` 与 `remoteops-ssh-askpass.exe`，继续保留严格 `known_hosts` 指纹核验与 HPKE 端到端加密密码传递，并完成真实 Linux 服务器与 H3C 核心交换机实机验证。
+- **进程内 C++17 Win32/COM UIA/WIC 视觉引擎与默认轻量 Win32 宿主**：
+  - 新增进程内 C++17 Win32/COM UIA/WIC 视觉后端（`remoteops-visual 0.2.0-preview.7`），修复视觉探测与响应截断、消除重复 `OutputChunk`，升级拖拽为 16 步 OLE `SendInput`，并补齐 Win32 诊断日志（`remoteops-agent-desktop-host 0.3.7`）。
+  - Windows 正式构建默认输出轻量原生 Win32 宿主（`remoteops-agent-native-prototype 0.5.9`），遗留 egui 版本保留源码并改为显式可选（`-IncludeLegacyEgui`）。
+- **Portal 门户断线宽限期与 `RemoteOpsBridge 0.1.2` 修复**：
+  - Relay（`0.2.0-preview.40`）新增 Portal 断线宽限期与僵尸连接回收保护，补齐门户状态与并发回收测试。
+  - `remoteops-bridge` 升级至 `0.1.2`：宿主机业务错误改为安全白名单透传（`host_business_error:<code>`，非法或超长消息回退 `host_rejected`），并在 `AgentEvent::LeaseRenewed` 续期更新后同步推送最新状态给宿主。
+- **依赖与安全更新**：
+  - 升级 `zbus` 至 `5.19.2`、`zvariant` 至 `5.15.2`（修复 `RUSTSEC-2026-0740` / `RUSTSEC-2026-0741`）；同步升级 `hono` 至 `4.13.28`（测试夹具安全补丁）、`regex` 至 `1.13.2`、`rcgen` 至 `0.14.12`、`schemars` 至 `1.2.3` 与 `actions/setup-node` 至 `7.2.0`。
+
 ## [0.2.0-preview.48] - 2026-12-29
 
 - **组件与协议基线**：Agent `0.2.0-preview.48`、RemoteOps Desktop `0.1.0-preview.24`、Controller MCP `0.2.0-preview.42`、Relay `0.2.0-preview.39`、Agent GUI `0.2.0-preview.38`、Agent Service `0.2.0-preview.19`、Controller GUI `0.2.0-preview.12`、Controller CLI `0.2.0-preview.9`、Credential Prompt `0.2.0-preview.9`、Relay Admin `0.1.12`、独立 Skill `0.1.13`，线协议保持 `v20`（兼容 `v17..=22`）。
