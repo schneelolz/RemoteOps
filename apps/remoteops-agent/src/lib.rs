@@ -11332,14 +11332,23 @@ mod resource_response_tests {
             used_credential_envelopes: Arc::new(Mutex::new(BTreeSet::new())),
             visual_provider,
         };
+        assert!(
+            RemoteOperation::VisualObserve {
+                include_screenshot: true,
+                include_ui_tree: true,
+                display_id: None,
+            }
+            .is_visual()
+        );
+        // 使用 VisualWaitFor 避免在无头 Linux/Session 0 CI 中触发 native_facts() 覆写虚拟桌面事实；
+        // 其与 VisualObserve 共享同一 is_visual() 响应分发路径。
         let request = RemoteRequest {
             request_id: RequestId::new(),
             session_id: SessionId::new(),
             source: remoteops_domain::EventSource::Ai,
-            operation: RemoteOperation::VisualObserve {
-                include_screenshot: true,
-                include_ui_tree: true,
-                display_id: None,
+            operation: RemoteOperation::VisualWaitFor {
+                condition: r#"{"kind":"window","title":"Desktop"}"#.to_owned(),
+                timeout_millis: 1_000,
             },
             approval_id: None,
             payload_base64: None,
@@ -11371,8 +11380,9 @@ mod resource_response_tests {
                     saw_response_details = resp
                         .details
                         .as_ref()
-                        .and_then(|d| d.get("screenshot_base64"))
-                        .is_some();
+                        .and_then(|d| d.get("provider_instance_id"))
+                        .and_then(serde_json::Value::as_str)
+                        == Some("ready-mock");
                 }
                 _ => {}
             }
