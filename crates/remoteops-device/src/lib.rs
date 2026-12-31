@@ -403,6 +403,7 @@ struct ManagedChild {
 
 #[derive(Clone, Copy, Debug)]
 enum ProcessOutputEncoding {
+    #[cfg(any(windows, test))]
     Utf8,
     #[cfg(not(windows))]
     PlainUtf8,
@@ -459,6 +460,7 @@ impl ProcessOutputDecoder {
     fn push(&mut self, bytes: &[u8], final_chunk: bool) -> String {
         self.pending.extend_from_slice(bytes);
         match self.encoding {
+            #[cfg(any(windows, test))]
             ProcessOutputEncoding::Utf8 => decode_utf8_incremental(&mut self.pending, final_chunk),
             #[cfg(not(windows))]
             ProcessOutputEncoding::PlainUtf8 => self
@@ -2367,6 +2369,7 @@ impl SystemDevice {
         .await
     }
 
+    #[cfg(windows)]
     async fn run_process_streaming_with_encoding(
         &self,
         executable: String,
@@ -2386,6 +2389,7 @@ impl SystemDevice {
         .await
     }
 
+    #[cfg(any(windows, test))]
     async fn run_process_streaming_with_environment(
         &self,
         executable: String,

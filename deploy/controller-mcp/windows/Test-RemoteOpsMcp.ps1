@@ -11,7 +11,7 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$expectedMcpVersion = '0.2.0-preview.42'
+$expectedMcpVersion = '0.2.0-preview.45'
 $expectedCredentialPromptVersion = '0.2.0-preview.9'
 $expectedToolTimeoutSec = 360
 $configPath = Join-Path $CodexHome 'config.toml'
