@@ -64,6 +64,19 @@ hpke = { version = "0.14", default-features = false, features = ["alloc", "chach
 process-wrap = { version = "9.1", features = ["tokio1"] }
 rand = "0.8"
 regex = "1.11"
+russh = { version = "0.67.1", default-features = false, features = [
+    "ring",
+    "cipher-aes-cbc",
+    "cipher-aes-ctr",
+    "cipher-aes-gcm",
+    "kex-dh",
+    "kex-ecdh",
+    "key-ecdsa",
+    "key-rsa",
+    "key-encryption",
+    "hash-sha1",
+    "flate2",
+] }
 rusqlite = { version = "0.41.1", default-features = false, features = ["bundled"] }
 url = "2.5.9"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots-no-provider"] }

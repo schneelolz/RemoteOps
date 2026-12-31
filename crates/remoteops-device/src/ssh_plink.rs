@@ -4,6 +4,7 @@ use super::{BASE64, DeviceError, Digest, Sha256, known_hosts_target};
 use base64::Engine as _;
 use std::path::{Path, PathBuf};
 
+#[allow(dead_code)]
 pub(super) fn bundled_executable() -> Option<PathBuf> {
     let path = std::env::current_exe()
         .ok()?

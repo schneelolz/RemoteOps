@@ -3,11 +3,13 @@
 mod console;
 #[cfg(windows)]
 mod test_key_dialog;
+mod window_chrome;
 
 #[cfg(windows)]
 pub use test_key_dialog::{show_startup_error, show_test_key_dialog};
 
 pub use console::ensure_console;
+pub use window_chrome::apply_window_caption_color;
 
 /// 当前进程交互桌面的系统证据。
 #[derive(Clone, Debug, Eq, PartialEq)]

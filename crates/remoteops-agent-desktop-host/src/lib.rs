@@ -6,6 +6,8 @@ use std::{
 };
 
 #[cfg(feature = "agent-runtime")]
+mod diagnostics;
+#[cfg(feature = "agent-runtime")]
 mod runtime;
 
 pub mod lifecycle;

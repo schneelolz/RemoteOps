@@ -1,15 +1,14 @@
 //! 主机密钥扫描与显式核对后的原子信任写入；扫描本身不产生信任。
 
 use super::{
-    BASE64, DeviceError, Digest, ProcessOutputEncoding, Sha256, SshHostKeyScan, SystemDevice,
-    default_ssh_known_hosts_file, known_hosts_target, validate_ssh_destination,
+    BASE64, DeviceError, Digest, Sha256, SshHostKeyScan, default_ssh_known_hosts_file,
+    known_hosts_target, validate_ssh_destination,
 };
 use base64::Engine as _;
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
 };
-use tokio::sync::mpsc;
 
 fn validate_target(host: &str, port: u16) -> Result<(), DeviceError> {
     if host.is_empty() || port == 0 {
@@ -74,6 +73,7 @@ fn parse_scan(host: &str, port: u16, text: &str) -> Result<SshHostKeyScan, Devic
     })
 }
 
+#[cfg(test)]
 fn scan_arguments(host: &str, port: u16) -> Vec<String> {
     vec![
         "-T".to_owned(),
@@ -92,6 +92,7 @@ fn scan_error(category: &'static str, exit_code: Option<i32>, stderr: String) ->
     }
 }
 
+#[cfg(test)]
 fn sanitize_stderr(stderr: &str, host: &str) -> String {
     stderr
         .replace(host, "[target]")
@@ -156,100 +157,10 @@ async fn scan_until(
     host: &str,
     port: u16,
     deadline: tokio::time::Instant,
-    tools: Option<&super::BundledTools>,
+    _tools: Option<&super::BundledTools>,
 ) -> Result<SshHostKeyScan, DeviceError> {
     validate_target(host, port)?;
-    #[cfg(windows)]
-    let guard = if let Some(tools) = tools {
-        tools.prepare_ssh_scanner()?
-    } else {
-        super::bundled_tools::prepare_sidecar_ssh_scanner()?
-    }
-    .ok_or_else(|| scan_error("scanner_unavailable", None, String::new()))?;
-    #[cfg(windows)]
-    let executable = super::path_for_child_process(guard.path());
-    #[cfg(not(windows))]
-    let executable = {
-        let _ = tools;
-        "ssh-keyscan".to_owned()
-    };
-    scan_process(host, port, deadline, executable).await
-}
-
-async fn scan_process(
-    host: &str,
-    port: u16,
-    deadline: tokio::time::Instant,
-    executable: String,
-) -> Result<SshHostKeyScan, DeviceError> {
-    let process_deadline =
-        deadline.min(tokio::time::Instant::now() + std::time::Duration::from_secs(12));
-    if tokio::time::Instant::now() >= process_deadline {
-        return Err(scan_error("timeout", None, String::new()));
-    }
-    let (sender, mut receiver) = mpsc::unbounded_channel();
-    let device = SystemDevice::new();
-    let operation = device.run_process_streaming_with_encoding(
-        executable,
-        scan_arguments(host, port),
-        12,
-        sender,
-        ProcessOutputEncoding::Utf8,
-    );
-    tokio::pin!(operation);
-    let mut diagnostic = String::new();
-    let mut stream_open = true;
-    let result = loop {
-        tokio::select! {
-            result = &mut operation => break Some(result),
-            () = tokio::time::sleep_until(process_deadline) => break None,
-            chunk = receiver.recv(), if stream_open => {
-                if let Some(chunk) = chunk {
-                    if chunk.stderr && diagnostic.len() < 4096 {
-                        diagnostic.extend(chunk.text.chars().take(1024));
-                    }
-                } else { stream_open = false; }
-            }
-        }
-    };
-    while let Ok(chunk) = receiver.try_recv() {
-        if chunk.stderr && diagnostic.len() < 4096 {
-            diagnostic.extend(chunk.text.chars().take(1024));
-        }
-    }
-    let diagnostic = sanitize_stderr(&diagnostic, host);
-    let output = match result {
-        None | Some(Err(DeviceError::Timeout)) => {
-            return Err(scan_error("timeout", None, diagnostic));
-        }
-        Some(Err(DeviceError::OutputLimit { .. })) => {
-            return Err(scan_error("output_limit", None, diagnostic));
-        }
-        Some(Err(_)) => return Err(scan_error("spawn_or_io", None, diagnostic)),
-        Some(Ok(output)) => output,
-    };
-    let stderr = sanitize_stderr(&output.stderr, host);
-    if output.exit_code != Some(0) {
-        return Err(scan_error("scanner_exit", output.exit_code, stderr));
-    }
-    let mut scan = parse_scan(host, port, &output.stdout).map_err(|error| match error {
-        DeviceError::Ssh { category, .. } => scan_error(category, output.exit_code, stderr.clone()),
-        _ => scan_error("invalid_output", output.exit_code, stderr.clone()),
-    })?;
-    if tokio::time::Instant::now() >= deadline {
-        return Err(scan_error("timeout", output.exit_code, stderr));
-    }
-    scan.diagnostics = Some(super::SshScanDiagnostics {
-        backend: if cfg!(windows) {
-            "bundled_microsoft_openssh"
-        } else {
-            "system_openssh"
-        },
-        version: cfg!(windows).then_some(super::SSH_SCANNER_VERSION),
-        exit_code: output.exit_code,
-        stderr,
-    });
-    Ok(scan)
+    super::ssh_native::scan_host_keys_native(host, port, deadline).await
 }
 
 fn validate_expected(expected: &[String]) -> Result<(), DeviceError> {
@@ -831,19 +742,11 @@ mod tests {
                 sockets.push(listener.accept().await.unwrap().0);
             }
         });
-        let executable = if cfg!(windows) {
-            format!(
-                "{}/System32/OpenSSH/ssh-keyscan.exe",
-                std::env::var("SystemRoot").unwrap()
-            )
-        } else {
-            "ssh-keyscan".into()
-        };
-        let task = tokio::spawn(scan_process(
+        let task = tokio::spawn(scan_until(
             "127.0.0.1",
             port,
             tokio::time::Instant::now() + std::time::Duration::from_secs(15),
-            executable.clone(),
+            None,
         ));
         let mut socket = tokio::time::timeout(std::time::Duration::from_secs(5), accepted)
             .await
@@ -851,7 +754,7 @@ mod tests {
             .unwrap();
         task.abort();
         assert!(task.await.unwrap_err().is_cancelled());
-        // 真正启动过的 keyscan 取消后，其连接必须关闭，而不只是 Rust future 已结束。
+        // 真正启动过的原生扫描取消后，其连接必须立即关闭。
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let mut buffer = [0_u8; 1024];
             loop {
@@ -865,11 +768,11 @@ mod tests {
         .unwrap();
         let started = std::time::Instant::now();
         assert!(
-            scan_process(
+            scan_until(
                 "127.0.0.1",
                 port,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(1),
-                executable
+                None
             )
             .await
             .is_err()

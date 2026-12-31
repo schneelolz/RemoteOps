@@ -394,29 +394,80 @@ enum LazyRelayConfig {
     Unconfigured(String),
 }
 
+enum LazyRelayLifecycle {
+    Idle,
+    Connecting(Option<RelayClient>),
+    Connected(RelayConnectionState),
+    Closing,
+}
+
+/// 生产与并发测试共用的连接取消收尾逻辑：在释放 `lifecycle` 写锁并暴露 `Idle` 之前即完成后台清理句柄登记
+///（统一锁序 `lifecycle -> cleanup_tasks`），彻底消除取消建连与并发退出看到“空槽 + 空清理列表”的竞态空窗。
+fn finalize_dropped_connecting_slot(
+    lifecycle: &std::sync::RwLock<LazyRelayLifecycle>,
+    cleanup_tasks: &std::sync::Mutex<Vec<tokio::task::JoinHandle<usize>>>,
+    spawn_cleanup: impl FnOnce(Option<RelayClient>) -> Option<tokio::task::JoinHandle<usize>>,
+    before_idle_hook: impl FnOnce(),
+) {
+    let mut guard = lifecycle
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let stray_client = match &mut *guard {
+        LazyRelayLifecycle::Connecting(client) => client.take(),
+        LazyRelayLifecycle::Idle
+        | LazyRelayLifecycle::Connected(_)
+        | LazyRelayLifecycle::Closing => return,
+    };
+    if let Some(handle) = spawn_cleanup(stray_client) {
+        let mut tasks = cleanup_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        tasks.retain(|existing| !existing.is_finished());
+        tasks.push(handle);
+    }
+    before_idle_hook();
+    *guard = LazyRelayLifecycle::Idle;
+}
+
+// 若建连或预配过程被取消（Drop），收回在途客户端并在后台执行有界释放，
+// 同时把清理任务句柄登记到槽位，供退出阶段等待完成，防止丢失所有者或运行时提前中断释放。
+struct ConnectingGuard<'a> {
+    lifecycle: &'a std::sync::RwLock<LazyRelayLifecycle>,
+    cleanup_tasks: &'a std::sync::Mutex<Vec<tokio::task::JoinHandle<usize>>>,
+    armed: bool,
+}
+
+impl Drop for ConnectingGuard<'_> {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        finalize_dropped_connecting_slot(
+            self.lifecycle,
+            self.cleanup_tasks,
+            |client| {
+                client.map(|client| {
+                    tokio::spawn(async move { client.shutdown(MCP_SHUTDOWN_RELEASE_TIMEOUT).await })
+                })
+            },
+            || {},
+        );
+    }
+}
+
 struct LazyRelaySlot {
     connect_lock: Mutex<()>,
-    state: std::sync::RwLock<Option<RelayConnectionState>>,
+    lifecycle: std::sync::RwLock<LazyRelayLifecycle>,
+    cleanup_tasks: std::sync::Mutex<Vec<tokio::task::JoinHandle<usize>>>,
     pending: Mutex<Option<LazyRelayConfig>>,
 }
 
 impl LazyRelaySlot {
-    fn from_connected(client: RelayClient) -> Arc<Self> {
-        let tcp_forwards = tcp_forward::Manager::new(client.clone());
-        Arc::new(Self {
-            connect_lock: Mutex::new(()),
-            state: std::sync::RwLock::new(Some(RelayConnectionState {
-                client,
-                tcp_forwards,
-            })),
-            pending: Mutex::new(None),
-        })
-    }
-
     fn from_pending(resolved: ResolvedArgs) -> Arc<Self> {
         Arc::new(Self {
             connect_lock: Mutex::new(()),
-            state: std::sync::RwLock::new(None),
+            lifecycle: std::sync::RwLock::new(LazyRelayLifecycle::Idle),
+            cleanup_tasks: std::sync::Mutex::new(Vec::new()),
             pending: Mutex::new(Some(LazyRelayConfig::Pending(Box::new(resolved)))),
         })
     }
@@ -424,60 +475,144 @@ impl LazyRelaySlot {
     fn from_unconfigured(reason: String) -> Arc<Self> {
         Arc::new(Self {
             connect_lock: Mutex::new(()),
-            state: std::sync::RwLock::new(None),
+            lifecycle: std::sync::RwLock::new(LazyRelayLifecycle::Idle),
+            cleanup_tasks: std::sync::Mutex::new(Vec::new()),
             pending: Mutex::new(Some(LazyRelayConfig::Unconfigured(reason))),
         })
     }
 
     fn connected_client(&self) -> Option<RelayClient> {
-        self.state
+        match &*self
+            .lifecycle
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|entry| entry.client.clone())
+        {
+            LazyRelayLifecycle::Connected(entry) => Some(entry.client.clone()),
+            _ => None,
+        }
+    }
+
+    /// 优雅退出时在同一把生命周期锁内原子切换到 `Closing`，提取已建连或在途客户端并释放受管会话，
+    /// 同时在共享总截止时间内等待所有因取消建连而转入后台的清理任务完成。
+    async fn shutdown_if_connected(&self, release_timeout: Duration) -> usize {
+        let deadline = tokio::time::Instant::now() + release_timeout;
+        let client_to_shutdown = {
+            let mut guard = self
+                .lifecycle
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match std::mem::replace(&mut *guard, LazyRelayLifecycle::Closing) {
+                LazyRelayLifecycle::Connected(entry) => Some(entry.client),
+                LazyRelayLifecycle::Connecting(client) => client,
+                LazyRelayLifecycle::Idle | LazyRelayLifecycle::Closing => None,
+            }
+        };
+        let mut released = 0;
+        if let Some(client) = client_to_shutdown {
+            released += client.shutdown(release_timeout).await;
+        }
+        let pending_cleanups = {
+            let mut tasks = self
+                .cleanup_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *tasks)
+        };
+        for handle in pending_cleanups {
+            if let Ok(Ok(count)) = tokio::time::timeout_at(deadline, handle).await {
+                released += count;
+            }
+        }
+        released
     }
 
     fn connected_tcp_forwards(&self) -> Option<Arc<tcp_forward::Manager>> {
-        self.state
+        match &*self
+            .lifecycle
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|entry| entry.tcp_forwards.clone())
+        {
+            LazyRelayLifecycle::Connected(entry) => Some(entry.tcp_forwards.clone()),
+            _ => None,
+        }
     }
 
     async fn ensure_state(&self) -> Result<(RelayClient, Arc<tcp_forward::Manager>), String> {
-        if let Some(entry) = self
-            .state
+        match &*self
+            .lifecycle
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
         {
-            return Ok((entry.client.clone(), entry.tcp_forwards.clone()));
+            LazyRelayLifecycle::Connected(entry) => {
+                return Ok((entry.client.clone(), entry.tcp_forwards.clone()));
+            }
+            LazyRelayLifecycle::Closing => {
+                return Err("relay_unreachable: MCP 服务正在退出".to_owned());
+            }
+            LazyRelayLifecycle::Idle | LazyRelayLifecycle::Connecting(_) => {}
         }
         let _guard = self.connect_lock.lock().await;
-        if let Some(entry) = self
-            .state
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
         {
-            return Ok((entry.client.clone(), entry.tcp_forwards.clone()));
+            let mut guard = self
+                .lifecycle
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match &*guard {
+                LazyRelayLifecycle::Connected(entry) => {
+                    return Ok((entry.client.clone(), entry.tcp_forwards.clone()));
+                }
+                LazyRelayLifecycle::Closing => {
+                    return Err("relay_unreachable: MCP 服务正在退出".to_owned());
+                }
+                LazyRelayLifecycle::Idle | LazyRelayLifecycle::Connecting(_) => {
+                    *guard = LazyRelayLifecycle::Connecting(None);
+                }
+            }
         }
+        let mut connecting_guard = ConnectingGuard {
+            lifecycle: &self.lifecycle,
+            cleanup_tasks: &self.cleanup_tasks,
+            armed: true,
+        };
         let mut pending_guard = self.pending.lock().await;
         match pending_guard.as_ref() {
             Some(LazyRelayConfig::Pending(resolved)) => {
-                let client = connect_relay_client(resolved)
-                    .await
-                    .map_err(|error| format!("relay_unreachable: {error:#}"))?;
+                let client =
+                    connect_relay_client_tracked(resolved, &self.lifecycle, &self.cleanup_tasks)
+                        .await
+                        .map_err(|error| format!("relay_unreachable: {error:#}"))?;
                 let tcp_forwards = tcp_forward::Manager::new(client.clone());
-                *self
-                    .state
-                    .write()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
-                    Some(RelayConnectionState {
-                        client: client.clone(),
-                        tcp_forwards: tcp_forwards.clone(),
-                    });
+                let publish_ok = {
+                    let mut guard = self
+                        .lifecycle
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if matches!(*guard, LazyRelayLifecycle::Closing) {
+                        false
+                    } else {
+                        *guard = LazyRelayLifecycle::Connected(RelayConnectionState {
+                            client: client.clone(),
+                            tcp_forwards: tcp_forwards.clone(),
+                        });
+                        true
+                    }
+                };
+                connecting_guard.armed = false;
+                if !publish_ok {
+                    let handle =
+                        tokio::spawn(
+                            async move { client.shutdown(MCP_SHUTDOWN_RELEASE_TIMEOUT).await },
+                        );
+                    {
+                        let mut tasks = self
+                            .cleanup_tasks
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        tasks.retain(|existing| !existing.is_finished());
+                        tasks.push(handle);
+                    }
+                    return Err("relay_unreachable: MCP 服务正在退出".to_owned());
+                }
                 *pending_guard = None;
                 Ok((client, tcp_forwards))
             }
@@ -832,7 +967,7 @@ struct VisualWaitInput {
 struct VisualInvokeInput {
     /// Immutable `session_id` returned by `list_connections`.
     session_id: String,
-    /// UIA control target JSON string (`VisualTarget::Control`), e.g. `{"kind":"control","window_fingerprint":"<active_window_fingerprint from observe_window>","automation_id":"ok_btn","name":"OK","control_type":"ControlType.Button","target_fingerprint":"<target_fingerprint from ui_tree>"}`. At least one of `automation_id` or `name` is required.
+    /// UIA control target JSON string (`VisualTarget::Control`), e.g. `{"kind":"control","window_fingerprint":"<active_window_fingerprint from observe_window or \"popup\" for taskbar/context menu controls>","automation_id":"ok_btn","name":"OK","control_type":"ControlType.Button","target_fingerprint":"<target_fingerprint from ui_tree or ui_tree.popups>"}`. At least one of `automation_id` or `name` is required.
     target: String,
     /// Semantic control action (default: `invoke`). Supports 10 actions: `invoke`, `click`, `submit`, `press_enter`, `toggle`, `select`, `expand`, `collapse`, `scroll_up`, `scroll_down`. `click`/`invoke` automatically falls back to `TogglePattern`/`SelectionItemPattern`/`ExpandCollapsePattern` when `InvokePattern` is unsupported.
     action: Option<String>,
@@ -858,7 +993,7 @@ struct VisualSendInputInput {
     session_id: String,
     /// Coordinate target JSON string (`VisualTarget::Coordinate`), e.g. `{"kind":"coordinate","window_fingerprint":"<foreground window fingerprint>","display_id":"\\\\.\\DISPLAY1","x":100,"y":200,"screenshot_scale_percent":100,"end_x":null,"end_y":null}`. Provide `end_x` and `end_y` for `drag`/`drag_left`.
     target: String,
-    /// Mouse, keyboard, or controlled text input command. Mouse: `move`/`click`/`left_click`/`double_click`/`right_click`/`middle_click`/`wheel_up`/`wheel_down`/`drag`/`drag_left`/`drag_to:x,y`. Keyboard: `key:<name>` (e.g. `key:ENTER`, `key:TAB`, `key:SHIFT+TAB`, `key:ESC`, `key:PGUP`, `key:PGDN`, `key:INSERT`, `key:WIN`, `key:F1`..`key:F12`, `key:CTRL+S/F/N/T/P/R/H/O/C/V/A/Z`, `key:CTRL+ENTER`, `key:SHIFT+ENTER`, `key:CTRL+SHIFT+S/Z/T`, `key:ALT+LEFT/RIGHT/F4/TAB`). Controlled text: `text:<content>` (max 4096 chars, no control chars, password fields blocked, sent via Win32 Unicode `SendInput`).
+    /// Mouse, keyboard, or controlled text input command. Mouse: `move`/`click`/`left_click`/`double_click`/`right_click`/`middle_click`/`wheel_up`/`wheel_down`/`drag`/`drag_left`/`drag_to:x,y`. Keyboard: `key:<name>` (e.g. `key:ENTER`, `key:TAB`, `key:SHIFT+TAB`, `key:ESC`, `key:PGUP`, `key:PGDN`, `key:INSERT`, `key:WIN`, `key:WIN+R/E/D/I/X/M`, `key:CTRL+ESC`, `key:ALT+SPACE`, `key:F1`..`key:F12`, `key:CTRL+S/F/N/T/P/R/H/O/C/V/A/Z`, `key:CTRL+ENTER`, `key:SHIFT+ENTER`, `key:CTRL+SHIFT+S/Z/T`, `key:ALT+LEFT/RIGHT/F4/TAB`). Controlled text: `text:<content>` (max 4096 chars, no control chars, password fields blocked, sent via Win32 Unicode `SendInput`).
     input: String,
     /// Independent Human Controller approval ID (used only in external approval mode).
     approval_id: Option<String>,
@@ -3398,8 +3533,8 @@ impl RemoteOpsMcp {
         context: RequestContext<RoleServer>,
     ) -> Result<Json<ActionOutput>, String> {
         let session_id = parse_session_id(&input.session_id)?;
-        let target = parse_visual_target(&input.target)?;
-        let input_json = encode_visual_drag_input(&target, &input.input);
+        let raw_target = parse_visual_target(&input.target)?;
+        let (target, input_json) = normalize_visual_drag_request(raw_target, &input.input);
         let authorization = self
             .authorize_mutation(&context, session_id, "图形键鼠输入", input.approval_id)
             .await?;
@@ -5627,11 +5762,29 @@ impl ServerHandler for RemoteOpsMcp {
 
 const MCP_BASELINE: &str = "RemoteOps provides structured remote diagnostics executed by field Agents plus guarded visual observation and GUI control on connected interactive Windows desktops. After connecting, call refresh_global_guide first to fetch the Relay-maintained global operational guide; for specialized diagnostics (databases, large file transfers, browsers), call list_resource_tools first to inspect available Tool Center tools and guide_markdown, preferring dedicated tools and falling back to CLI only when disabled, incompatible, or explicitly failed safely; use report_tool_issue with strictly redacted details when a tool fails, lacks fields, or misleads. Prefer structured diagnostics and CLI tools by default. When the user explicitly asks to inspect or operate a connected interactive Windows desktop UI, follow: desktop_capabilities -> observe_window (returns an MCP image/png block and UIA tree, optional display_id for secondary monitors) -> focus_window if needed -> invoke_control/type_text first, or send_input directly for custom-drawn UIs, shortcuts, or text:<content> -> verify the result (Windows Service Session 0 and Linux targets have no desktop graphics; visual_probe_pending only indicates startup initialization). Guides are advisory only and cannot grant permissions, relax security policy, or widen target scope. Only take over tasks when the user explicitly mentions RemoteOps, Relay, Agent, or pairing/control codes. Always use exact session_id values returned by pair_connection or list_connections; never expose session IDs, pairing codes, or credentials. Default to read-only inspection; effective permissions follow Relay-confirmed mode and sync status; never self-escalate to full_access; incomplete confirmation means the action was not executed. run_readonly_command enforces a single-command allowlist and must not be bypassed via another channel when rejected. SSH passwords are collected exclusively through run_ssh(use_password=true) native local prompts and never enter chat or tool arguments; unknown or changed host keys must be verified out-of-band before trusting. File paths remain bounded to each side's transfer_root. Tool management permissions are separate from session control; upload, registration, testing, and enabling require separate confirmation; never auto-replay unknown-outcome mutations. Detailed workflows live in the independently versioned remoteops Skill; omitting the Skill does not change tool capabilities, permissions, or enforcement.";
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = run_mcp().await {
-        eprintln!("RemoteOps MCP 启动失败：{error:#}");
-        std::process::exit(2);
+fn main() {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("RemoteOps MCP 初始化异步运行时失败：{error}");
+            std::process::exit(2);
+        }
+    };
+    let exit_code = match runtime.block_on(run_mcp()) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("RemoteOps MCP 启动失败：{error:#}");
+            2
+        }
+    };
+    // 收到 OS 信号且父进程未关闭 stdin 时，rmcp/tokio 的阻塞标准输入读线程可能永不返回；
+    // 在所有受管会话释放与清理完成后使用有界 shutdown_timeout 避免进程退出挂死。
+    runtime.shutdown_timeout(Duration::from_millis(500));
+    if exit_code != 0 {
+        std::process::exit(exit_code);
     }
 }
 
@@ -5644,7 +5797,46 @@ async fn ensure_transfer_root(path: &Path) -> anyhow::Result<PathBuf> {
         .with_context(|| format!("无法解析 MCP 文件交换目录 {}", path.display()))
 }
 
-async fn connect_relay_client(args: &ResolvedArgs) -> anyhow::Result<RelayClient> {
+const MCP_SHUTDOWN_RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
+
+async fn wait_for_mcp_shutdown_signal() {
+    #[cfg(unix)]
+    {
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let mut sighup =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = async {
+                match sigterm.as_mut() {
+                    Some(stream) => {
+                        let _ = stream.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+            _ = async {
+                match sighup.as_mut() {
+                    Some(stream) => {
+                        let _ = stream.recv().await;
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+async fn connect_relay_client_tracked(
+    args: &ResolvedArgs,
+    lifecycle: &std::sync::RwLock<LazyRelayLifecycle>,
+    cleanup_tasks: &std::sync::Mutex<Vec<tokio::task::JoinHandle<usize>>>,
+) -> anyhow::Result<RelayClient> {
     let relay_label = args.relay.clone();
     let client = RelayClient::connect(
         RelayClientConfig {
@@ -5667,21 +5859,64 @@ async fn connect_relay_client(args: &ResolvedArgs) -> anyhow::Result<RelayClient
             "MCP 无法连接 Relay {relay_label}。请检查网络、端口和 TLS 配置；自签名证书必须配置 ca_cert 或已人工确认的 tls_fingerprint"
         )
     })?;
+    let still_connecting = {
+        let mut guard = lifecycle
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &mut *guard {
+            LazyRelayLifecycle::Connecting(slot) => {
+                *slot = Some(client.clone());
+                true
+            }
+            _ => false,
+        }
+    };
+    if !still_connecting {
+        let handle =
+            tokio::spawn(async move { client.shutdown(MCP_SHUTDOWN_RELEASE_TIMEOUT).await });
+        {
+            let mut tasks = cleanup_tasks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            tasks.retain(|existing| !existing.is_finished());
+            tasks.push(handle);
+        }
+        anyhow::bail!("MCP 服务正在退出，已取消初始化连接");
+    }
     for pair in &args.pairs {
-        let connection = client
-            .pair(pair.code.clone())
-            .await
-            .context("MCP 配对 Agent 失败")?;
-        if let Some(alias) = pair.alias.clone() {
-            client
+        let connection = match client.pair(pair.code.clone()).await {
+            Ok(connection) => connection,
+            Err(error) => {
+                // 预配对中途失败时主动释放已成功的受管连接并停止后台心跳任务，避免泄漏孤儿客户端。
+                let _ = client.shutdown(MCP_SHUTDOWN_RELEASE_TIMEOUT).await;
+                let mut guard = lifecycle
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let LazyRelayLifecycle::Connecting(slot) = &mut *guard {
+                    *slot = None;
+                }
+                return Err(error).context("MCP 配对 Agent 失败");
+            }
+        };
+        if let Some(alias) = pair.alias.clone()
+            && let Err(error) = client
                 .set_alias(&connection.session_id.to_string(), alias)
                 .await
-                .context("MCP 设置连接别名失败")?;
+        {
+            let _ = client.shutdown(MCP_SHUTDOWN_RELEASE_TIMEOUT).await;
+            let mut guard = lifecycle
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let LazyRelayLifecycle::Connecting(slot) = &mut *guard {
+                *slot = None;
+            }
+            return Err(error).context("MCP 设置连接别名失败");
         }
     }
     Ok(client)
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run_mcp() -> anyhow::Result<()> {
     let args = Args::parse();
     if args.check_tool_schemas {
@@ -5700,6 +5935,10 @@ async fn run_mcp() -> anyhow::Result<()> {
         .with_target(false)
         .compact()
         .init();
+
+    // 在启动最早期即挂载退出信号监听，覆盖预配对、STDIO 握手与正常运行全阶段。
+    let shutdown_signal = wait_for_mcp_shutdown_signal();
+    tokio::pin!(shutdown_signal);
 
     let lazy_connect = args.lazy_connect;
     let fallback_transfer_root = args.transfer_root.clone();
@@ -5745,27 +5984,91 @@ async fn run_mcp() -> anyhow::Result<()> {
         } else {
             let resolved = args.resolve()?;
             let transfer_root = ensure_transfer_root(&resolved.transfer_root).await?;
-            let client = connect_relay_client(&resolved).await?;
+            let command_mode = resolved.command_mode;
+            let enable_test_ui = resolved.enable_test_ui;
+            let native_confirm_fallback = resolved.native_confirm_fallback;
+            let slot = LazyRelaySlot::from_pending(resolved);
+            let interrupted = {
+                let connect_future = slot.ensure_connected();
+                tokio::pin!(connect_future);
+                let interrupted = tokio::select! {
+                    biased;
+                    () = &mut shutdown_signal => true,
+                    result = &mut connect_future => {
+                        result.map_err(anyhow::Error::msg)?;
+                        false
+                    }
+                };
+                if interrupted {
+                    // 先在丢弃 connect_future 前把槽切换为 Closing 并释放已建连客户端，
+                    // 丢弃后再收敛一次可能由 Drop/收尾产生的清理任务，覆盖第一台成功、第二台等待时收到信号。
+                    let _ = slot
+                        .shutdown_if_connected(MCP_SHUTDOWN_RELEASE_TIMEOUT)
+                        .await;
+                }
+                interrupted
+            };
+            if interrupted {
+                let _ = slot
+                    .shutdown_if_connected(MCP_SHUTDOWN_RELEASE_TIMEOUT)
+                    .await;
+                return Ok(());
+            }
             (
-                LazyRelaySlot::from_connected(client),
+                slot,
                 transfer_root,
-                resolved.command_mode,
-                resolved.enable_test_ui,
-                resolved.native_confirm_fallback,
+                command_mode,
+                enable_test_ui,
+                native_confirm_fallback,
             )
         };
 
-    let service = RemoteOpsMcp::new(
+    let shutdown_relay = relay.clone();
+    let server = RemoteOpsMcp::new(
         relay,
         transfer_root,
         command_mode,
         enable_test_ui,
         native_confirm_fallback,
-    )
-    .serve(stdio())
-    .await
-    .context("启动 STDIO MCP 服务失败")?;
-    service.waiting().await?;
+    );
+    let service = tokio::select! {
+        biased;
+        () = &mut shutdown_signal => {
+            let _ = shutdown_relay
+                .shutdown_if_connected(MCP_SHUTDOWN_RELEASE_TIMEOUT)
+                .await;
+            return Ok(());
+        }
+        result = server.serve(stdio()) => match result {
+            Ok(service) => service,
+            Err(error) => {
+                let _ = shutdown_relay
+                    .shutdown_if_connected(MCP_SHUTDOWN_RELEASE_TIMEOUT)
+                    .await;
+                return Err(error).context("启动 STDIO MCP 服务失败");
+            }
+        }
+    };
+    let cancel_token = service.cancellation_token();
+    let wait_result = tokio::select! {
+        result = service.waiting() => Some(result),
+        () = &mut shutdown_signal => {
+            cancel_token.cancel();
+            None
+        }
+    };
+    let released = shutdown_relay
+        .shutdown_if_connected(MCP_SHUTDOWN_RELEASE_TIMEOUT)
+        .await;
+    if released > 0 {
+        tracing::info!(
+            released_managed_sessions = released,
+            "MCP 优雅退出前已主动释放受管门户会话"
+        );
+    }
+    if let Some(result) = wait_result {
+        result?;
+    }
     Ok(())
 }
 
@@ -5789,25 +6092,29 @@ fn parse_visual_target(value: &str) -> Result<VisualTarget, String> {
     serde_json::from_str(value).map_err(|error| format!("VisualTarget JSON 无效：{error}"))
 }
 
-/// 将拖拽终点同时放入输入字段，兼容尚未支持扩展坐标字段的旧 Relay。
-fn encode_visual_drag_input(target: &VisualTarget, input: &str) -> String {
+/// 将拖拽终点编码到 `drag_to:x,y` 并清空 `target` 上的重复终点字段，
+/// 同时兼容旧 Relay（不认识扩展终点字段）与旧 Agent（拒绝两端重复提供终点）。
+fn normalize_visual_drag_request(mut target: VisualTarget, input: &str) -> (VisualTarget, String) {
     if !matches!(input, "drag" | "drag_left") {
-        return input.to_owned();
+        return (target, input.to_owned());
     }
-    let VisualTarget::Coordinate {
-        end_x: Some(end_x),
-        end_y: Some(end_y),
+    if let VisualTarget::Coordinate {
+        end_x: ref mut ex,
+        end_y: ref mut ey,
         ..
     } = target
-    else {
-        return input.to_owned();
-    };
-    format!("drag_to:{end_x},{end_y}")
+        && let (Some(end_x), Some(end_y)) = (*ex, *ey)
+    {
+        *ex = None;
+        *ey = None;
+        return (target, format!("drag_to:{end_x},{end_y}"));
+    }
+    (target, input.to_owned())
 }
 
 #[cfg(test)]
 mod visual_target_tests {
-    use super::{encode_visual_drag_input, parse_visual_target};
+    use super::{normalize_visual_drag_request, parse_visual_target};
     #[test]
     fn parse_visual_target_preserves_drag_endpoint() {
         let target = parse_visual_target(
@@ -5818,13 +6125,18 @@ mod visual_target_tests {
     }
 
     #[test]
-    fn encode_visual_drag_input_keeps_endpoint_for_legacy_relay() {
+    fn normalize_visual_drag_request_moves_endpoint_without_duplicating() {
         let target = parse_visual_target(
             r#"{"kind":"coordinate","window_fingerprint":"w","display_id":"display-0","x":10,"y":20,"screenshot_scale_percent":100,"end_x":30,"end_y":40}"#,
         )
         .expect("拖拽坐标目标应可解析");
-        assert_eq!(encode_visual_drag_input(&target, "drag"), "drag_to:30,40");
-        assert_eq!(encode_visual_drag_input(&target, "click"), "click");
+        let (normalized, encoded) = normalize_visual_drag_request(target.clone(), "drag");
+        assert_eq!(encoded, "drag_to:30,40");
+        assert_eq!(normalized.coordinate_points(), Some(((10, 20), None)));
+
+        let (kept, click) = normalize_visual_drag_request(target, "click");
+        assert_eq!(click, "click");
+        assert_eq!(kept.coordinate_points(), Some(((10, 20), Some((30, 40)))));
     }
 }
 
@@ -6237,9 +6549,30 @@ fn build_desktop_capabilities_details(mut observation: serde_json::Value) -> ser
         .get("screenshot_base64")
         .and_then(serde_json::Value::as_str)
         .is_some_and(|image| !image.is_empty());
-    // 能力探测验证截图，但不把像素内容塞进能力列表响应。
+    // 能力探测验证截图与 UIA 可用性，但不把像素内容和数十 KB 的整棵控件树塞进能力列表响应。
     if let Some(details) = observation.as_object_mut() {
         details.remove("screenshot_base64");
+        if let Some(tree_obj) = details
+            .get("ui_tree")
+            .and_then(serde_json::Value::as_object)
+        {
+            let mut compact_tree = serde_json::Map::new();
+            for key in [
+                "available",
+                "provider",
+                "reason",
+                "diagnostics",
+                "screenshot_error",
+            ] {
+                if let Some(val) = tree_obj.get(key) {
+                    compact_tree.insert(key.to_owned(), val.clone());
+                }
+            }
+            details.insert(
+                "ui_tree".to_owned(),
+                serde_json::Value::Object(compact_tree),
+            );
+        }
     }
     let foreground_available = observation
         .get("active_window_fingerprint")
@@ -7542,6 +7875,8 @@ mod tests {
         assert_eq!(details["capabilities"]["unicode_text_input"], true);
         assert_eq!(details["capabilities"]["screenshot"], true);
         assert!(details["observation"].get("screenshot_base64").is_none());
+        assert_eq!(details["observation"]["ui_tree"]["available"], true);
+        assert!(details["observation"]["ui_tree"].get("children").is_none());
     }
 
     #[test]
@@ -8797,5 +9132,143 @@ mod tests {
             "未配置 Relay（沙盒模式）".to_owned(),
         ))
         .await;
+    }
+
+    #[tokio::test]
+    async fn lazy_relay_slot_shutdown_never_triggers_connect_and_blocks_future_connects() {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("应分配临时回环端口");
+        let addr = listener.local_addr().expect("应读取端口").to_string();
+        let resolved = ResolvedArgs {
+            relay: addr,
+            server_name: "localhost".to_owned(),
+            ca_cert: None,
+            tls_fingerprint: None,
+            audit_log: std::env::temp_dir().join("remoteops-lazy-shutdown-test-audit.jsonl"),
+            transfer_root: std::env::temp_dir(),
+            controller_token: "lazy-shutdown-test-token-with-at-least-32-bytes".to_owned(),
+            owner_id: ControllerOwnerId::new(),
+            permission_mode: PermissionMode::ControllerApproved,
+            command_mode: CommandMode::AgentControlled,
+            enable_test_ui: false,
+            native_confirm_fallback: false,
+            pairs: Vec::new(),
+            reconnect_seconds: 2,
+        };
+        let slot = LazyRelaySlot::from_pending(resolved);
+        // 优雅退出在未连接状态不得触发任何 TCP 建连。
+        let released = slot.shutdown_if_connected(Duration::from_secs(1)).await;
+        assert_eq!(released, 0);
+        assert!(
+            timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "shutdown_if_connected 不得触发懒连接建连"
+        );
+        // 退出标记生效后，后续 ensure_connected 直接拒绝。
+        let Err(err) = slot.ensure_connected().await else {
+            panic!("退出后应禁止发起懒连接");
+        };
+        assert!(err.contains("正在退出"));
+    }
+
+    #[tokio::test]
+    async fn lazy_relay_slot_shutdown_awaits_spawned_cleanup_tasks() {
+        let slot = LazyRelaySlot::from_unconfigured("仅测试后台清理等待".to_owned());
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = finished.clone();
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            1_usize
+        });
+        slot.cleanup_tasks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push(handle);
+
+        let released = slot.shutdown_if_connected(Duration::from_secs(1)).await;
+        assert_eq!(released, 1, "退出必须等待并汇总后台取消清理任务的释放计数");
+        assert!(
+            finished.load(std::sync::atomic::Ordering::Acquire),
+            "shutdown_if_connected 返回前必须等待后台清理任务完成"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn connecting_guard_drop_atomicity_with_concurrent_shutdown_never_misses_cleanup() {
+        let slot =
+            LazyRelaySlot::from_unconfigured("验证 ConnectingGuard 与并发退出锁序".to_owned());
+        {
+            let mut guard = slot
+                .lifecycle
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *guard = LazyRelayLifecycle::Connecting(None);
+        }
+
+        // 直接驱动生产共用函数 finalize_dropped_connecting_slot 经过跨线程屏障：
+        // 若生产代码退回“先置 Idle 再登记清理任务”，此处并发 shutdown 将看到空列表并立即失败。
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = finished.clone();
+        let locked_barrier = Arc::new(std::sync::Barrier::new(2));
+        let release_barrier = Arc::new(std::sync::Barrier::new(2));
+        let slot_for_drop = slot.clone();
+        let locked_b = locked_barrier.clone();
+        let release_b = release_barrier.clone();
+        let rt_handle = tokio::runtime::Handle::current();
+
+        let drop_thread = std::thread::spawn(move || {
+            finalize_dropped_connecting_slot(
+                &slot_for_drop.lifecycle,
+                &slot_for_drop.cleanup_tasks,
+                |_stray| {
+                    locked_b.wait();
+                    release_b.wait();
+                    Some(rt_handle.spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        flag.store(true, std::sync::atomic::Ordering::Release);
+                        1_usize
+                    }))
+                },
+                || {},
+            );
+        });
+
+        locked_barrier.wait();
+        let slot_for_shutdown = slot.clone();
+        let shutdown_task = tokio::spawn(async move {
+            slot_for_shutdown
+                .shutdown_if_connected(Duration::from_secs(1))
+                .await
+        });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        release_barrier.wait();
+        drop_thread.join().unwrap();
+
+        let released = shutdown_task.await.unwrap();
+        assert_eq!(released, 1, "并发退出必须等待同锁内登记的后台清理任务完成");
+        assert!(
+            finished.load(std::sync::atomic::Ordering::Acquire),
+            "后台清理任务尚未完成前退出不得返回"
+        );
+
+        // 已进入 Closing 后，延迟 drop 的 ConnectingGuard 绝不得把状态倒回 Idle。
+        {
+            let guard = ConnectingGuard {
+                lifecycle: &slot.lifecycle,
+                cleanup_tasks: &slot.cleanup_tasks,
+                armed: true,
+            };
+            drop(guard);
+        }
+        assert!(matches!(
+            *slot
+                .lifecycle
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+            LazyRelayLifecycle::Closing
+        ));
     }
 }

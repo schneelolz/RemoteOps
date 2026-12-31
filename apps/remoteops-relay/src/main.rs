@@ -85,6 +85,16 @@ struct Args {
         default_value_t = 10
     )]
     tls_handshake_timeout_seconds: u64,
+    /// 受管门户连接失联后的自动回收宽限秒数（允许范围 60～600 秒）。
+    #[arg(
+        long,
+        env = "REMOTEOPS_PORTAL_DISCONNECT_GRACE_SECONDS",
+        default_value_t = relay::DEFAULT_PORTAL_DISCONNECT_GRACE_SECONDS,
+        value_parser = clap::value_parser!(u64).range(
+            relay::MIN_PORTAL_DISCONNECT_GRACE_SECONDS..=relay::MAX_PORTAL_DISCONNECT_GRACE_SECONDS
+        )
+    )]
+    portal_disconnect_grace_seconds: u64,
     /// 人工 Controller 使用的独立认证令牌。
     #[arg(
         long,
@@ -144,6 +154,15 @@ async fn main() -> anyhow::Result<()> {
     }
     if args.controller_owner_id.as_uuid().is_nil() {
         anyhow::bail!("Controller Owner ID 不能使用全零 UUID");
+    }
+    if !(relay::MIN_PORTAL_DISCONNECT_GRACE_SECONDS..=relay::MAX_PORTAL_DISCONNECT_GRACE_SECONDS)
+        .contains(&args.portal_disconnect_grace_seconds)
+    {
+        anyhow::bail!(
+            "REMOTEOPS_PORTAL_DISCONNECT_GRACE_SECONDS 必须在 {}～{} 秒之间",
+            relay::MIN_PORTAL_DISCONNECT_GRACE_SECONDS,
+            relay::MAX_PORTAL_DISCONNECT_GRACE_SECONDS
+        );
     }
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -219,6 +238,9 @@ async fn main() -> anyhow::Result<()> {
             )
         })?
         .with_release_catalog_path(Some(catalog_path), catalog)
+        .with_portal_disconnect_grace(time::Duration::from_secs(
+            args.portal_disconnect_grace_seconds,
+        ))
         .with_turn(issuer),
     );
     relay
@@ -414,7 +436,8 @@ async fn health_server(listener: TcpListener) {
 
 #[cfg(test)]
 mod tests {
-    use super::validate_controller_tokens;
+    use super::{Args, validate_controller_tokens};
+    use clap::Parser;
 
     #[test]
     fn human_controller_token_must_remain_strong() {
@@ -427,6 +450,35 @@ mod tests {
         assert!(
             validate_controller_tokens(human, "legacy-ai-controller-token-at-least-32-bytes")
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn portal_disconnect_grace_seconds_enforces_bounds() {
+        let default_args = Args::try_parse_from(["remoteops-relay"]).unwrap();
+        assert_eq!(default_args.portal_disconnect_grace_seconds, 90);
+        let min_args =
+            Args::try_parse_from(["remoteops-relay", "--portal-disconnect-grace-seconds", "60"])
+                .unwrap();
+        assert_eq!(min_args.portal_disconnect_grace_seconds, 60);
+        let max_args = Args::try_parse_from([
+            "remoteops-relay",
+            "--portal-disconnect-grace-seconds",
+            "600",
+        ])
+        .unwrap();
+        assert_eq!(max_args.portal_disconnect_grace_seconds, 600);
+        assert!(
+            Args::try_parse_from(["remoteops-relay", "--portal-disconnect-grace-seconds", "59",])
+                .is_err()
+        );
+        assert!(
+            Args::try_parse_from([
+                "remoteops-relay",
+                "--portal-disconnect-grace-seconds",
+                "601",
+            ])
+            .is_err()
         );
     }
 }

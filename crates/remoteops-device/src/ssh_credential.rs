@@ -3,6 +3,7 @@ use std::io;
 use tokio::io::AsyncWriteExt as _;
 use zeroize::Zeroizing;
 
+#[allow(dead_code)]
 pub(super) struct PasswordChannel {
     pub(super) name: String,
     password: Zeroizing<String>,
@@ -12,6 +13,7 @@ pub(super) struct PasswordChannel {
     server: tokio::net::UnixListener,
 }
 
+#[allow(dead_code)]
 impl PasswordChannel {
     pub(super) fn new(password: Zeroizing<String>) -> Result<Self, DeviceError> {
         if password.len() > 65_536 || password.contains(['\r', '\n', '\0']) {
@@ -114,6 +116,7 @@ impl Drop for PasswordChannel {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 fn create_windows_pipe(name: &str) -> io::Result<std::os::windows::io::OwnedHandle> {
     use std::os::windows::io::{FromRawHandle as _, OwnedHandle};
     use windows::{

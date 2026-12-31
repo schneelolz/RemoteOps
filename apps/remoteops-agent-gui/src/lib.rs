@@ -26,11 +26,13 @@ use std::{
 
 pub mod appearance;
 use appearance::{Appearance, Palette};
+mod ui_kit;
+use ui_kit::Tone;
 
 use chrono::{DateTime, Local, Utc};
 use clap::{CommandFactory, FromArgMatches, Parser};
 use eframe::egui::{
-    Align, Align2, Color32, FontDefinitions, FontFamily, FontId, Frame, Grid, Layout, Margin,
+    Align, Align2, Color32, CornerRadius, FontDefinitions, FontFamily, Frame, Grid, Layout, Margin,
     RichText, Stroke, Vec2, ViewportCommand,
 };
 use egui_phosphor::regular as icons;
@@ -56,10 +58,8 @@ const RUNNING_WINDOW_SIZE: Vec2 = Vec2::new(500.0, 375.0);
 /// Windows 后台进程创建标志，避免权限探测弹出控制台窗口。
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-/// 控制码及复制按钮所在行的固定高度。
-const PAIRING_CODE_ROW_HEIGHT: f32 = 64.0;
-/// 复制控制码图标按钮的固定边长。
-const COPY_CODE_BUTTON_SIZE: f32 = 44.0;
+/// 同一亮暗主题下原生标题栏同步失败时的最大连续重试次数，避免不支持 DWM 的旧系统每帧重复调用。
+const MAX_TITLEBAR_SYNC_ATTEMPTS: u8 = 5;
 /// 日志在内存中保留的最大条目数。
 const MAX_OPERATION_LOGS: usize = 1_000;
 /// 每帧最多消费的后台事件数，避免大量输出阻塞界面。
@@ -165,17 +165,6 @@ impl LogFilter {
     }
 }
 
-/// 根据当前内容宽度返回控制码行的有界尺寸。
-fn pairing_code_row_size(available_width: f32) -> Vec2 {
-    Vec2::new(available_width, PAIRING_CODE_ROW_HEIGHT)
-}
-
-/// 计算控制码与复制按钮作为整体水平居中时的左侧留白。
-fn pairing_code_left_padding(available_width: f32, code_width: f32, item_spacing: f32) -> f32 {
-    let content_width = code_width + item_spacing + COPY_CODE_BUTTON_SIZE;
-    centered_left_padding(available_width, content_width)
-}
-
 /// 计算一组内容在指定宽度内水平居中所需的左侧留白。
 fn centered_left_padding(available_width: f32, content_width: f32) -> f32 {
     ((available_width - content_width) / 2.0).max(0.0)
@@ -206,12 +195,21 @@ fn store_operation_log(
     }
 }
 
-/// 固定复制按钮的交互样式，避免悬停或按下触发可见重绘动画。
-fn stabilize_copy_button_style(style: &mut egui::Style) {
-    style.animation_time = 0.0;
-    let inactive = style.visuals.widgets.inactive;
-    style.visuals.widgets.hovered = inactive;
-    style.visuals.widgets.active = inactive;
+/// 以零 unsafe 方式从 eframe 创建上下文提取 Windows 原生窗口句柄（用于方案 A+ 标题栏染色）。
+#[cfg(target_os = "windows")]
+fn native_window_hwnd(cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    use winit::raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get()),
+        _ => None,
+    }
+}
+
+/// 非 Windows 平台不需要同步 Win32 DWM 标题栏配色。
+#[cfg(not(target_os = "windows"))]
+fn native_window_hwnd(_cc: &eframe::CreationContext<'_>) -> Option<isize> {
+    None
 }
 
 /// 被控端 GUI 的可选调试参数；正式使用时无需传参。
@@ -656,6 +654,12 @@ struct RemoteOpsAgentApp {
     layout_is_setup: Option<bool>,
     /// 启动窗口等待稳定外框并完成居中的状态。
     window_centering: WindowCenteringState,
+    // 原生窗口句柄（仅 Windows 11 DWM 方案 A+ 标题栏配色同步使用）。
+    native_hwnd: Option<isize>,
+    // 记录最近一次已成功同步到原生标题栏的亮暗态，仅成功时写入缓存。
+    applied_titlebar_dark: Option<bool>,
+    // 同一目标亮暗态下连续同步失败次数，超过上限后停止在老系统上无效重试。
+    titlebar_sync_failures: (Option<bool>, u8),
 }
 
 /// 资源来源编辑草稿；保存后在下一次连接生效。
@@ -809,7 +813,11 @@ impl RemoteOpsAgentApp {
             copied_until: None,
             layout_is_setup: None,
             window_centering: WindowCenteringState::default(),
+            native_hwnd: native_window_hwnd(cc),
+            applied_titlebar_dark: None,
+            titlebar_sync_failures: (None, 0),
         };
+        app.sync_window_caption_color(&cc.egui_ctx);
         match startup {
             StartupState::Ready {
                 config,
@@ -841,6 +849,60 @@ impl RemoteOpsAgentApp {
             }
         }
         app
+    }
+
+    /// 主题变化时同步 Windows 11 原生标题栏底色与文字色，Win10 自动回退为方案 A。
+    fn sync_window_caption_color(&mut self, ctx: &egui::Context) {
+        self.sync_window_caption_color_with(ctx, remoteops_native_host::apply_window_caption_color);
+    }
+
+    /// 仅在原生同步返回成功时写入缓存；窗口最小化时延后，连续失败达到上限后停止无效重试。
+    fn sync_window_caption_color_with(
+        &mut self,
+        ctx: &egui::Context,
+        apply: impl FnOnce(isize, [u8; 3], [u8; 3], bool) -> bool,
+    ) {
+        let Some(hwnd) = self.native_hwnd else {
+            return;
+        };
+        let theme = ctx.theme();
+        let dark = theme == egui::Theme::Dark;
+        if self.applied_titlebar_dark == Some(dark) {
+            // 切回已成功缓存的目标主题时清空先前其他主题的失败计数，确保往返切换后拥有完整重试预算。
+            self.titlebar_sync_failures = (None, 0);
+            return;
+        }
+        if ctx.input(|input| input.viewport().minimized.unwrap_or(false)) {
+            return;
+        }
+        if self.titlebar_sync_failures.0 == Some(dark)
+            && self.titlebar_sync_failures.1 >= MAX_TITLEBAR_SYNC_ATTEMPTS
+        {
+            return;
+        }
+        let colors = Palette::for_theme(theme);
+        if apply(
+            hwnd,
+            [
+                colors.background.r(),
+                colors.background.g(),
+                colors.background.b(),
+            ],
+            [colors.text.r(), colors.text.g(), colors.text.b()],
+            dark,
+        ) {
+            self.applied_titlebar_dark = Some(dark);
+            self.titlebar_sync_failures = (None, 0);
+        } else {
+            // DWM 局部失败可能已改动标题栏底色却未改文字色，不能再信任先前缓存的旧主题；
+            // 置为 None 确保用户切回原主题时完整重刷所有标题栏属性。
+            self.applied_titlebar_dark = None;
+            if self.titlebar_sync_failures.0 == Some(dark) {
+                self.titlebar_sync_failures.1 = self.titlebar_sync_failures.1.saturating_add(1);
+            } else {
+                self.titlebar_sync_failures = (Some(dark), 1);
+            }
+        }
     }
 
     /// 按当前信任配置启动 TLS 预检或直接启动 Agent。
@@ -1220,14 +1282,15 @@ impl RemoteOpsAgentApp {
         let mut save_clicked = false;
         Frame::new()
             .fill(colors.background)
-            .inner_margin(Margin::symmetric(32, 28))
+            .inner_margin(Margin::symmetric(28, 24))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(icons::GEAR).color(colors.accent).size(27.0));
+                    ui_kit::icon_tile(ui, colors, Tone::Accent, icons::GEAR, 34.0, 18.0);
+                    ui.add_space(4.0);
                     ui.label(
                         RichText::new(self.translator.text("agent.setup.title"))
-                            .strong()
-                            .size(21.0),
+                            .font(ui_kit::semibold_font(17.0))
+                            .color(colors.text),
                     );
                     let language_width = ui.available_width();
                     ui.allocate_ui_with_layout(
@@ -1239,8 +1302,11 @@ impl RemoteOpsAgentApp {
                                 if ui
                                     .selectable_label(
                                         selected,
-                                        self.translator
-                                            .text(&format!("language.{}", language.code())),
+                                        RichText::new(
+                                            self.translator
+                                                .text(&format!("language.{}", language.code())),
+                                        )
+                                        .font(ui_kit::body_font(13.0)),
                                     )
                                     .clicked()
                                 {
@@ -1250,55 +1316,64 @@ impl RemoteOpsAgentApp {
                         },
                     );
                 });
-                ui.add_space(22.0);
+                ui.add_space(18.0);
                 let Some(setup) = self.setup.as_mut() else {
                     return;
                 };
-                Grid::new("agent-first-run-setup")
-                    .num_columns(2)
-                    .spacing(Vec2::new(18.0, 14.0))
-                    .min_col_width(150.0)
+                ui_kit::card_frame(colors)
+                    .inner_margin(Margin::symmetric(18, 16))
                     .show(ui, |ui| {
-                        ui.label(self.translator.text("agent.setup.relay"));
-                        ui.add_enabled(
-                            !self.profile.endpoint.is_fixed(),
-                            egui::TextEdit::singleline(&mut setup.relay)
-                                .desired_width(f32::INFINITY)
-                                .min_size(Vec2::new(0.0, 36.0))
-                                .margin(Margin::symmetric(8, 8))
-                                .hint_text("relay.example.com:7443"),
+                        Grid::new("agent-first-run-setup")
+                            .num_columns(2)
+                            .spacing(Vec2::new(16.0, 12.0))
+                            .min_col_width(136.0)
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(self.translator.text("agent.setup.relay"))
+                                        .font(ui_kit::semibold_font(13.0))
+                                        .color(colors.text),
+                                );
+                                ui.add_enabled(
+                                    !self.profile.endpoint.is_fixed(),
+                                    egui::TextEdit::singleline(&mut setup.relay)
+                                        .desired_width(f32::INFINITY)
+                                        .min_size(Vec2::new(0.0, 34.0))
+                                        .margin(Margin::symmetric(10, 7))
+                                        .hint_text("relay.example.com:7443"),
+                                );
+                                ui.end_row();
+                            });
+                        ui.add_space(12.0);
+                        ui.label(
+                            RichText::new(self.translator.text_with(
+                                "agent.setup.config_path",
+                                &[("path", &setup.config_path.display().to_string())],
+                            ))
+                            .font(ui_kit::body_font(12.0))
+                            .color(colors.secondary),
                         );
-                        ui.end_row();
+                        if let Some(error) = &setup.error {
+                            ui.add_space(8.0);
+                            ui.label(
+                                RichText::new(setup_error_message(error, &self.translator))
+                                    .font(ui_kit::body_font(12.0))
+                                    .color(colors.danger_text),
+                            );
+                        }
                     });
                 ui.add_space(18.0);
-                ui.label(
-                    RichText::new(self.translator.text_with(
-                        "agent.setup.config_path",
-                        &[("path", &setup.config_path.display().to_string())],
-                    ))
-                    .color(colors.secondary)
-                    .size(12.0),
-                );
-                if let Some(error) = &setup.error {
-                    ui.add_space(10.0);
-                    ui.label(
-                        RichText::new(setup_error_message(error, &self.translator))
-                            .color(colors.danger)
-                            .size(13.0),
-                    );
-                }
-                ui.add_space(22.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     save_clicked = ui
                         .add(
                             egui::Button::new(
                                 RichText::new(self.translator.text("agent.setup.save_connect"))
-                                    .strong()
+                                    .font(ui_kit::semibold_font(13.0))
                                     .color(Color32::WHITE),
                             )
                             .fill(colors.accent)
-                            .corner_radius(8.0)
-                            .min_size(Vec2::new(164.0, 38.0)),
+                            .stroke(Stroke::NONE)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(152.0, 36.0)),
                         )
                         .clicked();
                 });
@@ -1429,37 +1504,52 @@ impl RemoteOpsAgentApp {
         }
     }
 
-    /// 渲染当前服务状态、控制码和工程师连接状态。
-    #[allow(clippy::too_many_lines)]
+    /// 渲染当前控制码区：待机态展示白底大卡片，进行中态收成可复制小横条。
     fn render_status_card(&mut self, ui: &mut egui::Ui) {
-        let scale = ui.available_width() / 544.0;
+        if matches!(self.status, UiStatus::Controlled) {
+            self.render_pairing_code_strip(ui);
+            return;
+        }
         let colors = Palette::current(ui.ctx());
-        ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new(self.translator.text("agent.pairing_code"))
-                    .size(17.0 * scale)
-                    .color(colors.secondary),
-            );
-            ui.add_space(12.0 * scale);
-            self.render_pairing_code_row(ui);
-            ui.add_space(12.0 * scale);
-            ui.label(
-                RichText::new(format!(
-                    "{}  {}",
-                    icons::CLOCK,
-                    self.pairing_code_expiry_label()
-                ))
-                .size(15.0 * scale)
-                .color(colors.secondary),
-            );
-            if let Some(detail) = self.status.detail() {
-                ui.add(
-                    egui::Label::new(RichText::new(detail).size(12.0).color(colors.danger))
+        let compact = self.options.layout == GuiLayout::Compact;
+        // 卡片外框画在默认渲染函数内部，避免扩展区替换时出现双重边框。
+        ui_kit::card_frame(colors)
+            .inner_margin(Margin::symmetric(18, if compact { 12 } else { 15 }))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.set_min_height(22.0);
+                    ui.label(
+                        RichText::new(self.translator.text("agent.pairing_code"))
+                            .font(ui_kit::body_font(12.0))
+                            .color(colors.secondary),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui_kit::pill(
+                            ui,
+                            colors,
+                            Tone::Neutral,
+                            Some(icons::CLOCK),
+                            &self.pairing_code_expiry_label(),
+                            12.0,
+                        );
+                    });
+                });
+                ui.add_space(if compact { 8.0 } else { 12.0 });
+                self.render_pairing_code_row(ui);
+                if let Some(detail) = self.status.detail() {
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(detail)
+                                .font(ui_kit::body_font(12.0))
+                                .color(colors.danger_text),
+                        )
                         .truncate(),
-                )
-                .on_hover_text(detail);
-            }
-        });
+                    )
+                    .on_hover_text(detail);
+                }
+            });
     }
 
     /// 返回当前控制码的租约倒计时文案。
@@ -1490,44 +1580,48 @@ impl RemoteOpsAgentApp {
                 })
     }
 
-    /// 将控制码和复制按钮作为一个整体水平居中展示。
+    /// 渲染低频三点渐亮加载指示器，保持连接/重连期间 500ms 刷新节拍。
     #[allow(clippy::cast_possible_truncation)]
-    fn render_pairing_code_row(&mut self, ui: &mut egui::Ui) {
-        let scale = ui.available_width() / 544.0;
-        let code_font = FontId::new(52.0 * scale, FontFamily::Name("display".into()));
+    fn render_loading_dots(&self, ui: &mut egui::Ui, compact: bool) {
         let colors = Palette::current(ui.ctx());
+        let width = if compact { 36.0 } else { 54.0 };
+        let height = if compact { 18.0 } else { 24.0 };
+        let step = if compact { 12.0 } else { 18.0 };
+        let radius = if compact { 2.5 } else { 3.5 };
+        let (rect, _) = ui.allocate_exact_size(Vec2::new(width, height), egui::Sense::hover());
+        let loading = !matches!(self.status, UiStatus::Failed(_) | UiStatus::Stopped);
+        let time = ui.input(|input| input.time) as f32;
+        for index in [0.0_f32, 1.0, 2.0] {
+            let phase = time * std::f32::consts::TAU / 1.8 - index * 0.7;
+            let opacity = if loading {
+                0.35 + 0.65 * (phase.sin() + 1.0) / 2.0
+            } else {
+                0.35
+            };
+            let center = egui::pos2(rect.left() + step * 0.5 + index * step, rect.center().y);
+            ui.painter()
+                .circle_filled(center, radius, colors.accent.gamma_multiply(opacity));
+        }
+        if loading
+            && ui.is_rect_visible(rect)
+            && !ui.input(|input| input.viewport().minimized.unwrap_or(false))
+        {
+            ui.ctx().request_repaint_after(Duration::from_millis(500));
+        }
+    }
+
+    /// 渲染待机卡片内的 40px 等宽粗体控制码与浅蓝复制按钮。
+    fn render_pairing_code_row(&mut self, ui: &mut egui::Ui) {
+        let colors = Palette::current(ui.ctx());
+        let compact = self.options.layout == GuiLayout::Compact;
+        let row_height = if compact { 44.0 } else { 52.0 };
         ui.allocate_ui_with_layout(
-            pairing_code_row_size(ui.available_width()) * Vec2::new(1.0, scale),
+            Vec2::new(ui.available_width(), row_height),
             Layout::left_to_right(Align::Center),
             |ui| {
-                ui.spacing_mut().item_spacing.x = 14.0 * scale;
                 let Some(pairing_code) = self.pairing_code.as_deref() else {
-                    let indicator_width = 54.0 * scale;
-                    ui.add_space(centered_left_padding(ui.available_width(), indicator_width));
-                    let (rect, _) = ui.allocate_exact_size(
-                        Vec2::new(indicator_width, 24.0 * scale),
-                        egui::Sense::hover(),
-                    );
-                    let loading = !matches!(self.status, UiStatus::Failed(_) | UiStatus::Stopped);
-                    let time = ui.input(|input| input.time) as f32;
-                    for index in [0.0_f32, 1.0, 2.0] {
-                        let phase = time * std::f32::consts::TAU / 1.8 - index * 0.7;
-                        let opacity = if loading {
-                            0.35 + 0.65 * (phase.sin() + 1.0) / 2.0
-                        } else {
-                            0.35
-                        };
-                        let center =
-                            egui::pos2(rect.left() + (9.0 + index * 18.0) * scale, rect.center().y);
-                        ui.painter().circle_filled(
-                            center,
-                            3.5 * scale,
-                            colors.accent.gamma_multiply(opacity),
-                        );
-                    }
-                    if loading {
-                        ui.ctx().request_repaint_after(Duration::from_millis(500));
-                    }
+                    ui.add_space(centered_left_padding(ui.available_width(), 54.0));
+                    self.render_loading_dots(ui, false);
                     return;
                 };
                 let code = display_pairing_code(pairing_code);
@@ -1537,55 +1631,186 @@ impl RemoteOpsAgentApp {
                 } else {
                     colors.secondary
                 };
-                let code_width = ui
-                    .painter()
-                    .layout_no_wrap(code.clone(), code_font.clone(), code_color)
-                    .size()
-                    .x;
-                ui.add_space(pairing_code_left_padding(
-                    ui.available_width(),
-                    code_width,
-                    ui.spacing().item_spacing.x + COPY_CODE_BUTTON_SIZE * (scale - 1.0),
-                ));
-                ui.label(
-                    RichText::new(code)
-                        .color(code_color)
-                        .font(code_font)
-                        .strong(),
-                );
+                let code_size = if compact { 34.0 } else { 40.0 };
+                let job =
+                    ui_kit::grouped_code_layout_job(&code, code_size, code_color, colors.tertiary);
+                ui.add(egui::Label::new(job).selectable(false));
+
                 let copied = self
                     .copied_until
                     .is_some_and(|deadline| deadline > Instant::now());
-                let (icon, icon_color, tooltip_key) = if copied {
-                    (icons::CHECK, Color32::WHITE, "agent.action.copied")
+                let (icon, label_key) = if copied {
+                    (icons::CHECK, "agent.action.copied")
                 } else {
-                    (icons::COPY, Color32::WHITE, "agent.action.copy")
+                    (icons::COPY, "agent.action.copy")
                 };
-                let response = ui
-                    .scope(|ui| {
-                        stabilize_copy_button_style(ui.style_mut());
-                        ui.spacing_mut().button_padding = Vec2::ZERO;
-                        ui.add_enabled(
-                            code_active,
-                            egui::Button::new(
-                                RichText::new(icon).color(icon_color).size(22.0 * scale),
-                            )
-                            .fill(colors.accent)
-                            .stroke(Stroke::NONE)
-                            .corner_radius(6.0)
-                            .min_size(Vec2::splat(COPY_CODE_BUTTON_SIZE * scale)),
-                        )
-                    })
-                    .inner
-                    .on_hover_text(self.translator.text(tooltip_key));
-                if response.clicked()
-                    && let Some(pairing_code) = &self.pairing_code
-                {
-                    ui.ctx().copy_text(pairing_code.clone());
-                    self.copied_until = Some(Instant::now() + Duration::from_secs(3));
-                }
+                let label = self.translator.text(label_key);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let response = ui
+                        .add_enabled_ui(code_active, |ui| {
+                            ui_kit::soft_button(ui, colors, Some(icon), &label, 36.0)
+                        })
+                        .inner
+                        .on_hover_text(&label);
+                    if response.clicked()
+                        && let Some(pairing_code) = &self.pairing_code
+                    {
+                        ui.ctx().copy_text(pairing_code.clone());
+                        self.copied_until = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                });
             },
         );
+    }
+
+    /// 渲染进行中态的紧凑控制码横条，保留一键复制与倒计时显示。
+    fn render_pairing_code_strip(&mut self, ui: &mut egui::Ui) {
+        let colors = Palette::current(ui.ctx());
+        ui_kit::strip_frame(colors).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().interact_size.y = 24.0;
+            ui.horizontal(|ui| {
+                ui.set_min_height(24.0);
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.label(
+                    RichText::new(self.translator.text("agent.pairing_code"))
+                        .font(ui_kit::body_font(12.0))
+                        .color(colors.secondary),
+                );
+                if let Some(pairing_code) = self.pairing_code.as_deref() {
+                    let code = display_pairing_code(pairing_code);
+                    let code_active = self.pairing_code_is_active();
+                    let code_color = if code_active {
+                        colors.text
+                    } else {
+                        colors.secondary
+                    };
+                    let job =
+                        ui_kit::grouped_code_layout_job(&code, 15.0, code_color, colors.tertiary);
+                    ui.add(egui::Label::new(job).selectable(false));
+                    let copied = self
+                        .copied_until
+                        .is_some_and(|deadline| deadline > Instant::now());
+                    let (icon, tooltip_key) = if copied {
+                        (icons::CHECK, "agent.action.copied")
+                    } else {
+                        (icons::COPY, "agent.action.copy")
+                    };
+                    let response = ui
+                        .add_enabled_ui(code_active, |ui| {
+                            ui_kit::ghost_button(
+                                ui,
+                                colors,
+                                "strip-copy-code",
+                                Some(icon),
+                                None,
+                                None,
+                                24.0,
+                            )
+                        })
+                        .inner
+                        .on_hover_text(self.translator.text(tooltip_key));
+                    if response.clicked()
+                        && let Some(pairing_code) = &self.pairing_code
+                    {
+                        ui.ctx().copy_text(pairing_code.clone());
+                        self.copied_until = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                } else {
+                    self.render_loading_dots(ui, true);
+                }
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let expiry = self.pairing_code_expiry_label();
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("{} {expiry}", icons::CLOCK))
+                                .font(ui_kit::body_font(12.0))
+                                .color(colors.secondary),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    )
+                    .on_hover_text(expiry);
+                });
+            });
+        });
+    }
+
+    /// 渲染进行中态的权限摘要卡片，点击仍打开原有“控制权限”弹窗。
+    fn render_permission_card(&mut self, ui: &mut egui::Ui) {
+        let Some(mode_label) = self.controller_control_mode_label() else {
+            return;
+        };
+        let colors = Palette::current(ui.ctx());
+        let compact = self.options.layout == GuiLayout::Compact;
+        let (tone, pill_icon) = self.permission_visual_tone();
+        let (_, icon_fg, _) = tone.colors(colors);
+        let response = ui_kit::card_row(
+            ui,
+            colors,
+            "session-permission-card",
+            Margin::symmetric(12, if compact { 7 } else { 9 }),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(icons::SHIELD_CHECK)
+                                        .font(ui_kit::body_font(13.0))
+                                        .color(icon_fg),
+                                )
+                                .selectable(false),
+                            );
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(self.translator.text("control.title"))
+                                        .font(ui_kit::body_font(12.0))
+                                        .color(colors.secondary),
+                                )
+                                .selectable(false),
+                            );
+                        });
+                        // 控制模式文案维持 14px 整数字号，确保中英文均清晰可读且通过布局契约测试。
+                        ui_kit::pill(ui, colors, tone, Some(pill_icon), &mode_label, 14.0);
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(icons::CARET_RIGHT)
+                                    .font(ui_kit::body_font(15.0))
+                                    .color(colors.tertiary),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                });
+            },
+        )
+        .on_hover_text(self.translator.text("control.title"));
+        if response.clicked() {
+            self.control_ui.open = true;
+        }
+    }
+
+    /// 返回当前权限状态对应的语义色调与徽章图标。
+    fn permission_visual_tone(&self) -> (Tone, &'static str) {
+        if self.control_ui.error.is_some() {
+            return (Tone::Danger, icons::WARNING);
+        }
+        if self.control_ui.pending.is_some() {
+            return (Tone::Accent, icons::SPINNER_GAP);
+        }
+        match self.current_control_state().map(|state| state.mode) {
+            Some(ControllerControlMode::FullAccess) => (Tone::Warning, icons::LIGHTNING),
+            Some(ControllerControlMode::StepByStep | ControllerControlMode::Expired) => {
+                (Tone::Accent, icons::LIST_CHECKS)
+            }
+            Some(ControllerControlMode::ReadOnly | ControllerControlMode::ExternalApproval)
+            | None => (Tone::Neutral, icons::SHIELD_CHECK),
+        }
     }
 
     /// 返回当前已绑定控制端的简短状态。
@@ -1662,62 +1887,139 @@ impl RemoteOpsAgentApp {
         )
     }
 
-    /// 渲染固定两行状态区，点击后进入完整日志页。
+    /// 待机态下渲染“查看实时日志”列表行，避免与页眉重复展示“等待工程师连接”。
+    fn render_idle_logs_row(&mut self, ui: &mut egui::Ui, colors: Palette, tooltip: &str) {
+        let response = ui_kit::card_row(
+            ui,
+            colors,
+            "idle-logs-row",
+            Margin::symmetric(14, 10),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 12.0;
+                    ui_kit::icon_tile(ui, colors, Tone::Neutral, icons::FILE_TEXT, 34.0, 17.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(tooltip)
+                                .font(ui_kit::body_font(13.0))
+                                .color(colors.secondary),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(icons::CARET_RIGHT)
+                                    .font(ui_kit::body_font(15.0))
+                                    .color(colors.tertiary),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                });
+            },
+        )
+        .on_hover_text(tooltip);
+        if response.clicked() {
+            self.log_drawer_open = true;
+            self.log_unread = 0;
+        }
+    }
+
+    /// 渲染操作状态卡片：待机展示“查看实时日志”列表行，进行中展示状态、结果与进度轨道。
     fn render_operation_status(&mut self, ui: &mut egui::Ui) {
-        let scale = ui.available_width() / 544.0;
         let colors = Palette::current(ui.ctx());
-        let (rect, response) = ui.allocate_exact_size(
-            Vec2::new(ui.available_width(), 48.0 * scale),
-            egui::Sense::click(),
-        );
+        let tooltip = self.translator.text("agent.operation.log_hint");
+        if !matches!(self.status, UiStatus::Controlled) && self.shutdown_label().is_none() {
+            self.render_idle_logs_row(ui, colors, &tooltip);
+            return;
+        }
+
+        let running = !self.running_operations.is_empty();
         let failed = matches!(self.status, UiStatus::Failed(_))
             || (matches!(self.status, UiStatus::Controlled)
-                && self.running_operations.is_empty()
+                && !running
                 && matches!(
                     self.last_operation_result,
                     Some((AgentOperationState::Failed, _))
                 ));
-        let color = if failed { colors.danger } else { colors.accent };
-        ui.painter().circle_filled(
-            rect.left_top() + Vec2::new(5.0 * scale, 10.0 * scale),
-            3.0 * scale,
-            color,
-        );
-        let mut content = ui.new_child(
-            egui::UiBuilder::new()
-                .max_rect(egui::Rect::from_min_max(
-                    rect.left_top() + Vec2::new(18.0 * scale, 0.0),
-                    rect.right_bottom(),
-                ))
-                .layout(Layout::top_down(Align::Min)),
-        );
-        content.spacing_mut().item_spacing.y = 4.0 * scale;
-        let status_response = content.add(
-            egui::Label::new(
-                RichText::new(self.operation_status_label())
-                    .size(15.0 * scale)
-                    .color(colors.text),
-            )
-            .truncate()
-            .halign(Align::Min)
-            .sense(egui::Sense::click()),
-        );
-        let result_response = content.add(
-            egui::Label::new(
-                RichText::new(self.operation_result_label())
-                    .size(13.0 * scale)
-                    .color(colors.secondary),
-            )
-            .truncate()
-            .halign(Align::Min)
-            .sense(egui::Sense::click()),
-        );
-        if response
-            .union(status_response)
-            .union(result_response)
-            .on_hover_text(self.translator.text("agent.operation.log_hint"))
-            .clicked()
-        {
+        let (dot_core, dot_halo) = if failed {
+            (colors.danger, colors.danger_surface)
+        } else {
+            (colors.accent, colors.accent_soft)
+        };
+        let result_icon = self.last_operation_result.map(|(state, _)| match state {
+            AgentOperationState::Succeeded => (icons::CHECK_CIRCLE, colors.success),
+            AgentOperationState::Failed => (icons::X_CIRCLE, colors.danger_text),
+            AgentOperationState::Cancelled | AgentOperationState::Interrupted => {
+                (icons::WARNING, colors.warning_text)
+            }
+            AgentOperationState::Running => (icons::ARROW_CLOCKWISE, colors.accent),
+        });
+        let status_label = self.operation_status_label();
+        let result_label = self.operation_result_label();
+        let response = ui_kit::card_row(
+            ui,
+            colors,
+            "session-operation-status",
+            Margin::symmetric(10, 10),
+            |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui_kit::status_dot(ui, dot_core, dot_halo, 8.0, 2.0, false);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&status_label)
+                                .font(ui_kit::semibold_font(14.0))
+                                .color(colors.text),
+                        )
+                        .truncate()
+                        .halign(Align::Min)
+                        .selectable(false),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(icons::CARET_RIGHT)
+                                    .font(ui_kit::body_font(15.0))
+                                    .color(colors.tertiary),
+                            )
+                            .selectable(false),
+                        );
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.add_space(16.0);
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    if let Some((icon, color)) = result_icon {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(icon)
+                                    .font(ui_kit::body_font(12.0))
+                                    .color(color),
+                            )
+                            .selectable(false),
+                        );
+                    }
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&result_label)
+                                .font(ui_kit::body_font(12.0))
+                                .color(colors.secondary),
+                        )
+                        .truncate()
+                        .halign(Align::Min)
+                        .selectable(false),
+                    );
+                });
+                ui.add_space(4.0);
+                ui_kit::progress_track(ui, colors, running);
+            },
+        )
+        .on_hover_text(tooltip);
+        if response.clicked() {
             self.log_drawer_open = true;
             self.log_unread = 0;
         }
@@ -1725,7 +2027,6 @@ impl RemoteOpsAgentApp {
 
     /// 在连接详情中展示能力可用性。
     fn render_capabilities(&mut self, ui: &mut egui::Ui) {
-        let scale = ui.available_width() / 544.0;
         let colors = Palette::current(ui.ctx());
         let capabilities = [
             (
@@ -1749,49 +2050,26 @@ impl RemoteOpsAgentApp {
                 self.capabilities.contains(Capability::Serial),
             ),
         ];
-        let labels: Vec<_> = capabilities
-            .iter()
-            .map(|(icon, key, enabled)| {
-                (format!("{icon}  {}", self.translator.text(key)), *enabled)
-            })
-            .collect();
-        let gap = 36.0 * scale;
-        let width: f32 = labels
-            .iter()
-            .map(|(text, _)| {
-                ui.painter()
-                    .layout_no_wrap(
-                        text.clone(),
-                        FontId::proportional(15.0 * scale),
-                        colors.secondary,
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for (icon, key, enabled) in capabilities {
+                let tone = if enabled {
+                    Tone::Success
+                } else {
+                    Tone::Neutral
+                };
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui_kit::pill(
+                        ui,
+                        colors,
+                        tone,
+                        Some(icon),
+                        &self.translator.text(key),
+                        12.0,
                     )
-                    .size()
-                    .x
-            })
-            .sum::<f32>()
-            + 3.0 * gap;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 0.0;
-            ui.add_space(centered_left_padding(ui.available_width(), width));
-            for (index, (label, enabled)) in labels.iter().enumerate() {
-                if index > 0 {
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(gap, 22.0 * scale), egui::Sense::hover());
-                    ui.painter().vline(
-                        rect.center().x,
-                        rect.center().y - 7.0 * scale..=rect.center().y + 7.0 * scale,
-                        Stroke::new(1.0, colors.border),
-                    );
-                }
-                ui.add_enabled(
-                    *enabled,
-                    egui::Label::new(
-                        RichText::new(label)
-                            .size(15.0 * scale)
-                            .color(colors.secondary),
-                    ),
-                )
-                .on_hover_text(self.translator.text(if *enabled {
+                })
+                .inner
+                .on_hover_text(self.translator.text(if enabled {
                     "agent.capability.enabled"
                 } else {
                     "agent.capability.disabled"
@@ -1808,131 +2086,194 @@ impl RemoteOpsAgentApp {
             .frame(
                 Frame::new()
                     .fill(colors.background)
-                    .inner_margin(Margin::same(18)),
+                    .inner_margin(Margin::symmetric(18, 16)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
                     ui.label(
                         RichText::new(icons::LIST_BULLETS)
-                            .size(18.0)
+                            .font(ui_kit::body_font(18.0))
                             .color(colors.accent),
                     );
                     ui.label(
                         RichText::new(self.translator.text("agent.log.title"))
-                            .strong()
-                            .size(17.0),
+                            .font(ui_kit::semibold_font(17.0))
+                            .color(colors.text),
+                    );
+                    ui_kit::pill(
+                        ui,
+                        colors,
+                        Tone::Neutral,
+                        None,
+                        &self.translator.text_with(
+                            "agent.log.count",
+                            &[("count", &self.operation_logs.len().to_string())],
+                        ),
+                        11.0,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.button(self.translator.text("agent.log.back")).clicked() {
+                        if ui_kit::outline_button(
+                            ui,
+                            colors,
+                            Some(icons::ARROW_LEFT),
+                            &self.translator.text("agent.log.back"),
+                            Vec2::new(72.0, 30.0),
+                        )
+                        .clicked()
+                        {
                             self.log_drawer_open = false;
                         }
                     });
                 });
-                ui.add_space(8.0);
-                ui.horizontal_wrapped(|ui| {
-                    for (filter, key) in [
-                        (LogFilter::All, "agent.log.filter_all"),
-                        (LogFilter::Running, "agent.log.filter_running"),
-                        (LogFilter::Success, "agent.log.filter_success"),
-                        (LogFilter::Error, "agent.log.filter_error"),
-                        (LogFilter::Info, "agent.log.filter_info"),
-                    ] {
-                        let selected = self.log_filter == filter;
-                        if ui
-                            .selectable_label(
-                                selected,
-                                RichText::new(self.translator.text(key)).size(12.0),
-                            )
-                            .clicked()
-                        {
-                            self.log_filter = filter;
-                        }
-                    }
-                });
-                ui.separator();
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(self.translator.text_with(
-                            "agent.log.count",
-                            &[("count", &self.operation_logs.len().to_string())],
-                        ))
-                        .size(11.0)
-                        .color(colors.secondary),
-                    );
+                    let clear_label = self.translator.text("agent.log.clear");
+                    let filter_width = (ui.available_width() - 78.0).max(240.0);
+                    ui.allocate_ui(Vec2::new(filter_width, 34.0), |ui| {
+                        let filters = [
+                            (LogFilter::All, self.translator.text("agent.log.filter_all")),
+                            (
+                                LogFilter::Running,
+                                self.translator.text("agent.log.filter_running"),
+                            ),
+                            (
+                                LogFilter::Success,
+                                self.translator.text("agent.log.filter_success"),
+                            ),
+                            (
+                                LogFilter::Error,
+                                self.translator.text("agent.log.filter_error"),
+                            ),
+                            (
+                                LogFilter::Info,
+                                self.translator.text("agent.log.filter_info"),
+                            ),
+                        ];
+                        ui_kit::segmented(
+                            ui,
+                            colors,
+                            "log-filter-segmented",
+                            &filters,
+                            &mut self.log_filter,
+                            12.0,
+                        );
+                    });
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .small_button(self.translator.text("agent.log.clear"))
-                            .clicked()
+                        if ui_kit::ghost_button(
+                            ui,
+                            colors,
+                            "log-clear-btn",
+                            Some(icons::TRASH),
+                            Some(&clear_label),
+                            None,
+                            30.0,
+                        )
+                        .clicked()
                         {
                             self.operation_logs.clear();
                             self.log_unread = 0;
                         }
                     });
                 });
-                ui.add_space(4.0);
-                egui::ScrollArea::vertical()
-                    .id_salt("agent-operation-logs")
-                    .auto_shrink([false, false])
-                    .max_height(ui.available_height())
+                ui.add_space(10.0);
+                ui_kit::card_frame(colors)
+                    .inner_margin(Margin::symmetric(12, 10))
                     .show(ui, |ui| {
-                        let mut shown = false;
-                        for log in self
-                            .operation_logs
-                            .iter()
-                            .filter(|log| self.log_filter.matches(log.level))
-                        {
-                            shown = true;
-                            let (icon, color) = match log.level {
-                                AgentLogLevel::Running => (icons::ARROW_CLOCKWISE, colors.accent),
-                                AgentLogLevel::Success => (icons::CHECK_CIRCLE, colors.success),
-                                AgentLogLevel::Error => (icons::X_CIRCLE, colors.danger),
-                                AgentLogLevel::Info => (icons::INFO, colors.secondary),
-                            };
-                            ui.horizontal_top(|ui| {
-                                ui.label(RichText::new(icon).color(color).size(14.0));
-                                ui.vertical(|ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            RichText::new(log.message.clone())
-                                                .size(12.0)
-                                                .color(colors.text)
-                                                .text_style(egui::TextStyle::Body),
-                                        )
-                                        .selectable(true)
-                                        .wrap(),
-                                    );
-                                    let time = log
-                                        .occurred_at
-                                        .with_timezone(&Local)
-                                        .format("%H:%M:%S")
-                                        .to_string();
-                                    let metadata = log.request_id.as_ref().map_or_else(
-                                        || time.clone(),
-                                        |id| format!("{time} · {}", short_request_id(id)),
-                                    );
-                                    ui.label(
-                                        RichText::new(metadata).size(10.0).color(colors.secondary),
-                                    );
-                                });
+                        ui.set_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("agent-operation-logs")
+                            .auto_shrink([false, false])
+                            .max_height((ui.available_height() - 4.0).max(80.0))
+                            .show(ui, |ui| {
+                                let filtered: Vec<_> = self
+                                    .operation_logs
+                                    .iter()
+                                    .filter(|log| self.log_filter.matches(log.level))
+                                    .collect();
+                                if filtered.is_empty() {
+                                    ui.vertical_centered(|ui| {
+                                        let key = if self.operation_logs.is_empty() {
+                                            "agent.log.empty"
+                                        } else {
+                                            "agent.log.filter_empty"
+                                        };
+                                        ui.add_space(28.0);
+                                        ui.label(
+                                            RichText::new(self.translator.text(key))
+                                                .font(ui_kit::body_font(13.0))
+                                                .color(colors.secondary),
+                                        );
+                                    });
+                                    return;
+                                }
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                for (index, log) in filtered.iter().enumerate() {
+                                    let (icon, color) = match log.level {
+                                        AgentLogLevel::Running => {
+                                            (icons::ARROW_CLOCKWISE, colors.accent)
+                                        }
+                                        AgentLogLevel::Success => {
+                                            (icons::CHECK_CIRCLE, colors.success)
+                                        }
+                                        AgentLogLevel::Error => {
+                                            (icons::X_CIRCLE, colors.danger_text)
+                                        }
+                                        AgentLogLevel::Info => (icons::INFO, colors.secondary),
+                                    };
+                                    Frame::new()
+                                        .fill(if index % 2 == 1 {
+                                            colors.surface_inset
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        })
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal_top(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 8.0;
+                                                ui.label(
+                                                    RichText::new(icon)
+                                                        .font(ui_kit::body_font(14.0))
+                                                        .color(color),
+                                                );
+                                                ui.vertical(|ui| {
+                                                    ui.spacing_mut().item_spacing.y = 2.0;
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(log.message.clone())
+                                                                .font(ui_kit::body_font(13.0))
+                                                                .color(colors.text),
+                                                        )
+                                                        .selectable(true)
+                                                        .wrap(),
+                                                    );
+                                                    let time = log
+                                                        .occurred_at
+                                                        .with_timezone(&Local)
+                                                        .format("%H:%M:%S")
+                                                        .to_string();
+                                                    let metadata =
+                                                        log.request_id.as_ref().map_or_else(
+                                                            || time.clone(),
+                                                            |id| {
+                                                                format!(
+                                                                    "{time} · {}",
+                                                                    short_request_id(id)
+                                                                )
+                                                            },
+                                                        );
+                                                    ui.label(
+                                                        RichText::new(metadata)
+                                                            .font(ui_kit::code_font(11.0))
+                                                            .color(colors.secondary),
+                                                    );
+                                                });
+                                            });
+                                        });
+                                }
                             });
-                            ui.add_space(4.0);
-                            ui.separator();
-                        }
-                        if !shown {
-                            ui.vertical_centered(|ui| {
-                                let key = if self.operation_logs.is_empty() {
-                                    "agent.log.empty"
-                                } else {
-                                    "agent.log.filter_empty"
-                                };
-                                ui.add_space(24.0);
-                                ui.label(
-                                    RichText::new(self.translator.text(key))
-                                        .size(12.0)
-                                        .color(colors.secondary),
-                                );
-                            });
-                        }
                     });
             });
     }
@@ -2034,107 +2375,146 @@ impl RemoteOpsAgentApp {
         if !self.show_advanced_settings {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("agent-advanced-settings"))
-            .backdrop_color(Color32::from_black_alpha(90))
-            .frame(
-                Frame::new()
-                    .fill(colors.surface)
-                    .stroke(Stroke::new(1.0, colors.border))
-                    .corner_radius(8.0)
-                    .inner_margin(Margin::symmetric(20, 18))
-                    .shadow(egui::Shadow {
-                        offset: [0, 8],
-                        blur: 24,
-                        spread: 2,
-                        color: Color32::from_black_alpha(45),
-                    }),
-            );
-        modal.show(ctx, |ui| {
+        let modal = ui_kit::modal("agent-advanced-settings", colors);
+        let response = modal.show(ctx, |ui| {
             ui.set_min_width(400.0);
-            ui.set_max_width(420.0);
+            ui.set_max_width(416.0);
             ui.horizontal(|ui| {
-                ui.label(RichText::new(icons::GEAR).size(22.0).color(colors.text));
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui_kit::icon_tile(ui, colors, Tone::Accent, icons::INFO, 34.0, 17.0);
                 ui.label(
                     RichText::new(self.translator.text("agent.advanced.title"))
-                        .size(19.0)
-                        .strong(),
+                        .font(ui_kit::semibold_font(16.0))
+                        .color(colors.text),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .button(RichText::new(icons::X).size(17.0))
-                        .on_hover_text(self.translator.text("agent.advanced.close"))
-                        .clicked()
+                    if ui_kit::ghost_button(
+                        ui,
+                        colors,
+                        "advanced-close-x",
+                        Some(icons::X),
+                        None,
+                        None,
+                        28.0,
+                    )
+                    .on_hover_text(self.translator.text("agent.advanced.close"))
+                    .clicked()
                     {
                         self.show_advanced_settings = false;
                     }
                 });
             });
             ui.add_space(12.0);
-            ui.separator();
-            ui.add_space(8.0);
-            Self::render_detail_line(
-                ui,
-                icons::CLOUD,
-                &self.translator.text("agent.advanced.relay"),
-                self.relay.clone(),
+            Frame::new()
+                .fill(colors.surface_inset)
+                .stroke(Stroke::new(1.0, colors.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 10))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.spacing_mut().item_spacing.y = 8.0;
+                    Self::render_detail_line(
+                        ui,
+                        icons::CLOUD,
+                        &self.translator.text("agent.advanced.relay"),
+                        self.relay.clone(),
+                    );
+                    Self::render_detail_line(
+                        ui,
+                        icons::SHIELD_CHECK,
+                        &self.translator.text("agent.advanced.elevation"),
+                        elevation_label(self.elevated, &self.translator),
+                    );
+                    let transfer_root = self.transfer_root.as_ref().map_or_else(
+                        || self.translator.text("agent.advanced.not_initialized"),
+                        |path| display_transfer_path(path),
+                    );
+                    if let Some(path) = self.transfer_root.clone() {
+                        let clicked = Self::render_clickable_detail_line(
+                            ui,
+                            icons::FOLDER_OPEN,
+                            &self.translator.text("agent.advanced.transfer_root"),
+                            &transfer_root,
+                            &self.translator.text("agent.advanced.open_transfer_root"),
+                        );
+                        if clicked {
+                            self.transfer_root_open_error =
+                                open_directory(&path).err().map(|error| {
+                                    self.translator.text_with(
+                                        "agent.advanced.open_transfer_root_failed",
+                                        &[("error", &error.to_string())],
+                                    )
+                                });
+                        }
+                    } else {
+                        Self::render_detail_line(
+                            ui,
+                            icons::FOLDER_OPEN,
+                            &self.translator.text("agent.advanced.transfer_root"),
+                            transfer_root,
+                        );
+                    }
+                    if let Some(error) = &self.transfer_root_open_error {
+                        ui.label(
+                            RichText::new(error)
+                                .font(ui_kit::body_font(12.0))
+                                .color(colors.danger_text),
+                        );
+                    }
+                });
+            ui.add_space(12.0);
+            ui.label(
+                RichText::new(self.translator.text("agent.capability.title"))
+                    .font(ui_kit::semibold_font(12.0))
+                    .color(colors.secondary),
             );
-            Self::render_detail_line(
-                ui,
-                icons::SHIELD_CHECK,
-                &self.translator.text("agent.advanced.elevation"),
-                elevation_label(self.elevated, &self.translator),
-            );
-            let transfer_root = self.transfer_root.as_ref().map_or_else(
-                || self.translator.text("agent.advanced.not_initialized"),
-                |path| display_transfer_path(path),
-            );
-            if let Some(path) = self.transfer_root.clone() {
-                let clicked = Self::render_clickable_detail_line(
-                    ui,
-                    icons::FOLDER_OPEN,
-                    &self.translator.text("agent.advanced.transfer_root"),
-                    &transfer_root,
-                    &self.translator.text("agent.advanced.open_transfer_root"),
-                );
-                if clicked {
-                    self.transfer_root_open_error = open_directory(&path).err().map(|error| {
-                        self.translator.text_with(
-                            "agent.advanced.open_transfer_root_failed",
-                            &[("error", &error.to_string())],
-                        )
-                    });
-                }
-            } else {
-                Self::render_detail_line(
-                    ui,
-                    icons::FOLDER_OPEN,
-                    &self.translator.text("agent.advanced.transfer_root"),
-                    transfer_root,
-                );
-            }
-            if let Some(error) = &self.transfer_root_open_error {
-                ui.add_space(4.0);
-                ui.label(RichText::new(error).size(11.0).color(colors.danger));
-            }
-            ui.add_space(8.0);
-            ui.separator();
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             self.render_capabilities(ui);
         });
+        if response.should_close() {
+            self.show_advanced_settings = false;
+        }
+    }
+
+    /// 载入当前配置中的资源工具来源并打开编辑弹窗。
+    fn open_resource_settings(&mut self) {
+        let resource = self
+            .control_ui
+            .config
+            .as_ref()
+            .map(|config| &config.resource_tools);
+        self.resource_settings.index_url = resource
+            .and_then(|config| config.index_url.clone())
+            .unwrap_or_default();
+        self.resource_settings.allowed_origins =
+            resource.map_or_else(String::new, |config| config.allowed_origins.join("\n"));
+        self.resource_settings.error = None;
+        self.resource_settings.open = true;
     }
 
     /// 渲染一行紧凑运行详情，长值通过悬停查看全文。
     fn render_detail_line(ui: &mut egui::Ui, icon: &str, label: &str, value: String) {
         let colors = Palette::current(ui.ctx());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(icon).size(14.0).color(colors.secondary));
             ui.label(
-                RichText::new(format!("{label}:"))
-                    .size(12.0)
+                RichText::new(icon)
+                    .font(ui_kit::body_font(14.0))
                     .color(colors.secondary),
             );
-            ui.add(egui::Label::new(RichText::new(&value).size(12.0)).truncate())
-                .on_hover_text(value);
+            ui.label(
+                RichText::new(format!("{label}:"))
+                    .font(ui_kit::body_font(12.0))
+                    .color(colors.secondary),
+            );
+            ui.add(
+                egui::Label::new(
+                    RichText::new(&value)
+                        .font(ui_kit::body_font(12.0))
+                        .color(colors.text),
+                )
+                .truncate(),
+            )
+            .on_hover_text(value);
         });
     }
 
@@ -2148,10 +2528,14 @@ impl RemoteOpsAgentApp {
     ) -> bool {
         let colors = Palette::current(ui.ctx());
         ui.horizontal(|ui| {
-            ui.label(RichText::new(icon).size(14.0).color(colors.secondary));
+            ui.label(
+                RichText::new(icon)
+                    .font(ui_kit::body_font(14.0))
+                    .color(colors.secondary),
+            );
             ui.label(
                 RichText::new(format!("{label}:"))
-                    .size(12.0)
+                    .font(ui_kit::body_font(12.0))
                     .color(colors.secondary),
             );
             let available_width = ui.available_width();
@@ -2164,8 +2548,8 @@ impl RemoteOpsAgentApp {
                         .add(
                             egui::Label::new(
                                 RichText::new(icons::ARROW_SQUARE_OUT)
-                                    .size(14.0)
-                                    .color(colors.accent),
+                                    .font(ui_kit::body_font(14.0))
+                                    .color(colors.accent_text),
                             )
                             .sense(egui::Sense::click()),
                         )
@@ -2173,9 +2557,13 @@ impl RemoteOpsAgentApp {
                         .on_hover_text(&hint);
                     let path = ui
                         .add(
-                            egui::Label::new(RichText::new(value).size(12.0).color(colors.accent))
-                                .truncate()
-                                .sense(egui::Sense::click()),
+                            egui::Label::new(
+                                RichText::new(value)
+                                    .font(ui_kit::body_font(12.0))
+                                    .color(colors.accent_text),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
                         )
                         .on_hover_cursor(egui::CursorIcon::PointingHand)
                         .on_hover_text(hint);
@@ -2198,251 +2586,500 @@ impl RemoteOpsAgentApp {
         .any(|capability| self.capabilities.contains(capability))
     }
 
-    /// 渲染连接详情与停止协助操作栏。
+    /// 渲染 60px 底栏托盘内的次要入口与主停机按钮。
     fn render_action_bar(&mut self, ui: &mut egui::Ui) {
-        let scale = ui.available_width() / 544.0;
         let colors = Palette::current(ui.ctx());
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0 * scale;
-            ui.spacing_mut().button_padding = Vec2::new(10.0 * scale, 7.0 * scale);
-            let button = |icon: &str, label: String| {
-                egui::Button::new(
-                    RichText::new(format!("{icon}  {label}"))
-                        .size(14.0 * scale)
-                        .color(colors.text),
-                )
-                .fill(colors.surface)
-                .stroke(Stroke::new(1.0, colors.border))
-                .corner_radius(6.0)
-                .min_size(Vec2::new(0.0, 44.0 * scale))
-            };
-            if ui
-                .add(button(
-                    icons::LIST_BULLETS,
-                    self.translator.text("agent.action.advanced_settings"),
-                ))
-                .clicked()
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if ui_kit::ghost_button(
+                ui,
+                colors,
+                "action-advanced-settings",
+                Some(icons::INFO),
+                Some(&self.translator.text("agent.action.advanced_settings")),
+                None,
+                34.0,
+            )
+            .clicked()
             {
                 self.show_advanced_settings = true;
             }
-            let response = ui.add(button(
-                icons::FILE_TEXT,
-                self.translator.text("agent.log.entry"),
-            ));
-            if self.log_unread > 0 {
-                ui.painter().circle_filled(
-                    response.rect.right_top() + Vec2::new(-5.0, 5.0),
-                    3.0,
-                    colors.accent,
-                );
-            }
-            if response.clicked() {
+            if ui_kit::ghost_button(
+                ui,
+                colors,
+                "action-live-logs",
+                Some(icons::FILE_TEXT),
+                Some(&self.translator.text("agent.log.entry")),
+                Some(self.log_unread),
+                34.0,
+            )
+            .clicked()
+            {
                 self.log_drawer_open = true;
                 self.log_unread = 0;
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let key = if self.active_connections > 0 {
-                    "agent.action.stop_remote"
-                } else {
-                    "agent.action.exit_agent"
-                };
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(format!(
-                                "{}  {}",
-                                icons::STOP_CIRCLE,
-                                self.translator.text(key)
-                            ))
-                            .size(14.0 * scale)
-                            .color(colors.danger),
-                        )
-                        .fill(colors.danger_surface)
-                        .stroke(Stroke::new(1.0, colors.danger))
-                        .corner_radius(6.0)
-                        .min_size(Vec2::new(124.0 * scale, 44.0 * scale)),
+                let clicked = if self.active_connections > 0 {
+                    ui_kit::danger_button(
+                        ui,
+                        colors,
+                        Some(icons::STOP_CIRCLE),
+                        &self.translator.text("agent.action.stop_remote"),
+                        Vec2::new(108.0, 34.0),
                     )
                     .clicked()
-                {
+                } else {
+                    ui_kit::outline_button(
+                        ui,
+                        colors,
+                        Some(icons::SIGN_OUT),
+                        &self.translator.text("agent.action.exit_agent"),
+                        Vec2::new(104.0, 34.0),
+                    )
+                    .clicked()
+                };
+                if clicked {
                     self.show_stop_confirmation = true;
                 }
             });
         });
     }
 
-    // 默认页头保留既有布局，定制产品可替换整个区域。
-    fn render_header(&mut self, ui: &mut egui::Ui, scale: f32) {
-        let colors = Palette::current(ui.ctx());
-        ui.horizontal(|ui| {
-            if self.options.layout != GuiLayout::Compact
-                && let Some(logo) = &self.logo
-            {
-                ui.image((logo.id(), Vec2::splat(28.0)));
+    /// 返回当前运行状态对应的页眉状态点颜色与待机呼吸标记。
+    fn header_status_visual(&self, colors: Palette) -> (Color32, Color32, bool) {
+        if self.shutdown_label().is_some() {
+            return (colors.tertiary, colors.surface_inset, false);
+        }
+        match self.status {
+            UiStatus::Waiting => (colors.accent, colors.accent_soft, true),
+            UiStatus::Controlled => (colors.success, colors.success_soft, false),
+            UiStatus::Connecting | UiStatus::Reconnecting(_) => {
+                (colors.warning, colors.warning_soft, false)
             }
-            let status_color = match self.status {
-                UiStatus::Controlled => colors.success,
-                UiStatus::Failed(_) => colors.danger,
-                _ => colors.secondary,
-            };
-            let (dot, _) = ui.allocate_exact_size(Vec2::splat(14.0 * scale), egui::Sense::hover());
-            ui.painter()
-                .circle_filled(dot.center(), 6.0 * scale, status_color);
-            ui.add_space(6.0 * scale);
-            ui.vertical(|ui| {
-                ui.set_max_width(400.0 * scale);
-                ui.label(
-                    RichText::new(self.connection_heading())
-                        .font(FontId::new(
-                            23.0 * scale,
-                            FontFamily::Name("display".into()),
-                        ))
-                        .strong()
-                        .color(colors.text),
-                );
-                if let Some(mode_label) = self.controller_control_mode_label() {
-                    ui.add_space(3.0 * scale);
-                    let response = ui.add(
-                        egui::Label::new(
-                            RichText::new(format!("{}  {}", icons::SHIELD_CHECK, mode_label))
-                                .size(14.0)
-                                .color(colors.secondary),
-                        )
-                        .wrap()
-                        .sense(egui::Sense::click()),
-                    );
-                    if response
-                        .on_hover_text(self.translator.text("control.title"))
-                        .clicked()
-                    {
-                        self.control_ui.open = true;
+            UiStatus::Failed(_) => (colors.danger, colors.danger_surface, false),
+            UiStatus::Starting | UiStatus::Stopped => {
+                (colors.tertiary, colors.surface_inset, false)
+            }
+        }
+    }
+
+    /// 返回已连接控制端的类型胶囊列表（AI 与人工同时绑定时同时展示两者）。
+    fn controller_kind_pills(&self) -> Vec<(Tone, &'static str, &'static str)> {
+        if !matches!(self.status, UiStatus::Controlled) || self.shutdown_label().is_some() {
+            return Vec::new();
+        }
+        let mut has_ai = false;
+        let mut has_human = false;
+        for binding in &self.controller_bindings {
+            match binding.controller_kind {
+                ControllerKind::Ai => has_ai = true,
+                ControllerKind::Human => has_human = true,
+            }
+        }
+        let mut pills = Vec::with_capacity(2);
+        if has_ai {
+            pills.push((Tone::Accent, icons::ROBOT, "agent.controller.ai"));
+        }
+        if has_human {
+            pills.push((Tone::Neutral, icons::USER, "agent.controller.human"));
+        }
+        pills
+    }
+
+    // 方案 A 去重页眉：系统标题栏承接产品名与图标，客户区仅保留清爽单行状态与设置齿轮。
+    fn render_header(&mut self, ui: &mut egui::Ui) {
+        let colors = Palette::current(ui.ctx());
+        let (dot_core, dot_halo, breathing) = self.header_status_visual(colors);
+        let pills = self.controller_kind_pills();
+        let hybrid_pills = pills.len() > 1;
+        let spacing_x = if hybrid_pills { 6.0 } else { 8.0 };
+        let pill_text_size = if hybrid_pills { 11.0 } else { 12.0 };
+        let rendered_pills: Vec<(Tone, &'static str, String)> = pills
+            .into_iter()
+            .map(|(tone, icon, key)| (tone, icon, self.translator.text(key)))
+            .collect();
+        let heading = self.connection_heading();
+        ui.allocate_ui_with_layout(
+            Vec2::new(ui.available_width(), 36.0),
+            Layout::right_to_left(Align::Center),
+            |ui| {
+                ui.spacing_mut().item_spacing.x = spacing_x;
+                self.render_preferences(ui);
+                ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = spacing_x;
+                    ui_kit::status_dot(ui, dot_core, dot_halo, 8.0, 3.0, breathing);
+                    let pills_width: f32 = rendered_pills
+                        .iter()
+                        .map(|(tone, icon, text)| {
+                            ui_kit::measure_pill_width(ui, *tone, Some(icon), text, pill_text_size)
+                                + spacing_x
+                        })
+                        .sum();
+                    let heading_natural_w = ui
+                        .painter()
+                        .layout_no_wrap(heading.clone(), ui_kit::semibold_font(17.0), colors.text)
+                        .size()
+                        .x;
+                    let max_heading_w = (ui.available_width() - pills_width).max(40.0);
+                    if heading_natural_w <= max_heading_w {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&heading)
+                                    .font(ui_kit::semibold_font(17.0))
+                                    .color(colors.text),
+                            )
+                            .selectable(false),
+                        );
+                    } else {
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(max_heading_w, 36.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&heading)
+                                            .font(ui_kit::semibold_font(17.0))
+                                            .color(colors.text),
+                                    )
+                                    .truncate()
+                                    .selectable(false),
+                                )
+                                .on_hover_text(&heading);
+                            },
+                        );
                     }
-                }
-            });
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                self.render_preferences(ui, scale);
-            });
-        });
+                    for (tone, icon, text) in &rendered_pills {
+                        ui_kit::pill(ui, colors, *tone, Some(icon), text, pill_text_size);
+                    }
+                });
+            },
+        );
     }
 
     /// 主界面布局，返回内容边界以验证固定窗口下不会裁切。
     fn render_main(&mut self, ui: &mut egui::Ui) -> egui::Rect {
+        const PAIRING_CODE_STRIP_RESERVED_HEIGHT: f32 = 44.0;
+
         apply_product_texts(&mut self.translator, &self.profile, &self.options);
         let colors = Palette::current(ui.ctx());
-        egui::CentralPanel::default()
+        let tray = egui::Panel::bottom("agent-action-tray")
+            .exact_size(60.0)
+            .show_separator_line(false)
             .frame(
                 Frame::new()
-                    .fill(colors.background)
-                    .inner_margin(Margin::same(23)),
+                    .fill(colors.tray)
+                    .inner_margin(Margin::symmetric(16, 12)),
             )
             .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                let scale = ui.available_width() / 544.0;
-                let compact = self.options.layout == GuiLayout::Compact;
-                self.render_region(ExtensionSlot::Header, ui, |app, ui| {
-                    app.render_header(ui, scale);
-                });
-                ui.add_space(if compact { 8.0 } else { 24.0 } * scale);
-                self.render_region(ExtensionSlot::ConnectionHint, ui, |app, ui| {
-                    app.render_status_card(ui);
-                });
-                if !compact {
-                    // 有日志时公共活动区需要完整四行，不能只按空面板的高度留空间。
-                    let activity_height = if self.options.activity { 80.0 } else { 0.0 };
-                    ui.add_space(
-                        (ui.available_height() - 151.0 * scale - activity_height).max(25.0 * scale),
-                    );
-                    ui.separator();
-                }
-                ui.add_space(12.0 * scale);
-                self.render_region(ExtensionSlot::Activity, ui, |app, ui| {
-                    if app.options.activity {
-                        app.activity.render(ui, app.translator.language());
-                    } else {
-                        app.render_operation_status(ui);
-                    }
-                });
-                ui.add_space(if compact { 2.0 } else { 12.0 } * scale);
-                ui.separator();
-                ui.add_space((ui.available_height() - 44.0 * scale).max(16.0 * scale));
                 self.render_action_bar(ui);
+            });
+        // 底栏托盘顶部绘制 1px 柔和分割线，避免四边描边产生盒中盒观感。
+        let tray_rect = tray.response.rect;
+        ui.painter().hline(
+            tray_rect.left()..=tray_rect.right(),
+            tray_rect.top() + 0.5,
+            Stroke::new(1.0, colors.border),
+        );
+
+        let compact = self.options.layout == GuiLayout::Compact;
+        let controlled = matches!(self.status, UiStatus::Controlled);
+        let gap = if compact { 10.0 } else { 14.0 };
+        let central = egui::CentralPanel::default()
+            .frame(Frame::new().fill(colors.background).inner_margin(Margin {
+                left: 20,
+                right: 20,
+                top: if compact { 12 } else { 16 },
+                bottom: 10,
+            }))
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                self.render_region(ExtensionSlot::Header, ui, |app, ui| {
+                    app.render_header(ui);
+                });
+                ui.add_space(gap);
+                if controlled {
+                    let section_gap = if compact { 8.0 } else { 10.0 };
+                    if self.controller_control_mode_label().is_some() {
+                        self.render_permission_card(ui);
+                        ui.add_space(section_gap);
+                    }
+                    // 先为下方紧凑控制码横条与间距预留高度，确保活动列表在剩余空间内滚动而不挤压控制码或底栏。
+                    let max_activity_height =
+                        (ui.available_height() - section_gap - PAIRING_CODE_STRIP_RESERVED_HEIGHT)
+                            .max(72.0);
+                    self.render_region(ExtensionSlot::Activity, ui, |app, ui| {
+                        if app.options.activity {
+                            app.activity.render_with_max_height(
+                                ui,
+                                app.translator.language(),
+                                Some(max_activity_height),
+                            );
+                        } else {
+                            app.render_operation_status(ui);
+                        }
+                    });
+                    ui.add_space(section_gap);
+                    self.render_region(ExtensionSlot::ConnectionHint, ui, |app, ui| {
+                        app.render_status_card(ui);
+                    });
+                } else {
+                    self.render_region(ExtensionSlot::ConnectionHint, ui, |app, ui| {
+                        app.render_status_card(ui);
+                    });
+                    ui.add_space(gap);
+                    let max_activity_height = ui.available_height().max(72.0);
+                    self.render_region(ExtensionSlot::Activity, ui, |app, ui| {
+                        if app.options.activity {
+                            app.activity.render_with_max_height(
+                                ui,
+                                app.translator.language(),
+                                Some(max_activity_height),
+                            );
+                        } else {
+                            app.render_operation_status(ui);
+                        }
+                    });
+                }
                 ui.min_rect()
-            })
-            .inner
+            });
+        central.inner.union(tray_rect)
     }
 
-    /// 语言和外观设置保持在同一个轻量菜单内。
-    fn render_preferences(&mut self, ui: &mut egui::Ui, scale: f32) {
-        ui.menu_button(RichText::new(icons::GEAR).size(22.0 * scale), |ui| {
-            ui.set_min_width(180.0);
-            ui.label(self.translator.text("agent.preferences.language"));
-            for language in [Language::ZhCn, Language::EnUs] {
-                if ui
-                    .selectable_label(
-                        self.translator.language() == language,
-                        self.translator
-                            .text(&format!("language.{}", language.code())),
-                    )
-                    .clicked()
-                {
-                    self.set_language(language, ui.ctx());
-                }
-            }
-            ui.separator();
-            ui.label(self.translator.text("agent.preferences.appearance"));
-            for appearance in [Appearance::System, Appearance::Light, Appearance::Dark] {
-                if ui
-                    .selectable_label(
-                        self.appearance == appearance,
-                        self.translator.text(appearance.label_key()),
-                    )
-                    .clicked()
-                {
-                    self.appearance = appearance;
-                    appearance.apply(ui.ctx());
-                }
-            }
-            ui.separator();
-            if ui.button(self.translator.text("control.title")).clicked() {
-                self.control_ui.open = true;
-            }
-            ui.separator();
-            if ui
-                .button(self.translator.text("agent.preferences.resource_sources"))
+    /// 语言和外观设置保持在右上角紧凑弹层内：严格锁宽、支持点外部/点 ×/按 Esc 立即关闭。
+    fn render_preferences(&mut self, ui: &mut egui::Ui) {
+        let colors = Palette::current(ui.ctx());
+        let gear_button = egui::Button::new(
+            RichText::new(icons::GEAR)
+                .font(ui_kit::body_font(18.0))
+                .color(colors.secondary),
+        )
+        .fill(Color32::TRANSPARENT)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(8))
+        .min_size(Vec2::splat(32.0));
+        let trigger = ui
+            .add(gear_button)
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(self.translator.text("agent.preferences.title"));
+        let popup_frame = Frame::new()
+            .fill(colors.surface)
+            .stroke(Stroke::new(1.0, colors.border_strong))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(12, 9))
+            .shadow(colors.modal_shadow());
+        egui::Popup::from_toggle_button_response(&trigger)
+            .align(egui::RectAlign::BOTTOM_END)
+            .gap(4.0)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .frame(popup_frame)
+            .width(256.0)
+            .show(|ui| self.render_preferences_menu(ui, colors));
+    }
+
+    /// 在设置弹层内部绘制 1px 紧凑分割线，避免 egui 默认 separator 撑高弹层。
+    fn render_preferences_divider(ui: &mut egui::Ui, colors: Palette) {
+        let (rect, _) =
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 5.0), egui::Sense::hover());
+        let y = rect.center().y;
+        ui.painter().hline(
+            rect.left()..=rect.right(),
+            y,
+            Stroke::new(1.0, colors.border),
+        );
+    }
+
+    /// 渲染设置弹层底部单行版本/更新提示。
+    fn render_preferences_footer(&self, ui: &mut egui::Ui, colors: Palette) {
+        if let Some(latest) = &self.latest_update {
+            ui.label(
+                RichText::new(self.translator.text_with(
+                    "agent.preferences.update_available",
+                    &[
+                        ("name", &self.profile.name),
+                        ("version", &self.profile.version),
+                        ("latest", latest),
+                    ],
+                ))
+                .font(ui_kit::semibold_font(11.0))
+                .color(colors.warning_text),
+            );
+        } else {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "{} v{} · Core {}",
+                        self.profile.name,
+                        self.profile.version,
+                        env!("CARGO_PKG_VERSION")
+                    ))
+                    .font(ui_kit::code_font(10.5))
+                    .color(colors.tertiary),
+                )
+                .truncate(),
+            );
+        }
+    }
+
+    /// 渲染紧凑型设置弹层：严格锁宽防撑满窗口、提供显式关闭按钮，并用分段开关替代长列表。
+    fn render_preferences_menu(&mut self, ui: &mut egui::Ui, colors: Palette) {
+        ui.set_width(232.0);
+        ui.set_max_width(232.0);
+        ui.spacing_mut().item_spacing.y = 5.0;
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new(self.translator.text("agent.preferences.title"))
+                    .font(ui_kit::semibold_font(13.0))
+                    .color(colors.text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui_kit::ghost_button(
+                    ui,
+                    colors,
+                    "preferences-close-x",
+                    Some(icons::X),
+                    None,
+                    None,
+                    24.0,
+                )
+                .on_hover_text(self.translator.text("agent.advanced.close"))
                 .clicked()
-            {
-                let resource = self
-                    .control_ui
-                    .config
-                    .as_ref()
-                    .map(|config| &config.resource_tools);
-                self.resource_settings.index_url = resource
-                    .and_then(|config| config.index_url.clone())
-                    .unwrap_or_default();
-                self.resource_settings.allowed_origins =
-                    resource.map_or_else(String::new, |config| config.allowed_origins.join("\n"));
-                self.resource_settings.error = None;
-                self.resource_settings.open = true;
-                ui.close();
-            }
-            if let Some(latest) = &self.latest_update {
-                ui.colored_label(
-                    egui::Color32::from_rgb(217, 119, 6),
-                    self.translator.text_with(
-                        "agent.preferences.update_available",
-                        &[
-                            ("name", &self.profile.name),
-                            ("version", &self.profile.version),
-                            ("latest", latest),
-                        ],
-                    ),
-                );
-            } else {
-                ui.weak(format!("{} v{}", self.profile.name, self.profile.version));
-            }
-            ui.weak(format!("RemoteOps {}", env!("CARGO_PKG_VERSION")));
-        })
-        .response
-        .on_hover_text(self.translator.text("agent.preferences.title"));
+                {
+                    ui.close();
+                }
+            });
+        });
+        Self::render_preferences_divider(ui, colors);
+
+        ui.label(
+            RichText::new(self.translator.text("agent.preferences.language"))
+                .font(ui_kit::semibold_font(11.0))
+                .color(colors.secondary),
+        );
+        let mut selected_language = self.translator.language();
+        let language_options = [
+            (Language::ZhCn, self.translator.text("language.zh-CN")),
+            (Language::EnUs, self.translator.text("language.en-US")),
+        ];
+        if let Some(next_language) = ui_kit::segmented(
+            ui,
+            colors,
+            "pref-language-segmented",
+            &language_options,
+            &mut selected_language,
+            12.0,
+        ) {
+            self.set_language(next_language, ui.ctx());
+        }
+
+        ui.label(
+            RichText::new(self.translator.text("agent.preferences.appearance"))
+                .font(ui_kit::semibold_font(11.0))
+                .color(colors.secondary),
+        );
+        let mut selected_appearance = self.appearance;
+        let appearance_options = [
+            (
+                Appearance::System,
+                self.translator.text(Appearance::System.label_key()),
+            ),
+            (
+                Appearance::Light,
+                self.translator.text(Appearance::Light.label_key()),
+            ),
+            (
+                Appearance::Dark,
+                self.translator.text(Appearance::Dark.label_key()),
+            ),
+        ];
+        if let Some(next_appearance) = ui_kit::segmented(
+            ui,
+            colors,
+            "pref-appearance-segmented",
+            &appearance_options,
+            &mut selected_appearance,
+            11.5,
+        ) {
+            self.appearance = next_appearance;
+            next_appearance.apply(ui.ctx());
+        }
+
+        Self::render_preferences_divider(ui, colors);
+        self.render_preferences_actions(ui, colors);
+        Self::render_preferences_divider(ui, colors);
+        self.render_preferences_footer(ui, colors);
+    }
+
+    /// 渲染设置菜单中的控制权限入口；仅公版可配端点保留资源工具来源入口，固定中继定制版直接隐藏。
+    fn render_preferences_actions(&mut self, ui: &mut egui::Ui, colors: Palette) {
+        if ui_kit::list_row(
+            ui,
+            colors,
+            "pref-control-permissions",
+            Margin::symmetric(8, 6),
+            |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        RichText::new(icons::SHIELD_CHECK)
+                            .font(ui_kit::body_font(14.0))
+                            .color(colors.secondary),
+                    );
+                    ui.label(
+                        RichText::new(self.translator.text("control.title"))
+                            .font(ui_kit::body_font(13.0))
+                            .color(colors.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(icons::CARET_RIGHT)
+                                .font(ui_kit::body_font(13.0))
+                                .color(colors.tertiary),
+                        );
+                    });
+                });
+            },
+        )
+        .clicked()
+        {
+            self.control_ui.open = true;
+            ui.close();
+        }
+        if !matches!(self.profile.endpoint, EndpointPolicy::Fixed { .. })
+            && ui_kit::list_row(
+                ui,
+                colors,
+                "pref-resource-sources",
+                Margin::symmetric(8, 6),
+                |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        ui.label(
+                            RichText::new(icons::SLIDERS)
+                                .font(ui_kit::body_font(14.0))
+                                .color(colors.secondary),
+                        );
+                        ui.label(
+                            RichText::new(
+                                self.translator.text("agent.preferences.resource_sources"),
+                            )
+                            .font(ui_kit::body_font(13.0))
+                            .color(colors.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(icons::CARET_RIGHT)
+                                    .font(ui_kit::body_font(13.0))
+                                    .color(colors.tertiary),
+                            );
+                        });
+                    });
+                },
+            )
+            .clicked()
+        {
+            self.open_resource_settings();
+            ui.close();
+        }
     }
 
     fn current_control_state(&self) -> Option<SessionControlState> {
@@ -2508,21 +3145,63 @@ impl RemoteOpsAgentApp {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn render_control_permissions(&mut self, ctx: &egui::Context) {
         self.expire_control_request();
         if !self.control_ui.open {
             return;
         }
-        egui::Modal::new(egui::Id::new("control-permissions")).show(ctx, |ui| {
-            ui.set_width(380.0);
-            ui.heading(self.translator.text("control.title"));
-            egui::ScrollArea::vertical()
-                .max_height(230.0)
-                .show(ui, |ui| {
+        let colors = Palette::current(ctx);
+        let (header_tone, pill_icon) = self.permission_visual_tone();
+        let current_mode = self.current_control_state().map(|state| state.mode);
+        let status_label = self
+            .controller_control_mode_label()
+            .unwrap_or_else(|| self.translator.text("control.waiting"));
+        let response = ui_kit::modal("control-permissions", colors).show(ctx, |ui| {
+            ui.set_min_width(404.0);
+            ui.set_max_width(416.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 10.0;
+                ui_kit::icon_tile(ui, colors, header_tone, icons::SHIELD_CHECK, 34.0, 18.0);
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 3.0;
                     ui.label(
-                        self.controller_control_mode_label()
-                            .unwrap_or_else(|| self.translator.text("control.waiting")),
+                        RichText::new(self.translator.text("control.title"))
+                            .font(ui_kit::semibold_font(16.0))
+                            .color(colors.text),
                     );
+                    ui_kit::pill(
+                        ui,
+                        colors,
+                        header_tone,
+                        Some(pill_icon),
+                        &status_label,
+                        12.0,
+                    );
+                });
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui_kit::ghost_button(
+                        ui,
+                        colors,
+                        "control-close-x",
+                        Some(icons::X),
+                        None,
+                        None,
+                        28.0,
+                    )
+                    .clicked()
+                    {
+                        self.control_ui.open = false;
+                        self.control_ui.confirm_default = false;
+                        self.control_ui.confirm_local = false;
+                    }
+                });
+            });
+            ui.add_space(12.0);
+            egui::ScrollArea::vertical()
+                .id_salt("control-permissions-scroll")
+                .max_height(210.0)
+                .show(ui, |ui| {
                     let enabled = self.current_control_state().is_some_and(|state| {
                         !matches!(
                             state.mode,
@@ -2530,74 +3209,207 @@ impl RemoteOpsAgentApp {
                                 | ControllerControlMode::ExternalApproval
                         )
                     }) && self.control_ui.pending.is_none();
+                    let step_selected = matches!(
+                        current_mode,
+                        Some(ControllerControlMode::StepByStep | ControllerControlMode::Expired)
+                    );
+                    let full_selected = current_mode == Some(ControllerControlMode::FullAccess);
                     ui.add_enabled_ui(enabled, |ui| {
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button(self.translator.text("status.step_by_step"))
+                        let card_width = ((ui.available_width() - 8.0) * 0.5).max(120.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.allocate_ui(Vec2::new(card_width, 46.0), |ui| {
+                                if ui_kit::radio_card(
+                                    ui,
+                                    colors,
+                                    "control-card-step",
+                                    step_selected,
+                                    Tone::Accent,
+                                    icons::LIST_CHECKS,
+                                    &self.translator.text("status.step_by_step"),
+                                )
                                 .clicked()
-                            {
-                                self.request_local_control(ControllerControlMode::StepByStep);
-                            }
-                            if ui.button(self.translator.text("control.full")).clicked() {
-                                self.control_ui.confirm_local = true;
-                                self.control_ui.confirm_default = false;
-                            }
+                                {
+                                    self.request_local_control(ControllerControlMode::StepByStep);
+                                }
+                            });
+                            ui.allocate_ui(Vec2::new(card_width, 46.0), |ui| {
+                                if ui_kit::radio_card(
+                                    ui,
+                                    colors,
+                                    "control-card-full",
+                                    full_selected,
+                                    Tone::Warning,
+                                    icons::LIGHTNING,
+                                    &self.translator.text("control.full"),
+                                )
+                                .clicked()
+                                {
+                                    self.control_ui.confirm_local = true;
+                                    self.control_ui.confirm_default = false;
+                                }
+                            });
                         });
                     });
                     if self.control_ui.confirm_local {
-                        ui.label(self.translator.text("control.confirm_local"));
-                        ui.horizontal(|ui| {
-                            if ui.button(self.translator.text("control.confirm")).clicked() {
-                                self.control_ui.confirm_local = false;
-                                self.request_local_control(ControllerControlMode::FullAccess);
-                            }
-                            if ui.button(self.translator.text("control.cancel")).clicked() {
-                                self.control_ui.confirm_local = false;
-                            }
-                        });
-                    }
-                    ui.separator();
-                    ui.label(self.translator.text("control.default"));
-                    let full = self.permission_control.default_full_control();
-                    ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .selectable_label(!full, self.translator.text("status.step_by_step"))
-                            .clicked()
-                        {
-                            self.save_default_control(false);
+                        ui.add_space(10.0);
+                        let (confirmed, cancelled) = self.render_warning_confirm_banner(
+                            ui,
+                            colors,
+                            &self.translator.text("control.confirm_local"),
+                        );
+                        if confirmed {
+                            self.control_ui.confirm_local = false;
+                            self.request_local_control(ControllerControlMode::FullAccess);
+                        } else if cancelled {
+                            self.control_ui.confirm_local = false;
                         }
-                        if ui
-                            .selectable_label(full, self.translator.text("control.full"))
-                            .clicked()
-                            && !full
-                        {
+                    }
+                    ui.add_space(12.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new(self.translator.text("control.default"))
+                            .font(ui_kit::semibold_font(12.0))
+                            .color(colors.secondary),
+                    );
+                    ui.add_space(6.0);
+                    let full = self.permission_control.default_full_control();
+                    let mut selected_default = full;
+                    if let Some(next) = ui_kit::segmented(
+                        ui,
+                        colors,
+                        "control-default-segmented",
+                        &[
+                            (false, self.translator.text("status.step_by_step")),
+                            (true, self.translator.text("control.full")),
+                        ],
+                        &mut selected_default,
+                        13.0,
+                    ) {
+                        if !next {
+                            self.control_ui.confirm_default = false;
+                            self.save_default_control(false);
+                        } else if !full {
                             self.control_ui.confirm_default = true;
                             self.control_ui.confirm_local = false;
                         }
-                    });
-                    ui.label(self.translator.text("control.default_hint"));
+                    }
+                    ui.add_space(6.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(self.translator.text("control.default_hint"))
+                                .font(ui_kit::body_font(12.0))
+                                .color(colors.secondary),
+                        )
+                        .wrap(),
+                    );
                     if self.control_ui.confirm_default {
-                        ui.label(self.translator.text("control.confirm_default"));
-                        ui.horizontal(|ui| {
-                            if ui.button(self.translator.text("control.confirm")).clicked() {
-                                self.control_ui.confirm_default = false;
-                                self.save_default_control(true);
-                            }
-                            if ui.button(self.translator.text("control.cancel")).clicked() {
-                                self.control_ui.confirm_default = false;
-                            }
-                        });
+                        ui.add_space(10.0);
+                        let (confirmed, cancelled) = self.render_warning_confirm_banner(
+                            ui,
+                            colors,
+                            &self.translator.text("control.confirm_default"),
+                        );
+                        if confirmed {
+                            self.control_ui.confirm_default = false;
+                            self.save_default_control(true);
+                        } else if cancelled {
+                            self.control_ui.confirm_default = false;
+                        }
                     }
                     if let Some(error) = &self.control_ui.error {
-                        ui.colored_label(Palette::current(ctx).danger, error);
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(error)
+                                .font(ui_kit::body_font(12.0))
+                                .color(colors.danger_text),
+                        );
                     }
                 });
-            if ui.button(self.translator.text("control.close")).clicked() {
-                self.control_ui.open = false;
-                self.control_ui.confirm_default = false;
-                self.control_ui.confirm_local = false;
-            }
+            ui.add_space(12.0);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui_kit::outline_button(
+                    ui,
+                    colors,
+                    None,
+                    &self.translator.text("control.close"),
+                    Vec2::new(76.0, 32.0),
+                )
+                .clicked()
+                {
+                    self.control_ui.open = false;
+                    self.control_ui.confirm_default = false;
+                    self.control_ui.confirm_local = false;
+                }
+            });
         });
+        if response.should_close() {
+            self.control_ui.open = false;
+            self.control_ui.confirm_default = false;
+            self.control_ui.confirm_local = false;
+        }
+    }
+
+    /// 渲染完全控制二次确认的内联琥珀警示条，返回 `(确认, 取消)`。
+    fn render_warning_confirm_banner(
+        &self,
+        ui: &mut egui::Ui,
+        colors: Palette,
+        message: &str,
+    ) -> (bool, bool) {
+        let mut confirmed = false;
+        let mut cancelled = false;
+        Frame::new()
+            .fill(colors.warning_soft)
+            .stroke(Stroke::new(1.0, colors.warning))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 7.0;
+                    ui.label(
+                        RichText::new(icons::WARNING)
+                            .font(ui_kit::body_font(15.0))
+                            .color(colors.warning_text),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(message)
+                                .font(ui_kit::body_font(12.0))
+                                .color(colors.text),
+                        )
+                        .wrap(),
+                    );
+                });
+                ui.add_space(8.0);
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    if ui_kit::warning_button(
+                        ui,
+                        colors,
+                        &self.translator.text("control.confirm"),
+                        Vec2::new(72.0, 30.0),
+                    )
+                    .clicked()
+                    {
+                        confirmed = true;
+                    }
+                    if ui_kit::outline_button(
+                        ui,
+                        colors,
+                        None,
+                        &self.translator.text("control.cancel"),
+                        Vec2::new(72.0, 30.0),
+                    )
+                    .clicked()
+                    {
+                        cancelled = true;
+                    }
+                });
+            });
+        (confirmed, cancelled)
     }
 
     /// 渲染停止确认框。
@@ -2607,114 +3419,91 @@ impl RemoteOpsAgentApp {
         if !self.show_stop_confirmation {
             return;
         }
-        let modal = egui::Modal::new(egui::Id::new("agent-stop-confirmation"))
-            .backdrop_color(Color32::from_black_alpha(120))
-            .frame(
-                Frame::new()
-                    .fill(colors.surface)
-                    .stroke(Stroke::new(1.0, colors.border))
-                    .corner_radius(14.0)
-                    .inner_margin(Margin::symmetric(20, 18))
-                    .shadow(egui::Shadow {
-                        offset: [0, 8],
-                        blur: 24,
-                        spread: 2,
-                        color: Color32::from_black_alpha(55),
-                    }),
-            );
+        let modal = ui_kit::modal("agent-stop-confirmation", colors);
         let response = modal.show(ctx, |ui| {
-            let (title_key, subtitle_key, message_key, confirm_key, cancel_key) =
-                if self.active_connections > 0 {
-                    (
-                        "agent.stop.title",
-                        "agent.stop.subtitle",
-                        "agent.stop.message",
-                        "agent.stop.confirm",
-                        "agent.stop.cancel",
-                    )
-                } else {
-                    (
-                        "agent.exit.title",
-                        "agent.exit.subtitle",
-                        "agent.exit.message",
-                        "agent.exit.confirm",
-                        "agent.exit.cancel",
-                    )
-                };
-            ui.set_min_width(390.0);
-            ui.set_max_width(420.0);
+            let active = self.active_connections > 0;
+            let (title_key, subtitle_key, message_key, confirm_key, cancel_key) = if active {
+                (
+                    "agent.stop.title",
+                    "agent.stop.subtitle",
+                    "agent.stop.message",
+                    "agent.stop.confirm",
+                    "agent.stop.cancel",
+                )
+            } else {
+                (
+                    "agent.exit.title",
+                    "agent.exit.subtitle",
+                    "agent.exit.message",
+                    "agent.exit.confirm",
+                    "agent.exit.cancel",
+                )
+            };
+            ui.set_min_width(396.0);
+            ui.set_max_width(416.0);
             ui.horizontal(|ui| {
-                ui.add_sized(
-                    [46.0, 46.0],
-                    egui::Label::new(
-                        RichText::new(icons::WARNING)
-                            .size(32.0)
-                            .color(colors.danger),
-                    ),
+                ui.spacing_mut().item_spacing.x = 12.0;
+                ui_kit::icon_tile(
+                    ui,
+                    colors,
+                    if active { Tone::Danger } else { Tone::Warning },
+                    icons::WARNING,
+                    38.0,
+                    20.0,
                 );
-                ui.add_space(12.0);
                 ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 2.0;
                     ui.label(
                         RichText::new(self.translator.text(title_key))
-                            .size(20.0)
-                            .strong()
+                            .font(ui_kit::semibold_font(17.0))
                             .color(colors.text),
                     );
-                    ui.add_space(3.0);
                     ui.label(
                         RichText::new(self.translator.text(subtitle_key))
-                            .size(13.0)
+                            .font(ui_kit::body_font(12.0))
                             .color(colors.secondary),
                     );
                 });
             });
             ui.add_space(14.0);
             Frame::new()
-                .fill(colors.surface)
+                .fill(colors.surface_inset)
                 .stroke(Stroke::new(1.0, colors.border))
-                .corner_radius(10.0)
+                .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(14, 12))
                 .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
                     ui.add(
                         egui::Label::new(
                             RichText::new(self.translator.text(message_key))
-                                .size(14.0)
+                                .font(ui_kit::body_font(13.0))
                                 .color(colors.text),
                         )
                         .wrap(),
                     );
                 });
-            ui.add_space(18.0);
+            ui.add_space(16.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(self.translator.text(confirm_key))
-                                .color(Color32::WHITE)
-                                .strong(),
-                        )
-                        .fill(Color32::from_rgb(195, 32, 55))
-                        .corner_radius(8.0)
-                        .min_size(Vec2::new(148.0, 40.0)),
-                    )
-                    .clicked()
+                ui.spacing_mut().item_spacing.x = 8.0;
+                if ui_kit::danger_button(
+                    ui,
+                    colors,
+                    None,
+                    &self.translator.text(confirm_key),
+                    Vec2::new(112.0, 36.0),
+                )
+                .clicked()
                 {
                     self.stop_and_close(ctx);
                 }
-                ui.add_space(8.0);
-                if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new(self.translator.text(cancel_key))
-                                .color(colors.text)
-                                .strong(),
-                        )
-                        .fill(colors.surface)
-                        .stroke(Stroke::new(1.0, colors.border))
-                        .corner_radius(8.0)
-                        .min_size(Vec2::new(172.0, 40.0)),
-                    )
-                    .clicked()
+                if ui_kit::outline_button(
+                    ui,
+                    colors,
+                    None,
+                    &self.translator.text(cancel_key),
+                    Vec2::new(112.0, 36.0),
+                )
+                .clicked()
                 {
                     self.show_stop_confirmation = false;
                 }
@@ -2826,6 +3615,7 @@ impl eframe::App for RemoteOpsAgentApp {
     #[allow(clippy::too_many_lines)]
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        self.sync_window_caption_color(&ctx);
         let is_setup = self.setup.is_some();
         let (required_size, background) = if is_setup {
             (SETUP_WINDOW_SIZE, Palette::current(&ctx).background)
@@ -3242,88 +4032,145 @@ fn spawn_demo(
     }
 }
 
-/// 配置中文和 Phosphor 图标字体。
+/// 尝试按候选列表加载首个存在的系统字体文件。
+fn load_first_font(fonts: &mut FontDefinitions, name: &str, candidates: &[&str]) -> bool {
+    for candidate in candidates {
+        if let Ok(bytes) = std::fs::read(candidate) {
+            fonts
+                .font_data
+                .insert(name.to_owned(), egui::FontData::from_owned(bytes).into());
+            return true;
+        }
+    }
+    false
+}
+
+/// 配置中文、Semibold、等宽控制码和 Phosphor 图标字体；系统字体缺失时优雅回落。
 fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
-    for candidate in [
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\msyh.ttf",
-        r"C:\Windows\Fonts\simhei.ttf",
-        "/System/Library/Fonts/PingFang.ttc",
-        "/System/Library/Fonts/STHeiti Light.ttc",
-    ] {
-        if let Ok(bytes) = std::fs::read(candidate) {
-            fonts.font_data.insert(
-                "remoteops_zh".to_owned(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "remoteops_zh".to_owned());
-            fonts
-                .families
-                .entry(FontFamily::Monospace)
-                .or_default()
-                .insert(0, "remoteops_zh".to_owned());
-            break;
-        }
+    if load_first_font(
+        &mut fonts,
+        "remoteops_zh",
+        &[
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\msyh.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+        ],
+    ) {
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "remoteops_zh".to_owned());
+        fonts
+            .families
+            .entry(FontFamily::Monospace)
+            .or_default()
+            .insert(0, "remoteops_zh".to_owned());
     }
-    for candidate in [
-        r"C:\Windows\Fonts\segoeui.ttf",
-        "/System/Library/Fonts/Supplemental/Arial.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(candidate) {
-            fonts.font_data.insert(
-                "remoteops_body".into(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            fonts
-                .families
-                .entry(FontFamily::Proportional)
-                .or_default()
-                .insert(0, "remoteops_body".into());
-            break;
-        }
+    if load_first_font(
+        &mut fonts,
+        "remoteops_body",
+        &[
+            r"C:\Windows\Fonts\segoeui.ttf",
+            "/System/Library/Fonts/Supplemental/Arial.ttf",
+        ],
+    ) {
+        fonts
+            .families
+            .entry(FontFamily::Proportional)
+            .or_default()
+            .insert(0, "remoteops_body".to_owned());
     }
-    // 数字与状态标题使用真正的粗体；egui 的 strong() 只增强颜色。
-    let mut display_fonts = fonts
+    // 先注册图标字体，使后续派生的 display / semibold / code 字族也能直接渲染 Phosphor 图标。
+    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
+    register_derived_font_families(&mut fonts);
+    ctx.set_fonts(fonts);
+}
+
+/// 在基础正文字族与图标字族就绪后，注册粗体、半粗体与等宽控制码三个派生字族。
+fn register_derived_font_families(fonts: &mut FontDefinitions) {
+    let proportional_base = fonts
         .families
         .get(&FontFamily::Proportional)
         .cloned()
         .unwrap_or_default();
-    for candidate in [
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
-    ] {
-        if let Ok(bytes) = std::fs::read(candidate) {
-            fonts.font_data.insert(
-                "remoteops_display".into(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            display_fonts.insert(0, "remoteops_display".into());
-            break;
-        }
+    let mut display_fonts = proportional_base.clone();
+    let mut semibold_fonts = proportional_base;
+
+    let has_zh_bold = load_first_font(
+        fonts,
+        "remoteops_zh_bold",
+        &[
+            r"C:\Windows\Fonts\msyhbd.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+        ],
+    );
+    // 粗体与半粗体独立注册：egui 的 strong() 只增强颜色，不切换字重。
+    if load_first_font(
+        fonts,
+        "remoteops_display",
+        &[
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ],
+    ) {
+        display_fonts.insert(0, "remoteops_display".to_owned());
     }
-    for candidate in [
-        r"C:\Windows\Fonts\msyhbd.ttc",
-        "/System/Library/Fonts/STHeiti Medium.ttc",
-    ] {
-        if let Ok(bytes) = std::fs::read(candidate) {
-            fonts.font_data.insert(
-                "remoteops_zh_bold".into(),
-                egui::FontData::from_owned(bytes).into(),
-            );
-            display_fonts.insert(1.min(display_fonts.len()), "remoteops_zh_bold".into());
-            break;
-        }
+    if has_zh_bold {
+        display_fonts.insert(1.min(display_fonts.len()), "remoteops_zh_bold".to_owned());
     }
+
+    let has_semibold = load_first_font(
+        fonts,
+        "remoteops_semibold",
+        &[
+            r"C:\Windows\Fonts\seguisb.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+        ],
+    );
+    if has_semibold {
+        semibold_fonts.insert(0, "remoteops_semibold".to_owned());
+    }
+    if has_zh_bold {
+        let insert_at = usize::from(has_semibold).min(semibold_fonts.len());
+        semibold_fonts.insert(insert_at, "remoteops_zh_bold".to_owned());
+    }
+
+    // 等宽粗体优先用于控制码与计数标签，便于口头核对 I/l/1 与 O/0。
+    let mut code_fonts = fonts
+        .families
+        .get(&FontFamily::Monospace)
+        .cloned()
+        .unwrap_or_default();
+    if load_first_font(
+        fonts,
+        "remoteops_code",
+        &[
+            r"C:\Windows\Fonts\consolab.ttf",
+            r"C:\Windows\Fonts\consola.ttf",
+            "/System/Library/Fonts/Menlo.ttc",
+            "/System/Library/Fonts/Supplemental/Courier New Bold.ttf",
+        ],
+    ) {
+        code_fonts.insert(0, "remoteops_code".to_owned());
+    }
+    if !code_fonts.iter().any(|name| name == "phosphor") {
+        code_fonts.push("phosphor".to_owned());
+    }
+
     fonts
         .families
         .insert(FontFamily::Name("display".into()), display_fonts);
-    egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
-    ctx.set_fonts(fonts);
+    fonts
+        .families
+        .insert(FontFamily::Name("semibold".into()), semibold_fonts);
+    fonts
+        .families
+        .insert(FontFamily::Name("code".into()), code_fonts);
 }
 
 /// 应用简洁、清晰的 Windows 工具型界面样式。
@@ -4189,18 +5036,127 @@ mod tests {
         );
     }
 
-    #[test]
-    fn pairing_code_row_has_bounded_height_in_running_window() {
-        assert_eq!(
-            pairing_code_row_size(321.0),
-            Vec2::new(321.0, PAIRING_CODE_ROW_HEIGHT)
+    fn collect_rendered_shapes<'a>(
+        shape: &'a egui::Shape,
+        texts: &mut Vec<&'a egui::epaint::TextShape>,
+        rects: &mut Vec<&'a egui::epaint::RectShape>,
+    ) {
+        match shape {
+            egui::Shape::Text(text) => texts.push(text),
+            egui::Shape::Rect(rect) => rects.push(rect),
+            egui::Shape::Vec(children) => {
+                for child in children {
+                    collect_rendered_shapes(child, texts, rects);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn assert_pairing_code_copy_case(language: Language, controlled: bool, expired: bool) {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        install_style(&ctx);
+        let mut app = test_app();
+        app.translator = Translator::new(language);
+        app.status = if controlled {
+            UiStatus::Controlled
+        } else {
+            UiStatus::Waiting
+        };
+        app.active_connections = usize::from(controlled);
+        app.pairing_code = Some("482-915-307".into());
+        app.pairing_code_expires_at = Some(if expired {
+            Utc::now() - chrono::Duration::seconds(10)
+        } else {
+            Utc::now() + chrono::Duration::minutes(5)
+        });
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, RUNNING_WINDOW_SIZE);
+        let initial = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ui| {
+                let content = app.render_main(ui);
+                assert!(viewport.contains_rect(content));
+            },
         );
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for clipped in &initial.shapes {
+            collect_rendered_shapes(&clipped.shape, &mut texts, &mut rects);
+        }
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.galley.job.text == "482-915-307"),
+            "应实际渲染分组控制码 ({language:?} controlled={controlled} expired={expired})"
+        );
+        if expired {
+            let expired_label = app.translator.text("agent.pairing_code.expired");
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.galley.job.text.contains(&expired_label)),
+                "过期后应实际渲染过期提示 ({language:?} controlled={controlled})"
+            );
+        }
+        let copy_target = if controlled {
+            icons::COPY.to_owned()
+        } else {
+            app.translator.text("agent.action.copy")
+        };
+        let copy_text = texts
+            .iter()
+            .find(|text| text.galley.job.text.contains(&copy_target))
+            .expect("应实际渲染复制控制码按钮");
+        let copy_rect = egui::Rect::from_min_size(copy_text.pos, copy_text.galley.size());
+        assert!(viewport.contains_rect(copy_rect));
+        let click_pos = copy_rect.center();
+        let mut copied_command = None;
+        for pressed in [true, false] {
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    events: vec![
+                        egui::Event::PointerMoved(click_pos),
+                        egui::Event::PointerButton {
+                            pos: click_pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+            for command in output.platform_output.commands {
+                if let egui::OutputCommand::CopyText(text) = command {
+                    copied_command = Some(text);
+                }
+            }
+        }
+        if expired {
+            assert!(app.copied_until.is_none() && copied_command.is_none());
+        } else {
+            assert!(app.copied_until.is_some());
+            assert_eq!(copied_command.as_deref(), Some("482-915-307"));
+        }
     }
 
     #[test]
-    fn pairing_code_content_uses_explicit_centering_padding() {
-        assert!((pairing_code_left_padding(440.0, 164.0, 8.0) - 112.0).abs() < f32::EPSILON);
-        assert!(pairing_code_left_padding(180.0, 164.0, 8.0).abs() < f32::EPSILON);
+    fn pairing_code_copy_works_when_active_and_disables_when_expired() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            for controlled in [false, true] {
+                for expired in [false, true] {
+                    assert_pairing_code_copy_case(language, controlled, expired);
+                }
+            }
+        }
     }
 
     #[test]
@@ -4363,23 +5319,6 @@ mod tests {
         assert!(LogFilter::Running.matches(AgentLogLevel::Running));
         assert!(!LogFilter::Running.matches(AgentLogLevel::Success));
         assert!(LogFilter::Error.matches(AgentLogLevel::Error));
-    }
-
-    #[test]
-    fn copy_button_visuals_are_stable_across_pointer_states() {
-        let mut style = egui::Style {
-            animation_time: 0.18,
-            ..Default::default()
-        };
-        style.visuals.widgets.hovered.bg_fill = Color32::BLACK;
-        style.visuals.widgets.active.bg_fill = Color32::WHITE;
-        let inactive = style.visuals.widgets.inactive;
-
-        stabilize_copy_button_style(&mut style);
-
-        assert!(style.animation_time.abs() < f32::EPSILON);
-        assert_eq!(style.visuals.widgets.hovered, inactive);
-        assert_eq!(style.visuals.widgets.active, inactive);
     }
 
     #[test]
@@ -4905,6 +5844,9 @@ mod tests {
             copied_until: None,
             layout_is_setup: None,
             window_centering: WindowCenteringState::default(),
+            native_hwnd: None,
+            applied_titlebar_dark: None,
+            titlebar_sync_failures: (None, 0),
         }
     }
 
@@ -5374,18 +6316,31 @@ mod tests {
             app.translator = Translator::new(language);
             app.show_advanced_settings = true;
             let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, RUNNING_WINDOW_SIZE);
-            let output = ctx.run_ui(
-                egui::RawInput {
-                    screen_rect: Some(viewport),
-                    ..Default::default()
-                },
-                |ui| {
-                    app.render_main(ui);
-                    app.render_advanced_settings(&ctx);
-                },
-            );
+            let mut last_output = None;
+            for _ in 0..2 {
+                last_output = Some(ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        app.render_main(ui);
+                        app.render_advanced_settings(&ctx);
+                    },
+                ));
+            }
+            let output = last_output.expect("connection details should render");
+            let title = app.translator.text("agent.action.advanced_settings");
+            let mut found_title = false;
+            let mut found_relay = false;
             for shape in &output.shapes {
                 if let egui::Shape::Text(text) = &shape.shape {
+                    if text.galley.job.text == title {
+                        found_title = true;
+                    }
+                    if text.galley.job.text.contains(&app.relay) {
+                        found_relay = true;
+                    }
                     assert!(
                         viewport
                             .contains_rect(egui::Rect::from_min_size(text.pos, text.galley.size())),
@@ -5394,6 +6349,8 @@ mod tests {
                     );
                 }
             }
+            assert!(found_title, "连接详情弹窗标题未渲染 ({language:?})");
+            assert!(found_relay, "连接详情中继地址未渲染 ({language:?})");
         }
     }
 
@@ -5610,8 +6567,9 @@ mod tests {
                     app.control_ui.confirm_default = default_confirmation;
                     app.control_ui.confirm_local = !default_confirmation;
                     let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, RUNNING_WINDOW_SIZE);
+                    let mut last_output = None;
                     for _ in 0..2 {
-                        let output = ctx.run_ui(
+                        last_output = Some(ctx.run_ui(
                             egui::RawInput {
                                 screen_rect: Some(viewport),
                                 ..Default::default()
@@ -5620,21 +6578,54 @@ mod tests {
                                 app.render_main(ui);
                                 app.render_control_permissions(&ctx);
                             },
-                        );
-                        let close = app.translator.text("control.close");
-                        for shape in &output.shapes {
-                            if let egui::Shape::Text(text) = &shape.shape
-                                && text.galley.job.text == close
-                            {
-                                assert!(
-                                    viewport.contains_rect(egui::Rect::from_min_size(
-                                        text.pos,
-                                        text.galley.size()
-                                    )),
-                                    "close button clipped: {language:?} {appearance:?}"
-                                );
+                        ));
+                    }
+                    let output = last_output.expect("control permissions modal should render");
+                    let close = app.translator.text("control.close");
+                    let confirm = app.translator.text("control.confirm");
+                    let cancel = app.translator.text("control.cancel");
+                    let mut close_rect = None;
+                    let mut confirm_rect = None;
+                    let mut cancel_rect = None;
+                    for shape in &output.shapes {
+                        if let egui::Shape::Text(text) = &shape.shape {
+                            let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                            if text.galley.job.text == close {
+                                close_rect = Some(rect);
+                            } else if text.galley.job.text == confirm {
+                                confirm_rect = Some(rect);
+                            } else if text.galley.job.text == cancel {
+                                cancel_rect = Some(rect);
                             }
                         }
+                    }
+                    let close_rect = close_rect.expect("控制权限弹窗应实际渲染关闭按钮");
+                    assert!(
+                        viewport.contains_rect(close_rect),
+                        "close button clipped: {language:?} {appearance:?} {close_rect:?}"
+                    );
+                    if !default_confirmation {
+                        // 当前会话完全控制确认条位于滚动区顶部，直接可见且按钮不得重叠或裁切。
+                        let confirm_rect =
+                            confirm_rect.expect("当前会话二次确认条应实际渲染确认按钮");
+                        let cancel_rect =
+                            cancel_rect.expect("当前会话二次确认条应实际渲染取消按钮");
+                        assert!(
+                            viewport.contains_rect(confirm_rect),
+                            "confirm button clipped: {language:?} {appearance:?} {confirm_rect:?}"
+                        );
+                        assert!(
+                            viewport.contains_rect(cancel_rect),
+                            "cancel button clipped: {language:?} {appearance:?} {cancel_rect:?}"
+                        );
+                        assert!(
+                            cancel_rect.right() < confirm_rect.left(),
+                            "confirm/cancel overlapped: {cancel_rect:?} vs {confirm_rect:?}"
+                        );
+                        assert!(
+                            confirm_rect.bottom() < close_rect.top(),
+                            "confirm banner overlapped close button: {confirm_rect:?} vs {close_rect:?}"
+                        );
                     }
                 }
             }
@@ -5912,6 +6903,797 @@ mod tests {
                     "buttons overlapped: {cancel_rect:?} vs {confirm_rect:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn standby_quiet_console_fits_without_code_copy_overlap_or_duplicate_heading() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            for appearance in [Appearance::Light, Appearance::Dark] {
+                for pixels_per_point in [1.0, 1.25, 1.5] {
+                    let ctx = egui::Context::default();
+                    configure_fonts(&ctx);
+                    install_style(&ctx);
+                    appearance.apply(&ctx);
+                    let mut app = test_app();
+                    app.translator = Translator::new(language);
+                    app.status = UiStatus::Waiting;
+                    app.active_connections = 0;
+                    app.pairing_code = Some("482-915-307".into());
+                    app.pairing_code_expires_at = Some(Utc::now() + chrono::Duration::minutes(9));
+                    app.log_unread = 3;
+                    let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, RUNNING_WINDOW_SIZE);
+                    let mut input = egui::RawInput {
+                        screen_rect: Some(viewport),
+                        ..Default::default()
+                    };
+                    input
+                        .viewports
+                        .get_mut(&egui::ViewportId::ROOT)
+                        .unwrap()
+                        .native_pixels_per_point = Some(pixels_per_point);
+                    let output = ctx.run_ui(input, |ui| {
+                        let content = app.render_main(ui);
+                        assert!(
+                            viewport.contains_rect(content),
+                            "{language:?} {appearance:?} {pixels_per_point}: {content:?}"
+                        );
+                    });
+                    let texts: Vec<_> = output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) => Some(text),
+                            _ => None,
+                        })
+                        .collect();
+                    let waiting = app.translator.text("agent.engineer.waiting");
+                    let waiting_count = texts
+                        .iter()
+                        .filter(|text| text.galley.job.text == waiting)
+                        .count();
+                    assert_eq!(waiting_count, 1, "待机标题不应在状态区重复出现");
+                    let code_text = texts
+                        .iter()
+                        .find(|text| text.galley.job.text == "482-915-307")
+                        .expect("待机应渲染分组控制码");
+                    let copy_label = app.translator.text("agent.action.copy");
+                    let copy_text = texts
+                        .iter()
+                        .find(|text| text.galley.job.text.contains(&copy_label))
+                        .expect("待机应渲染复制控制码按钮");
+                    let code_rect =
+                        egui::Rect::from_min_size(code_text.pos, code_text.galley.size());
+                    let copy_rect =
+                        egui::Rect::from_min_size(copy_text.pos, copy_text.galley.size());
+                    assert!(viewport.contains_rect(code_rect));
+                    assert!(viewport.contains_rect(copy_rect));
+                    assert!(
+                        code_rect.right() < copy_rect.left(),
+                        "控制码与复制按钮重叠 ({language:?} {pixels_per_point}): {code_rect:?} vs {copy_rect:?}"
+                    );
+                    assert!(
+                        texts.iter().any(|text| text.galley.job.text == "3"),
+                        "底栏日志按钮应展示未读数字徽章"
+                    );
+                }
+            }
+        }
+    }
+
+    fn assert_header_pills_case(
+        language: Language,
+        appearance: Appearance,
+        pixels_per_point: f32,
+        kinds: &[ControllerKind],
+    ) {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        install_style(&ctx);
+        appearance.apply(&ctx);
+        let mut app = test_app();
+        app.translator = Translator::new(language);
+        app.status = UiStatus::Controlled;
+        app.pairing_code = Some("482-915-307".into());
+        app.controller_bindings = kinds
+            .iter()
+            .map(|&kind| {
+                let mut binding = demo_controller_binding();
+                binding.controller_kind = kind;
+                if kind == ControllerKind::Human {
+                    binding.control_state = None;
+                    binding.controller_control_mode = None;
+                }
+                binding
+            })
+            .collect();
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, RUNNING_WINDOW_SIZE);
+        let mut input = egui::RawInput {
+            screen_rect: Some(viewport),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(pixels_per_point);
+        let output = ctx.run_ui(input, |ui| {
+            assert!(viewport.contains_rect(app.render_main(ui)));
+        });
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            collect_rendered_shapes(&clipped.shape, &mut texts, &mut rects);
+        }
+        let find_rect = |needle: &str| {
+            texts
+                .iter()
+                .find(|text| text.galley.job.text == needle)
+                .map(|text| egui::Rect::from_min_size(text.pos, text.galley.size()))
+        };
+        let heading_rect = find_rect(&app.connection_heading()).expect("页眉应渲染标题");
+        let gear_rect = find_rect(icons::GEAR).expect("页眉应渲染设置齿轮");
+        let ai_rect = find_rect(&app.translator.text("agent.controller.ai"));
+        let human_rect = find_rect(&app.translator.text("agent.controller.human"));
+
+        assert!(viewport.contains_rect(heading_rect) && viewport.contains_rect(gear_rect));
+        assert_eq!(ai_rect.is_some(), kinds.contains(&ControllerKind::Ai));
+        assert_eq!(human_rect.is_some(), kinds.contains(&ControllerKind::Human));
+        for pill_rect in [ai_rect, human_rect].into_iter().flatten() {
+            assert!(viewport.contains_rect(pill_rect));
+            assert!(heading_rect.right() < pill_rect.left());
+            assert!(pill_rect.right() < gear_rect.left());
+        }
+        if let (Some(ai_rect), Some(human_rect)) = (ai_rect, human_rect) {
+            assert!(ai_rect.right() < human_rect.left());
+        }
+    }
+
+    #[test]
+    fn header_controller_kind_pill_distinguishes_ai_human_and_hybrid_bindings() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            for appearance in [Appearance::Light, Appearance::Dark] {
+                for pixels_per_point in [1.0, 1.25, 1.5] {
+                    for kinds in [
+                        &[ControllerKind::Ai][..],
+                        &[ControllerKind::Human][..],
+                        &[ControllerKind::Ai, ControllerKind::Human][..],
+                    ] {
+                        assert_header_pills_case(language, appearance, pixels_per_point, kinds);
+                    }
+                }
+            }
+        }
+    }
+
+    fn enclosing_fill_rect(
+        rects: &[&egui::epaint::RectShape],
+        fill: Color32,
+        inner: egui::Rect,
+    ) -> Option<egui::Rect> {
+        rects
+            .iter()
+            .filter(|rect| rect.fill == fill && rect.rect.contains_rect(inner))
+            .map(|rect| rect.rect)
+            .min_by(|a, b| a.area().total_cmp(&b.area()))
+    }
+
+    fn build_compact_activity_app(language: Language) -> RemoteOpsAgentApp {
+        let mut app = test_app();
+        app.options.layout = GuiLayout::Compact;
+        app.options.activity = true;
+        app.translator = Translator::new(language);
+        app.status = UiStatus::Controlled;
+        app.pairing_code = Some("482-915-307".into());
+        app.pairing_code_expires_at = Some(Utc::now() + chrono::Duration::minutes(9));
+        app.controller_bindings = vec![demo_controller_binding()];
+        app.apply_event(AgentEvent::ControllerCountChanged {
+            active_connections: 1,
+        });
+        app.apply_event(AgentEvent::OperationStateChanged {
+            request_id: RequestId::new(),
+            state: AgentOperationState::Running,
+        });
+        for index in 0..4 {
+            app.apply_event(AgentEvent::OperationLog(AgentOperationLog {
+                repetition: None,
+                request_id: None,
+                occurred_at: Utc::now(),
+                level: AgentLogLevel::Info,
+                message: format!("compact activity row {index} - running diagnostic"),
+            }));
+        }
+        app
+    }
+
+    fn assert_compact_activity_case(
+        language: Language,
+        appearance: Appearance,
+        pixels_per_point: f32,
+    ) {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        install_style(&ctx);
+        appearance.apply(&ctx);
+        let mut app = build_compact_activity_app(language);
+        assert_eq!(app.running_size(), RUNNING_WINDOW_SIZE);
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, app.running_size());
+        let mut input = egui::RawInput {
+            screen_rect: Some(viewport),
+            ..Default::default()
+        };
+        input
+            .viewports
+            .get_mut(&egui::ViewportId::ROOT)
+            .unwrap()
+            .native_pixels_per_point = Some(pixels_per_point);
+        let palette = Palette::for_theme(ctx.theme());
+        let output = ctx.run_ui(input, |ui| {
+            assert!(viewport.contains_rect(app.render_main(ui)));
+        });
+        let mut texts = Vec::new();
+        let mut rects = Vec::new();
+        for clipped in &output.shapes {
+            collect_rendered_shapes(&clipped.shape, &mut texts, &mut rects);
+        }
+        let find_exact = |needle: &str| {
+            texts
+                .iter()
+                .find(|text| text.galley.job.text == needle)
+                .map(|text| egui::Rect::from_min_size(text.pos, text.galley.size()))
+        };
+        let mode_rect =
+            find_exact(&app.controller_control_mode_label().unwrap()).expect("应渲染权限卡片文案");
+        let perm_card =
+            enclosing_fill_rect(&rects, palette.surface, mode_rect).expect("应找到权限卡片外框");
+        let activity_title = if language == Language::ZhCn {
+            "执行中"
+        } else {
+            "Executing"
+        };
+        let activity_rect = find_exact(activity_title).expect("应渲染活动卡片标题");
+        let activity_card = enclosing_fill_rect(&rects, palette.surface, activity_rect)
+            .expect("应找到活动卡片外框");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text.galley.job.text.contains("compact activity row"))
+        );
+        let code_rect = find_exact("482-915-307").expect("应渲染底部控制码横条");
+        let strip_rect = enclosing_fill_rect(&rects, palette.surface_inset, code_rect)
+            .expect("应找到控制码横条外框");
+        let copy_rect = find_exact(icons::COPY).expect("控制码横条应渲染复制按钮");
+        let details_rect =
+            find_exact(&app.translator.text("agent.action.advanced_settings")).expect("连接详情");
+        let logs_rect = find_exact(&app.translator.text("agent.log.entry")).expect("实时日志");
+        let stop_label = app.translator.text("agent.action.stop_remote");
+        let stop_rect = texts
+            .iter()
+            .find(|text| text.galley.job.text.contains(&stop_label))
+            .map(|text| egui::Rect::from_min_size(text.pos, text.galley.size()))
+            .expect("停止协助");
+
+        let tray_top = RUNNING_WINDOW_SIZE.y - 60.0;
+        for rect in [
+            perm_card,
+            activity_card,
+            strip_rect,
+            code_rect,
+            copy_rect,
+            details_rect,
+            logs_rect,
+            stop_rect,
+        ] {
+            assert!(viewport.contains_rect(rect), "控件越界: {rect:?}");
+        }
+        assert!(perm_card.bottom() <= activity_card.top());
+        assert!(activity_card.bottom() <= strip_rect.top());
+        assert!(strip_rect.contains_rect(copy_rect) && code_rect.right() < copy_rect.left());
+        assert!(strip_rect.bottom() <= tray_top);
+        assert!(
+            details_rect.top() >= tray_top
+                && logs_rect.top() >= tray_top
+                && stop_rect.top() >= tray_top
+        );
+        assert!(details_rect.right() < logs_rect.left() && logs_rect.right() < stop_rect.left());
+    }
+
+    #[test]
+    fn compact_builtin_activity_with_full_rows_keeps_code_strip_and_tray_unoverlapped() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            for appearance in [Appearance::Light, Appearance::Dark] {
+                for pixels_per_point in [1.0, 1.25, 1.5] {
+                    assert_compact_activity_case(language, appearance, pixels_per_point);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn titlebar_sync_retries_until_success_caps_failures_and_skips_when_minimized() {
+        let ctx = egui::Context::default();
+        install_style(&ctx);
+        Appearance::Light.apply(&ctx);
+        let mut app = test_app();
+        app.native_hwnd = Some(42);
+        let mut calls = 0_u8;
+
+        // 首次失败时不写入缓存，下次可见帧可重试成功。
+        app.sync_window_caption_color_with(&ctx, |_, _, _, dark| {
+            calls += 1;
+            assert!(!dark);
+            false
+        });
+        assert_eq!(app.applied_titlebar_dark, None);
+        assert_eq!(calls, 1);
+
+        // 窗口最小化时跳过同步且不消耗重试次数。
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                viewports: std::iter::once((
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        minimized: Some(true),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        app.sync_window_caption_color_with(&ctx, |_, _, _, _| {
+            calls += 1;
+            true
+        });
+        assert_eq!(calls, 1);
+        assert_eq!(app.applied_titlebar_dark, None);
+
+        // 恢复可见后重试成功并写入缓存，后续相同主题不再重复调用。
+        let _ = ctx.run_ui(
+            egui::RawInput {
+                viewports: std::iter::once((
+                    egui::ViewportId::ROOT,
+                    egui::ViewportInfo {
+                        minimized: Some(false),
+                        ..Default::default()
+                    },
+                ))
+                .collect(),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        app.sync_window_caption_color_with(&ctx, |_, _, _, dark| {
+            calls += 1;
+            assert!(!dark);
+            true
+        });
+        assert_eq!(app.applied_titlebar_dark, Some(false));
+        assert_eq!(calls, 2);
+        app.sync_window_caption_color_with(&ctx, |_, _, _, _| {
+            calls += 1;
+            true
+        });
+        assert_eq!(calls, 2);
+
+        // 切换主题后若持续失败，最多尝试 MAX_TITLEBAR_SYNC_ATTEMPTS 次即停止。
+        Appearance::Dark.apply(&ctx);
+        let mut dark_calls = 0_u8;
+        for _ in 0..(MAX_TITLEBAR_SYNC_ATTEMPTS + 3) {
+            app.sync_window_caption_color_with(&ctx, |_, _, _, dark| {
+                assert!(dark);
+                dark_calls += 1;
+                false
+            });
+        }
+        assert_eq!(dark_calls, MAX_TITLEBAR_SYNC_ATTEMPTS);
+        assert_eq!(
+            app.applied_titlebar_dark, None,
+            "局部失败后不能继续信任旧主题缓存，必须置空以便切回时完整重刷"
+        );
+
+        // 切回浅色时因旧缓存已作废，应完整重刷一次并重置失败预算；再次切到深色时恢复重试并成功。
+        Appearance::Light.apply(&ctx);
+        let mut light_repaint_calls = 0_u8;
+        app.sync_window_caption_color_with(&ctx, |_, _, _, dark| {
+            assert!(!dark);
+            light_repaint_calls += 1;
+            true
+        });
+        assert_eq!(light_repaint_calls, 1, "局部失败后切回浅色必须完整重刷一次");
+        assert_eq!(app.applied_titlebar_dark, Some(false));
+        app.sync_window_caption_color_with(&ctx, |_, _, _, _| {
+            panic!("浅色重刷成功写入缓存后不应重复调用 DWM");
+        });
+        Appearance::Dark.apply(&ctx);
+        let mut retry_calls = 0_u8;
+        app.sync_window_caption_color_with(&ctx, |_, _, _, dark| {
+            assert!(dark);
+            retry_calls += 1;
+            true
+        });
+        assert_eq!(
+            retry_calls, 1,
+            "往返切回并重刷成功后再切深色应重新获得重试预算"
+        );
+        assert_eq!(app.applied_titlebar_dark, Some(true));
+    }
+
+    #[test]
+    fn minimized_window_skips_loading_dots_repaint_request() {
+        let ctx = egui::Context::default();
+        configure_fonts(&ctx);
+        install_style(&ctx);
+        let mut app = test_app();
+        app.status = UiStatus::Connecting;
+        app.active_connections = 0;
+        let mut delay = Duration::ZERO;
+        for frame in 0..4 {
+            let mut input = egui::RawInput {
+                time: Some(f64::from(frame)),
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    RUNNING_WINDOW_SIZE,
+                )),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .minimized = Some(true);
+            let output = ctx.run_ui(input, |ui| {
+                app.render_main(ui);
+            });
+            delay = output.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+        }
+        assert!(
+            delay > Duration::from_secs(1),
+            "最小化时加载三点动画不应继续请求 500ms 重绘：{delay:?}"
+        );
+    }
+
+    #[test]
+    fn log_page_segmented_filters_fit_fixed_window_in_both_languages() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            install_style(&ctx);
+            let mut app = test_app();
+            app.translator = Translator::new(language);
+            app.log_drawer_open = true;
+            app.operation_logs.push_back(AgentOperationLog {
+                repetition: None,
+                request_id: Some(RequestId::new()),
+                occurred_at: Utc::now(),
+                level: AgentLogLevel::Success,
+                message: "check ok".into(),
+            });
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, RUNNING_WINDOW_SIZE);
+            let output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| app.render_log_page(ui),
+            );
+            let expected_filters = [
+                app.translator.text("agent.log.filter_all"),
+                app.translator.text("agent.log.filter_running"),
+                app.translator.text("agent.log.filter_success"),
+                app.translator.text("agent.log.filter_error"),
+                app.translator.text("agent.log.filter_info"),
+            ];
+            let mut rendered_texts = Vec::new();
+            for shape in &output.shapes {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    assert!(
+                        viewport.contains_rect(rect),
+                        "日志页文字越界 ({language:?}): {} -> {rect:?}",
+                        text.galley.job.text
+                    );
+                    rendered_texts.push(text.galley.job.text.as_str());
+                }
+            }
+            for filter in &expected_filters {
+                assert!(
+                    rendered_texts.iter().any(|text| *text == filter),
+                    "日志页分段筛选未渲染 ({language:?}): {filter}"
+                );
+            }
+            assert!(
+                rendered_texts.iter().any(|text| text.contains("check ok")),
+                "日志页应实际渲染日志条目 ({language:?})"
+            );
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn preferences_popup_stays_compact_with_close_button_and_hides_resource_sources_for_fixed() {
+        fn find_popup_surface_rect(
+            shape: &egui::Shape,
+            fill: Color32,
+            stroke_color: Color32,
+            contains: egui::Rect,
+        ) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Rect(rect)
+                    if rect.fill == fill
+                        && rect.stroke.color == stroke_color
+                        && rect.rect.contains_rect(contains) =>
+                {
+                    Some(rect.rect)
+                }
+                egui::Shape::Vec(children) => children
+                    .iter()
+                    .rev()
+                    .find_map(|child| find_popup_surface_rect(child, fill, stroke_color, contains)),
+                _ => None,
+            }
+        }
+
+        let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, RUNNING_WINDOW_SIZE);
+        for (language, appearance) in [
+            (Language::ZhCn, Appearance::Dark),
+            (Language::EnUs, Appearance::Light),
+        ] {
+            let ctx = egui::Context::default();
+            configure_fonts(&ctx);
+            install_style(&ctx);
+            appearance.apply(&ctx);
+            let mut app = test_app();
+            app.translator = Translator::new(language);
+            app.appearance = appearance;
+            app.options.layout = GuiLayout::Compact;
+            app.profile.endpoint = EndpointPolicy::Fixed {
+                relay: "relay.example:7443".into(),
+                server_name: "relay.example".into(),
+            };
+
+            // 先渲染一帧定位右上角齿轮按钮位置。
+            let first = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(1.0),
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+            let gear_pos = first
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == icons::GEAR => {
+                        Some(egui::Rect::from_min_size(text.pos, text.galley.size()).center())
+                    }
+                    _ => None,
+                })
+                .expect("主界面页眉必须渲染齿轮按钮");
+
+            // 点击齿轮打开设置弹层。
+            let click_events = vec![
+                egui::Event::PointerMoved(gear_pos),
+                egui::Event::PointerButton {
+                    pos: gear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: gear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(1.1),
+                    screen_rect: Some(viewport),
+                    events: click_events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+            let opened = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(1.5),
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+
+            let (close_x_idx, close_x_rect) = opened
+                .shapes
+                .iter()
+                .enumerate()
+                .find_map(|(idx, shape)| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == icons::X => {
+                        Some((idx, egui::Rect::from_min_size(text.pos, text.galley.size())))
+                    }
+                    _ => None,
+                })
+                .expect("设置弹层必须带显式关闭 × 按钮");
+            let palette = Palette::current(&ctx);
+            let popup_rect = opened.shapes[..close_x_idx]
+                .iter()
+                .rev()
+                .find_map(|shape| {
+                    find_popup_surface_rect(
+                        &shape.shape,
+                        palette.surface,
+                        palette.border_strong,
+                        close_x_rect,
+                    )
+                })
+                .expect("应定位到紧凑设置弹层外框");
+            assert!(
+                popup_rect.width() <= 270.0,
+                "设置弹层宽度必须紧凑、四周留出可点击空白，实测={popup_rect:?} close_x={close_x_rect:?}"
+            );
+            assert!(
+                popup_rect.height() <= 285.0,
+                "设置弹层高度必须紧凑、不得铺满 375px 窗口，实测={}",
+                popup_rect.height()
+            );
+            let resource_label = app.translator.text("agent.preferences.resource_sources");
+            assert!(
+                !opened.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == resource_label
+                )),
+                "一级设置弹层不得再展示资源工具来源干扰项"
+            );
+
+            // 点击弹层左侧空白处应立刻关闭弹层（不再出现关不掉的困境）。
+            let outside_pos = egui::pos2(30.0, 200.0);
+            assert!(
+                !popup_rect.contains(outside_pos),
+                "窗口左侧必须留出足够可点击的空白区域"
+            );
+            let outside_click = vec![
+                egui::Event::PointerMoved(outside_pos),
+                egui::Event::PointerButton {
+                    pos: outside_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: outside_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(1.6),
+                    screen_rect: Some(viewport),
+                    events: outside_click,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+            let closed_outside = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(2.0),
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+            assert!(
+                !closed_outside.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == icons::X
+                )),
+                "点击设置弹层外部空白区域后必须立即关闭"
+            );
+
+            // 再次点击齿轮重新打开，再点击弹层上的 × 按钮也应立刻关闭。
+            let reopen_events = vec![
+                egui::Event::PointerMoved(gear_pos),
+                egui::Event::PointerButton {
+                    pos: gear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: gear_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(2.1),
+                    screen_rect: Some(viewport),
+                    events: reopen_events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+            let reopened = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(2.5),
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+            assert!(
+                reopened.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == icons::X
+                )),
+                "再次点击齿轮图标应重新打开设置弹层"
+            );
+
+            let close_pos = close_x_rect.center();
+            let close_events = vec![
+                egui::Event::PointerMoved(close_pos),
+                egui::Event::PointerButton {
+                    pos: close_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                egui::Event::PointerButton {
+                    pos: close_pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ];
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(2.6),
+                    screen_rect: Some(viewport),
+                    events: close_events,
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+            let closed = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(3.0),
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.render_main(ui);
+                },
+            );
+            assert!(
+                !closed.shapes.iter().any(|shape| matches!(
+                    &shape.shape,
+                    egui::Shape::Text(text) if text.galley.job.text == icons::X
+                )),
+                "点击 × 后设置弹层必须立即关闭"
+            );
         }
     }
 }

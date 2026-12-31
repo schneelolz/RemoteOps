@@ -1,5 +1,6 @@
 //! 复用公共 Agent 的配置、TLS、权限与生命周期，不在原生控件中执行网络操作。
 
+use super::diagnostics::{RuntimeDiagnostics, extract_visual_probe_diagnostic};
 use super::lifecycle::LifecycleKind;
 use super::{
     ActiveOperation, LogLevel, NativeAppearance, NativeLanguage, Observation, ObservationCategory,
@@ -96,6 +97,8 @@ pub(super) struct RuntimeHost {
     pending_control: Option<(RequestId, Instant)>,
     last_control: Option<RequestId>,
     reported_dropped: u64,
+    // 仅持久化脱敏运行阶段与图形探测诊断，绝不记录控制码、令牌或会话标识。
+    diagnostics: RuntimeDiagnostics,
 }
 
 fn target_ui_language(language: NativeLanguage) -> remoteops_domain::TargetUiLanguage {
@@ -202,6 +205,11 @@ impl RuntimeHost {
         let permission = AgentPermissionControl::from_config(&config);
         let ui_language = remoteops_agent::AgentUiLanguage::default();
         ui_language.set(target_ui_language(state.language));
+        let mut diagnostics = RuntimeDiagnostics::start(&profile, options.agent_config.as_deref());
+        diagnostics.record_detail("config_path", config_path.display());
+        if !state.detail.is_empty() {
+            diagnostics.record_detail("config_load_issue", &state.detail);
+        }
         let mut host = Self {
             profile,
             bundled_tools: options.bundled_tools.clone(),
@@ -224,6 +232,7 @@ impl RuntimeHost {
             pending_control: None,
             last_control: None,
             reported_dropped: 0,
+            diagnostics,
         };
         if !state.setup_needed
             && let Err(error) = host.begin_connect(state)
@@ -533,6 +542,7 @@ impl RuntimeHost {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     pub(super) fn tick(&mut self, state: &mut ProductSnapshot) -> Vec<Observation> {
         let mut output = Vec::new();
         let trust = match self.trust_events.as_ref().map(mpsc::Receiver::try_recv) {
@@ -557,12 +567,16 @@ impl RuntimeHost {
             self.trust_events = None;
             match result {
                 TrustResult::Ready(config) => {
+                    self.diagnostics.record_stage("tls_preflight_ready");
                     if let Err(error) = self.start_agent(config, state) {
+                        self.diagnostics.record_detail("agent_start_error", &error);
                         state.phase = ProductPhase::Failed;
                         state.detail = error;
                     }
                 }
                 TrustResult::Confirmation(config, fingerprint, reason) => {
+                    self.diagnostics
+                        .record_stage("tls_preflight_confirmation_required");
                     state.phase = ProductPhase::Failed;
                     state.tls = Some(TrustPrompt {
                         relay: config.relay.clone(),
@@ -573,6 +587,8 @@ impl RuntimeHost {
                     self.pending_trust = Some(config);
                 }
                 TrustResult::Failed(error) => {
+                    self.diagnostics
+                        .record_detail("tls_preflight_failed", &error);
                     if let Some(events) = self.events.take() {
                         events.close();
                     }
@@ -785,6 +801,11 @@ impl RuntimeHost {
                 capabilities,
                 ..
             } => {
+                self.diagnostics.record_stage("agent_started");
+                self.diagnostics.record_detail(
+                    "visual_capability",
+                    capabilities.contains(Capability::Visual),
+                );
                 state.relay = relay;
                 state.transfer_root = transfer_root.display().to_string();
                 state.capabilities = [
@@ -802,6 +823,7 @@ impl RuntimeHost {
                 .to_vec();
             }
             AgentEvent::Connecting => {
+                self.diagnostics.record_stage("agent_connecting");
                 state.latest_update = None;
                 self.clear_connection(state);
                 state.phase = ProductPhase::Connecting;
@@ -811,6 +833,8 @@ impl RuntimeHost {
                 lease_expires_at,
                 latest_update,
             } => {
+                // 仅记录已连接阶段，绝不将 pairing_code 写入诊断日志。
+                self.diagnostics.record_stage("agent_connected");
                 state.latest_update = latest_update;
                 state.code = Some(format_code(&pairing_code));
                 state.code_expires_unix = Some(lease_expires_at.timestamp());
@@ -822,6 +846,7 @@ impl RuntimeHost {
                 state.detail.clear();
             }
             AgentEvent::Registered { latest_update, .. } => {
+                self.diagnostics.record_stage("agent_registered");
                 state.latest_update = latest_update;
                 state.code = None;
                 state.phase = ProductPhase::Waiting;
@@ -830,6 +855,8 @@ impl RuntimeHost {
                 state.code_expires_unix = Some(lease_expires_at.timestamp());
             }
             AgentEvent::ControllerCountChanged { active_connections } => {
+                self.diagnostics
+                    .record_detail("active_connections", active_connections);
                 state.controllers = active_connections;
                 if active_connections == 0 {
                     self.bindings.clear();
@@ -1008,6 +1035,13 @@ impl RuntimeHost {
                 }
             }
             AgentEvent::OperationLog(log) => {
+                if let Some(diagnostic) = extract_visual_probe_diagnostic(&log.message) {
+                    self.diagnostics.record_detail("visual_probe", diagnostic);
+                } else if log.level == AgentLogLevel::Error
+                    && (log.message.contains("图形") || log.message.contains("visual"))
+                {
+                    self.diagnostics.record_detail("visual_error", &log.message);
+                }
                 let source = log
                     .request_id
                     .and_then(|id| self.contexts.get(&id))
@@ -1133,16 +1167,21 @@ impl RuntimeHost {
                 }
             }
             AgentEvent::Reconnecting { message, .. } => {
+                self.diagnostics.record_stage("agent_reconnecting");
+                self.diagnostics.record_detail("network_error", &message);
                 self.clear_connection(state);
                 state.phase = ProductPhase::Reconnecting;
                 state.detail = safe(&message);
             }
             AgentEvent::Failed { message } => {
+                self.diagnostics.record_stage("agent_failed");
+                self.diagnostics.record_detail("agent_error", &message);
                 self.clear_connection(state);
                 state.phase = ProductPhase::Failed;
                 state.detail = safe(&message);
             }
             AgentEvent::Stopped => {
+                self.diagnostics.record_stage("agent_stopped");
                 self.clear_connection(state);
                 state.phase = ProductPhase::Stopped;
             }
@@ -1722,6 +1761,37 @@ mod tests {
                 .iter()
                 .any(|log| log.message.contains("visual_probe_ready"))
         );
+        host.apply(
+            AgentEvent::OperationLog(remoteops_agent::AgentOperationLog {
+                repetition: None,
+                request_id: None,
+                occurred_at: chrono::Utc::now(),
+                level: AgentLogLevel::Info,
+                message:
+                    "图形探测：visual_probe_ready; elapsed_ms=28; Authorization: Bearer leak-me"
+                        .into(),
+            }),
+            &mut state,
+            &mut output,
+        );
+        host.apply(
+            AgentEvent::Connected {
+                pairing_code: "987654321".into(),
+                lease_expires_at: chrono::Utc::now() + chrono::Duration::minutes(10),
+                latest_update: None,
+            },
+            &mut state,
+            &mut output,
+        );
+        let log_path = host
+            .diagnostics
+            .path()
+            .expect("Win32 宿主应创建本地诊断日志");
+        let log_content = std::fs::read_to_string(log_path).unwrap();
+        assert!(log_content.contains("visual_probe: visual_probe_ready; elapsed_ms=28;"));
+        assert!(log_content.contains("stage: agent_connected"));
+        assert!(!log_content.contains("987654321"));
+        assert!(!log_content.contains("leak-me"));
         host.apply(
             operation_state(id, AgentOperationState::Succeeded),
             &mut state,

@@ -2,6 +2,8 @@
 
 分支：`codex/agent-ui-refresh`。仅改动 Agent GUI、界面翻译和界面设置；远程协议、权限判定与真实 Agent 执行逻辑不变。
 
+> **最新演进（静谧控制台 Quiet Console · 方案 A+）**：已完成视觉体系升级（白底微浮卡片、60px 底栏托盘、整数 4/8 栅格、`semibold`/`code` 双字族、方案 A 页眉去重、方案 A+ Win11 DWM 标题栏同色融合及统一弹窗外框）。详细色板、组件规范与第二阶段「方案 B（自绘一体化标题栏）」6 大实机坑点备忘见 [静谧控制台方案 A+ 规范与方案 B 坑点备忘](quiet-console-and-plan-b-notes.md)。
+
 ## 设计与实现
 
 - [最终设计目标](design-target.png)：居中的控制码、复制图标、倒计时和功能栏。

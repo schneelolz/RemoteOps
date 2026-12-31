@@ -3,7 +3,8 @@ param(
     [string]$OutputDirectory,
     [switch]$SkipClean,
     [string]$PlinkSourcePath,
-    [switch]$IncludeNativePreview
+    [switch]$IncludeNativePreview,
+    [switch]$IncludeLegacyEgui
 )
 
 $ErrorActionPreference = 'Stop'
@@ -80,24 +81,9 @@ for ($ancestor = Split-Path -Parent $resolvedOutput; -not [string]::IsNullOrEmpt
         throw '输出目录的父路径含重解析点，拒绝写入。'
     }
 }
-if ([string]::IsNullOrWhiteSpace($PlinkSourcePath)) {
-    if (-not [string]::IsNullOrWhiteSpace($env:REMOTEOPS_PLINK_PATH)) {
-        $PlinkSourcePath = $env:REMOTEOPS_PLINK_PATH
-    }
-    else {
-        $plinkCommand = Get-Command 'plink.exe' -ErrorAction SilentlyContinue
-        if ($null -ne $plinkCommand) {
-            $PlinkSourcePath = $plinkCommand.Source
-        }
-    }
-}
-if ([string]::IsNullOrWhiteSpace($PlinkSourcePath)) {
-    throw '未指定 -PlinkSourcePath，且未在环境变量 REMOTEOPS_PLINK_PATH 或 PATH 中找到 plink.exe；请显式指定已核验的官方 x64 Plink 0.83 路径。'
-}
-$resolvedPlink = (Resolve-Path -LiteralPath $PlinkSourcePath).Path
-if ((Get-FileHash -LiteralPath $resolvedPlink -Algorithm SHA256).Hash -ine
-    '50479953865b30775056441b10fdcb984126ba4f98af4f64756902a807b453e7') {
-    throw 'PlinkSourcePath 必须是已核验的官方 x64 Plink 0.83；不自动下载或升级。'
+# SSH 已全面切至进程内纯 Rust russh 引擎，默认不再要求或拷贝外部 plink.exe / remoteops-ssh-askpass.exe。
+if (-not [string]::IsNullOrWhiteSpace($PlinkSourcePath)) {
+    Write-Verbose '纯 Rust 原生 SSH 已内置于 Agent，忽略遗留 -PlinkSourcePath 参数。'
 }
 New-Item -ItemType Directory -Path $resolvedOutput -Force | Out-Null
 
@@ -130,7 +116,6 @@ try {
     cargo build --release --locked `
         -p remoteops-agent `
         -p remoteops-agent-service `
-        -p remoteops-ssh-askpass `
         -p remoteops-controller-cli `
         -p remoteops-controller-mcp `
         -p remoteops-credential-prompt `
@@ -141,22 +126,23 @@ try {
         throw 'Windows Release 构建失败'
     }
 
-    # 仅现场 GUI 使用体积优化配置，其他发布程序保持原有性能配置。
-    cargo build --profile release-small --locked -p remoteops-agent-gui
+    # 默认 Windows 桌面 Agent 已切换为轻量原生 Win32（remoteops-agent-native-prototype）；
+    # 遗留 egui 版保留源码但不再默认编译，仅显式传 -IncludeLegacyEgui 时才附带构建。
+    cargo build --profile release-small --locked -p remoteops-agent-native-prototype
     if ($LASTEXITCODE -ne 0) {
-        throw 'Windows Agent GUI 体积优化构建失败'
+        throw 'Windows 原生 Win32 Agent 体积优化构建失败'
     }
-    # 原生预览独立子目录且显式启用，旧 GUI 的文件名与默认发布选择保持兼容。
-    if ($IncludeNativePreview) {
-        cargo build --profile release-small --locked -p remoteops-agent-native-prototype
-        if ($LASTEXITCODE -ne 0) { throw 'Windows 原生预览构建失败' }
+    if ($IncludeLegacyEgui) {
+        cargo build --profile release-small --locked -p remoteops-agent-gui
+        if ($LASTEXITCODE -ne 0) {
+            throw 'Windows 遗留 egui Agent 体积优化构建失败'
+        }
     }
 
     $releasePackages = @(
         'remoteops-agent',
         'remoteops-agent-service',
-        'remoteops-agent-gui',
-        'remoteops-ssh-askpass',
+        'remoteops-agent-native-prototype',
         'remoteops-controller-cli',
         'remoteops-controller-mcp',
         'remoteops-credential-prompt',
@@ -164,8 +150,8 @@ try {
         'remoteops-serial-demo',
         'remoteops-mcp-smoke'
     )
+    if ($IncludeLegacyEgui) { $releasePackages += 'remoteops-agent-gui' }
     $packageVersions = @{}
-    if ($IncludeNativePreview) { $releasePackages += 'remoteops-agent-native-prototype' }
     foreach ($package in $releasePackages) {
         $packageId = (& cargo pkgid --locked -p $package 2>&1 | Out-String).Trim()
         if ($LASTEXITCODE -ne 0) {
@@ -184,8 +170,7 @@ try {
     $binaries = @(
         @{ File = 'remoteops-agent.exe'; Package = 'remoteops-agent' },
         @{ File = 'remoteops-agent-service.exe'; Package = 'remoteops-agent-service' },
-        @{ File = 'remoteops-agent-gui.exe'; Package = 'remoteops-agent-gui' },
-        @{ File = 'remoteops-ssh-askpass.exe'; Package = 'remoteops-ssh-askpass' },
+        @{ File = 'remoteops-agent-native-prototype.exe'; Package = 'remoteops-agent-native-prototype' },
         @{ File = 'remoteops-controller-cli.exe'; Package = 'remoteops-controller-cli' },
         @{ File = 'remoteops-controller-mcp.exe'; Package = 'remoteops-controller-mcp' },
         @{ File = 'remoteops-credential-prompt.exe'; Package = 'remoteops-credential-prompt' },
@@ -194,8 +179,8 @@ try {
         @{ File = 'remoteops-mcp-smoke.exe'; Package = 'remoteops-mcp-smoke' }
     )
     $sourceCommit = (& git -C $workspaceRoot rev-parse HEAD).Trim()
-    if ($IncludeNativePreview) {
-        $binaries += @{ File = 'remoteops-agent-native-prototype.exe'; Package = 'remoteops-agent-native-prototype' }
+    if ($IncludeLegacyEgui) {
+        $binaries += @{ File = 'remoteops-agent-gui.exe'; Package = 'remoteops-agent-gui' }
     }
     if ($LASTEXITCODE -ne 0) { throw '无法确定实际源码提交' }
     $sourceDirty = [bool](& git -C $workspaceRoot status --porcelain)
@@ -214,9 +199,7 @@ try {
             'release'
         }
         $source = Join-Path (Join-Path $cargoTargetDirectory $buildProfile) $binary.File
-        $relativeTarget = if ($binary.Package -eq 'remoteops-agent-native-prototype') {
-            Join-Path 'native-preview' $binary.File
-        } else { $binary.File }
+        $relativeTarget = $binary.File
         $target = Join-Path $resolvedOutput $relativeTarget
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $target) | Out-Null
         Copy-Item -LiteralPath $source -Destination $target
@@ -261,42 +244,8 @@ try {
     if ($LASTEXITCODE -ne 0) {
         throw '生成 Windows 发布许可证和依赖清单失败'
     }
-    $askpassSource = Join-Path $resolvedOutput 'remoteops-ssh-askpass.exe'
-    $bundled = & (Join-Path $PSScriptRoot 'Copy-BundledPlink.ps1') `
-        -SourcePath $resolvedPlink -DestinationDirectory $resolvedOutput -AskpassPath $askpassSource
-    $puttyNotice = "`r`n----- PuTTY / Plink 0.83 (MIT) -----`r`n" +
-        [IO.File]::ReadAllText((Join-Path $resolvedOutput 'tools/Plink-LICENCE.txt'))
-    [IO.File]::AppendAllText((Join-Path $resolvedOutput 'THIRD_PARTY_LICENSES.txt'), $puttyNotice, [Text.UTF8Encoding]::new($false))
-    $dependencyPath = Join-Path $resolvedOutput 'DEPENDENCIES.json'
-    $allDependencies = @(Get-Content -LiteralPath $dependencyPath -Raw | ConvertFrom-Json) + @(
-        [pscustomobject]@{ name = 'PuTTY / Plink'; version = '0.83'; license = 'MIT';
-            source = 'https://the.earth.li/~sgtatham/putty/0.83/w64/plink.exe';
-            repository = 'https://www.chiark.greenend.org.uk/~sgtatham/putty/'; sha256 = $bundled.sha256 }
-    )
-    [IO.File]::WriteAllText($dependencyPath,
-        (ConvertTo-Json -InputObject $allDependencies -Depth 4) + "`r`n", [Text.UTF8Encoding]::new($false))
-    $toolManifest = @(
-        [pscustomobject]@{ File = 'tools/plink.exe'; Version = $bundled.version; Sha256 = $bundled.sha256 }
-        [pscustomobject]@{ File = 'tools/Plink-LICENCE.txt'; Sha256 = $bundled.licence_sha256 }
-        [pscustomobject]@{ File = 'remoteops-ssh-askpass.exe'; Protocol = $bundled.askpass_protocol; Sha256 = (Get-FileHash -LiteralPath $askpassSource).Hash.ToLowerInvariant() }
-    )
-    $toolsJson = ConvertTo-Json -InputObject $toolManifest -Depth 4
-    [IO.File]::WriteAllText((Join-Path $resolvedOutput 'bundled-tools.json'), $toolsJson + "`r`n", [Text.UTF8Encoding]::new($false))
     if ($IncludeNativePreview) {
-        $nativeDirectory = Join-Path $resolvedOutput 'native-preview'
-        & (Join-Path $PSScriptRoot 'Copy-BundledPlink.ps1') `
-            -SourcePath $resolvedPlink -DestinationDirectory $nativeDirectory -AskpassPath $askpassSource | Out-Null
-        foreach ($legalFile in @('LICENSE', 'THIRD_PARTY_LICENSES.txt', 'DEPENDENCIES.json', 'bundled-tools.json')) {
-            Copy-Item -LiteralPath (Join-Path $resolvedOutput $legalFile) -Destination (Join-Path $nativeDirectory $legalFile)
-        }
-        $nativeManifest = @($manifest | Where-Object { $_.Package -in @('remoteops-agent-native-prototype', 'remoteops-ssh-askpass') } |
-            ForEach-Object {
-                $entry = $_.PSObject.Copy()
-                $entry.File = [IO.Path]::GetFileName($entry.File)
-                $entry
-            })
-        [IO.File]::WriteAllText((Join-Path $nativeDirectory 'manifest.json'),
-            (ConvertTo-Json -InputObject $nativeManifest -Depth 4) + "`r`n", [Text.UTF8Encoding]::new($false))
+        Write-Verbose 'remoteops-agent-native-prototype.exe 已默认输出到主目录，保留 -IncludeNativePreview 仅作兼容参数。'
     }
     Copy-Item `
         -LiteralPath (Join-Path $PSScriptRoot 'Enable-AgentGuiCrashDumps.ps1') `

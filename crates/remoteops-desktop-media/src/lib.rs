@@ -279,8 +279,9 @@ mod windows_media {
         pub fn select_crossdesk_capture(&mut self) -> Result<(), &'static str> {
             use sha2::{Digest, Sha256};
             use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
-            let expected = option_env!("REMOTEOPS_CROSSDESK_CAPTURE_SHA256")
-                .ok_or("当前构建未包含 CrossDesk 采集组件")?;
+            let expected =
+                parse_crossdesk_capture_sha256(option_env!("REMOTEOPS_CROSSDESK_CAPTURE_SHA256"))
+                    .ok_or("当前构建未包含 CrossDesk 采集组件")?;
             let path = std::env::current_exe()
                 .map_err(|_| "无法定位 CrossDesk 采集组件")?
                 .with_file_name("remoteops-crossdesk-native.dll");
@@ -364,6 +365,12 @@ mod windows_media {
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(Some(0)).collect()
     }
+
+    /// 过滤空串与非法摘要，避免 PowerShell 空环境变量误启 `CrossDesk` 采集校验。
+    fn parse_crossdesk_capture_sha256(raw: Option<&'static str>) -> Option<&'static str> {
+        raw.map(str::trim)
+            .filter(|value| value.len() == 64 && value.bytes().all(|b| b.is_ascii_hexdigit()))
+    }
     /// 独立的控制端本机窗口。
     pub struct Viewer(Handle);
     impl Viewer {
@@ -418,6 +425,16 @@ mod windows_media {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn crossdesk_capture_sha256_ignores_empty_and_invalid_values() {
+            assert_eq!(parse_crossdesk_capture_sha256(None), None);
+            assert_eq!(parse_crossdesk_capture_sha256(Some("")), None);
+            assert_eq!(parse_crossdesk_capture_sha256(Some("  ")), None);
+            assert_eq!(parse_crossdesk_capture_sha256(Some("1234")), None);
+            let valid = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+            assert_eq!(parse_crossdesk_capture_sha256(Some(valid)), Some(valid));
+        }
 
         #[test]
         fn host_keeps_creation_failure_on_the_calling_thread() {

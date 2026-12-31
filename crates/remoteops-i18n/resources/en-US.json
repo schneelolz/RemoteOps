@@ -24,6 +24,8 @@
   "agent.preferences.light": "Light",
   "agent.preferences.dark": "Dark",
   "agent.engineer.connected": "Engineer connected",
+  "agent.controller.ai": "AI controller",
+  "agent.controller.human": "Human engineer",
   "app.agent_title": "RemoteOps Remote Assistance",
   "app.agent_brand": "RemoteOps Agent",
   "app.controller_title": "RemoteOps Control Center",

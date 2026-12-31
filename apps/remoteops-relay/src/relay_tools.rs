@@ -1165,6 +1165,38 @@ pub(super) fn track_tool_response(
     }
 }
 
+pub(super) fn clear_requests(
+    runtime: Option<&ToolTelemetryRuntime>,
+    state: &mut ToolRelayState,
+    request_ids: &[RequestId],
+    error_code: &str,
+    error_summary: &str,
+) {
+    for id in request_ids {
+        state.starts.remove(id);
+        if let Some(inflight) = state.inflight_telemetry.remove(id)
+            && let Some(runtime) = runtime
+        {
+            runtime.enqueue(ToolInvocationRecord {
+                occurred_at: None,
+                tool_id: inflight.tool_id,
+                version: inflight.version,
+                tool_name: inflight.tool_name,
+                op_kind: inflight.op_kind,
+                outcome: ToolOutcome::Failed,
+                error_code: error_code.to_owned(),
+                error_summary: error_summary.to_owned(),
+                duration_ms: u64::try_from(inflight.started_at.elapsed().as_millis())
+                    .unwrap_or(u64::MAX),
+                os_family: inflight.os_family,
+                arch: inflight.arch,
+                windows_build: inflight.windows_build,
+                controller_kind: inflight.controller_kind,
+            });
+        }
+    }
+}
+
 pub(super) fn clear_session(
     runtime: Option<&ToolTelemetryRuntime>,
     state: &mut ToolRelayState,

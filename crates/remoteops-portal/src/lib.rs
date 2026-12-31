@@ -809,6 +809,14 @@ impl PortalStore {
         Ok(Self::read_token_connection(&*self.db()?, token)?.target)
     }
 
+    /// 查找高熵恢复凭据对应的脱敏活动连接摘要（不包含恢复凭据）。
+    ///
+    /// # Errors
+    /// 恢复凭据无效、授权已撤销或存储不可用时返回错误。
+    pub fn connection_for_token(&self, token: &str) -> PortalResult<ConnectionSummary> {
+        Self::read_token_connection(&*self.db()?, token)
+    }
+
     fn read_token_connection(db: &Connection, token: &str) -> PortalResult<ConnectionSummary> {
         let id = parse_token(token, "ropr1")?;
         let expected: Option<Vec<u8>> = db
@@ -1013,6 +1021,151 @@ impl PortalStore {
         authorize_target(&db, principal_id, &connection.target_id)?;
         Ok(connection)
     }
+
+    /// 只读列出全部当前处于 `active` 状态的受管连接，供 Relay 运行态对账使用（单次查询无 N+1 往返）。
+    ///
+    /// # Errors
+    /// 存储读取或记录解码失败时返回错误。
+    pub fn active_connections(&self) -> PortalResult<Vec<ConnectionSummary>> {
+        let db = self.db()?;
+        let mut statement = db.prepare(
+            "SELECT id,invitation_id,target_id,principal_id,target,consumer,revision,state \
+             FROM portal_connections WHERE state='active'",
+        )?;
+        let rows = statement
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, String>(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut connections = Vec::with_capacity(rows.len());
+        for (id, invitation_id, target_id, principal_id, target, consumer, revision, state) in rows
+        {
+            connections.push(ConnectionSummary {
+                connection_id: parse_id(&id)?,
+                invitation_id: parse_id(&invitation_id)?,
+                target_id,
+                principal_id: parse_id(&principal_id)?,
+                target: decode(&target)?,
+                consumer: decode(&consumer)?,
+                revision: unsigned_revision(revision)?,
+                state,
+            });
+        }
+        Ok(connections)
+    }
+
+    /// 只读查询准确受管目标当前的活动连接，供 Relay 内部精确校验使用。
+    ///
+    /// # Errors
+    /// 存储读取或记录解码失败时返回错误。
+    pub fn active_connection_for_target(
+        &self,
+        target_id: &str,
+    ) -> PortalResult<Option<ConnectionSummary>> {
+        active_connection(&*self.db()?, target_id)
+    }
+
+    /// 按精确连接标识关闭单条活动连接并撤销其原邀请；若连接不存在或已关闭则返回 `Ok(None)`。
+    ///
+    /// # Errors
+    /// 持久化事务失败时返回错误。
+    pub fn close_connection_by_id(&self, id: Uuid) -> PortalResult<Option<ConnectionSummary>> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let closed = close_active_connection_in_tx(&tx, id)?;
+        tx.commit()?;
+        Ok(closed)
+    }
+
+    /// 在单个数据库事务内批量按精确连接标识关闭多条活动连接，仅返回本次实际由 `active` 转为 `closed` 的连接。
+    ///
+    /// # Errors
+    /// 持久化事务失败时返回错误。
+    pub fn close_connections_batch(&self, ids: &[Uuid]) -> PortalResult<Vec<ConnectionSummary>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut closed = Vec::new();
+        for &id in ids {
+            if let Some(connection) = close_active_connection_in_tx(&tx, id)? {
+                closed.push(connection);
+            }
+        }
+        tx.commit()?;
+        Ok(closed)
+    }
+
+    /// 立即关闭指定 MCP 安装身份名下的全部活动门户连接并撤销其原邀请。
+    ///
+    /// # Errors
+    /// 持久化事务失败时返回错误。
+    pub fn close_active_for_installation(
+        &self,
+        installation_id: Uuid,
+    ) -> PortalResult<Vec<ConnectionSummary>> {
+        self.close_active_matching(|consumer| consumer.installation_id == Some(installation_id))
+    }
+
+    /// 立即关闭所有无安装身份（旧共享 AI Token）的活动门户连接并撤销其原邀请。
+    ///
+    /// # Errors
+    /// 持久化事务失败时返回错误。
+    pub fn close_active_legacy(&self) -> PortalResult<Vec<ConnectionSummary>> {
+        self.close_active_matching(|consumer| consumer.installation_id.is_none())
+    }
+
+    fn close_active_matching(
+        &self,
+        predicate: impl Fn(ConsumerIdentity) -> bool,
+    ) -> PortalResult<Vec<ConnectionSummary>> {
+        let mut db = self.db()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let ids = {
+            let mut statement =
+                tx.prepare("SELECT id FROM portal_connections WHERE state='active'")?;
+            statement
+                .query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut closed = Vec::new();
+        for id in ids {
+            let connection = read_connection(&tx, &id)?;
+            if connection.state == "active" && predicate(connection.consumer) {
+                close_row(&tx, connection.connection_id)?;
+                closed.push(read_connection(&tx, &id)?);
+            }
+        }
+        tx.commit()?;
+        Ok(closed)
+    }
+}
+
+fn close_active_connection_in_tx(
+    tx: &Connection,
+    id: Uuid,
+) -> PortalResult<Option<ConnectionSummary>> {
+    let key = id.to_string();
+    let connection = match read_connection(tx, &key) {
+        Ok(connection) => connection,
+        Err(PortalError::NotFound) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if connection.state != "active" {
+        return Ok(None);
+    }
+    close_row(tx, id)?;
+    Ok(Some(read_connection(tx, &key)?))
 }
 
 fn asset_status(db: &Connection, asset: Asset, now: DateTime<Utc>) -> PortalResult<AssetStatus> {

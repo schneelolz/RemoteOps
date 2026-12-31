@@ -66,6 +66,12 @@ const CLIENT_HELLO_TIMEOUT: time::Duration = time::Duration::from_secs(10);
 const CLIENT_HELLO_MAX_FRAME_SIZE: usize = 256 * 1024;
 const AGENT_READ_IDLE_TIMEOUT: time::Duration = time::Duration::from_secs(90);
 const CONTROLLER_IDLE_TIMEOUT: time::Duration = time::Duration::from_secs(45);
+/// 受管门户连接失联后的默认恢复宽限期（秒）。
+pub(crate) const DEFAULT_PORTAL_DISCONNECT_GRACE_SECONDS: u64 = 90;
+/// 生产允许配置的最小门户断线宽限期（秒），须覆盖客户端 45 秒心跳看门狗及重连握手。
+pub(crate) const MIN_PORTAL_DISCONNECT_GRACE_SECONDS: u64 = 60;
+/// 生产允许配置的最大门户断线宽限期（秒）。
+pub(crate) const MAX_PORTAL_DISCONNECT_GRACE_SECONDS: u64 = 600;
 const AGENT_WELCOME_ACK_TIMEOUT: Duration = Duration::seconds(30);
 const AGENT_REGISTRATION_WINDOW: time::Duration = time::Duration::from_mins(1);
 const MAX_NEW_AGENT_REGISTRATIONS_PER_IP_PER_MINUTE: usize = 60;
@@ -547,6 +553,20 @@ struct RelayState {
     in_flight: BTreeMap<RequestId, InFlightRequest>,
     next_controller_generation: u64,
     pairing_limits: portal_access::PairingLimits,
+    // 失联受管门户连接的累计在线失联计时器，仅存内存，免疫墙钟跳变且不改动 SQLite 表结构。
+    portal_disconnects: BTreeMap<Uuid, portal_access::PortalDisconnectTracker>,
+    // 内存索引：受管 Agent 当前活动门户连接 (boot_id, session_id, connection_id)，供断线/恢复瞬间零查库暂停与续计。
+    portal_active_by_agent: BTreeMap<AgentInstanceId, (AgentBootId, SessionId, Uuid)>,
+    // 已被凭据吊销但门户库偶发写失败的强制回收集合（0 秒宽限补偿）。
+    portal_force_close: BTreeSet<Uuid>,
+    // 已被吊销但门户库偶发写失败待补偿的 MCP 安装身份集合。
+    portal_revoked_installations: BTreeSet<Uuid>,
+    // 禁用旧 AI Token 后门户库偶发写失败待补偿标记。
+    portal_revoke_legacy_pending: bool,
+    // 门户对账遇 SQLite 忙或存储故障时的指数退避状态（下次重试时刻, 当前退避时长）。
+    portal_reconcile_backoff: Option<(time::Instant, time::Duration)>,
+    // 回收或轮换后若状态文件落盘偶发失败则置位，下次清理周期补写。
+    state_dirty: bool,
     audit_log: Vec<AdminAuditEvent>,
     admin_password_hash: Option<AdminPasswordHash>,
 }
@@ -662,6 +682,7 @@ pub struct Relay {
     lease_lifetime: Duration,
     approval_lifetime: Duration,
     heartbeat_seconds: u64,
+    portal_disconnect_grace: time::Duration,
     controller_owner_id: ControllerOwnerId,
     human_controller_token: String,
     ai_controller_token: String,
@@ -673,6 +694,12 @@ pub struct Relay {
 impl Relay {
     pub(crate) fn with_turn(mut self, issuer: Option<crate::turn::Issuer>) -> Self {
         self.rtc_turn = issuer;
+        self
+    }
+
+    /// 配置受管门户连接断线后的恢复宽限期。
+    pub(crate) fn with_portal_disconnect_grace(mut self, grace: time::Duration) -> Self {
+        self.portal_disconnect_grace = grace;
         self
     }
 
@@ -933,6 +960,9 @@ impl Relay {
             },
             approval_lifetime: Duration::minutes(5),
             heartbeat_seconds: heartbeat_seconds.max(1),
+            portal_disconnect_grace: time::Duration::from_secs(
+                DEFAULT_PORTAL_DISCONNECT_GRACE_SECONDS,
+            ),
             controller_owner_id,
             human_controller_token,
             ai_controller_token,
@@ -1753,6 +1783,7 @@ impl Relay {
             controller_owner_id,
         )?));
         relay.reconcile_portal_admin_operations(&mut restored)?;
+        relay.reconcile_portal_enrollment_revocations_locked(&mut restored)?;
         relay.state = Arc::new(Mutex::new(restored));
         Ok(relay)
     }
@@ -2637,15 +2668,26 @@ impl Relay {
             .map_or(Ok(true), |store| store.allow_legacy_token())
     }
 
-    /// 保存策略后，在同一认证门锁内移除全部旧 AI 连接及其绑定、审批。
+    /// 保存策略后，在同一认证门锁内移除全部旧 AI 连接及其绑定、审批与受管门户授权。
     pub(crate) async fn set_allow_legacy_token(&self, allow: bool) -> Result<(), StoreError> {
         let _gate = self.enrollment_gate.lock().await;
         let mut state = self.state.lock().await;
-        // 提交后到清理完成之间不 await，避免请求取消留下已经禁止的连接。
-        self.enrollment_store()?.set_allow_legacy_token(allow)?;
         if allow {
+            // 从禁用切回启用（含重启后场景）或仍有历史待补偿标记时，必须先强制核销门户库旧 AI 连接。
+            let currently_disabled = !self.enrollment_store()?.allow_legacy_token()?;
+            if let Err(error) =
+                self.flush_pending_legacy_portal_revocation_locked(&mut state, currently_disabled)
+            {
+                warn!(error = %error, "重新启用旧 AI Token 前无法完成历史门户撤权补偿");
+                return Err(StoreError::Storage(
+                    "待补偿的旧 AI 门户撤权尚未完成".to_owned(),
+                ));
+            }
+            self.enrollment_store()?.set_allow_legacy_token(true)?;
             return Ok(());
         }
+        // 提交后到清理完成之间不 await，避免请求取消留下已经禁止的连接。
+        self.enrollment_store()?.set_allow_legacy_token(false)?;
         let connections = state
             .controllers
             .iter()
@@ -2654,17 +2696,17 @@ impl Relay {
             })
             .map(|(id, controller)| (*id, controller.connection_generation))
             .collect::<Vec<_>>();
-        let mut revocations = Vec::new();
+        let mut removed_portal_ids = Vec::new();
         for (id, generation) in connections {
-            revocations.extend(remove_controller_locked(&mut state, id, generation, None));
+            removed_portal_ids.extend(remove_controller_locked(
+                &mut state,
+                id,
+                generation,
+                None,
+                self.tool_telemetry(),
+            ));
         }
-        drop(state);
-        for (sender, session_id, binding_token) in revocations {
-            let _ = sender.send(WireMessage::ControllerBindingRevoked {
-                session_id,
-                binding_token,
-            });
-        }
+        self.revoke_portal_connections_for_legacy_locked(&mut state, &removed_portal_ids);
         Ok(())
     }
 
@@ -2709,17 +2751,22 @@ impl Relay {
             .filter(|(_, controller)| controller.installation_id == Some(installation_id))
             .map(|(id, controller)| (*id, controller.connection_generation))
             .collect::<Vec<_>>();
-        let mut revocations = Vec::new();
+        let mut removed_portal_ids = Vec::new();
         for (id, generation) in connections {
-            revocations.extend(remove_controller_locked(&mut state, id, generation, None));
+            removed_portal_ids.extend(remove_controller_locked(
+                &mut state,
+                id,
+                generation,
+                None,
+                self.tool_telemetry(),
+            ));
         }
-        drop(state);
-        for (sender, session_id, binding_token) in revocations {
-            let _ = sender.send(WireMessage::ControllerBindingRevoked {
-                session_id,
-                binding_token,
-            });
-        }
+        // 即使重复吊销（changed == false），仍确保该安装名下无残留活动门户连接。
+        self.revoke_portal_connections_for_installation_locked(
+            &mut state,
+            installation_id,
+            &removed_portal_ids,
+        );
         Ok(changed)
     }
 
@@ -3184,6 +3231,18 @@ impl Relay {
             }
             if new_session {
                 end_restarted_session(&mut state, original.session_id);
+            } else if let Some((active_boot, active_session, conn_id)) =
+                state.portal_active_by_agent.get(&agent_id).copied()
+                && active_boot == state.agents[&agent_id].hello.boot_id
+                && active_session == state.agents[&agent_id].session_id
+                && state.agents[&agent_id].lease.is_valid_at(now)
+            {
+                // 同 boot/session 的 Agent 抢先建立新连接并置 ready=false 时，旧连接断线会因代次不符被跳过；
+                // 必须在此刻即暂停失联宽限计时，直到新传输完成 finalize_agent_resume 再续计。
+                let now_instant = time::Instant::now();
+                if let Some(tracker) = state.portal_disconnects.get_mut(&conn_id) {
+                    tracker.pause(now_instant);
+                }
             }
             if original.managed_target_id.is_some() {
                 self.reconcile_managed_boot(agent_id, state.agents[&agent_id].hello.boot_id)?;
@@ -3425,6 +3484,32 @@ impl Relay {
             );
         }
         self.reinitialize_ai_control_after_resume(&mut state, agent_id, session_id);
+        let resume_conn_id = state
+            .portal_active_by_agent
+            .get(&agent_id)
+            .and_then(|&(boot_id, tracked_session, conn_id)| {
+                let agent = state.agents.get(&agent_id)?;
+                (agent.hello.boot_id == boot_id && tracked_session == session_id).then_some(conn_id)
+            })
+            .or_else(|| {
+                let target_id = state
+                    .agents
+                    .get(&agent_id)
+                    .and_then(|agent| agent.managed_target_id.as_deref())?;
+                self.portal_store
+                    .as_deref()?
+                    .active_connection_for_target(target_id)
+                    .ok()
+                    .flatten()
+                    .filter(|conn| conn.target.session_id == session_id)
+                    .map(|conn| conn.connection_id)
+            });
+        if let Some(conn_id) = resume_conn_id
+            && let Some(tracker) = state.portal_disconnects.get_mut(&conn_id)
+        {
+            // 受管 Agent 离线恢复到同一会话时，从离线暂停处继续累计失联时长，绝不归零历史累计。
+            tracker.resume(time::Instant::now());
+        }
         if let Some(bindings) = state.session_bindings.get(&session_id) {
             apply_session_bindings(&mut update, bindings);
             // 恢复快照与后续模式更新共用状态锁入队，避免旧快照覆盖新模式或解绑。
@@ -3599,8 +3684,9 @@ impl Relay {
         controller_generation: u64,
         request: PairRequest,
     ) -> PairResult {
-        let now = Utc::now();
         let mut state = self.state.lock().await;
+        let now = Utc::now();
+        let now_instant = time::Instant::now();
         if active_controller(&state, controller_id, controller_generation).is_none() {
             return portal_access::reject_pair(
                 &mut state,
@@ -3610,19 +3696,52 @@ impl Relay {
                 "Controller 连接已经关闭或被替换",
             );
         }
-        let (agent_id, connection_resume_token, managed_connection_id) =
-            match self.resolve_pairing_target(&state, controller_id, &request, now) {
-                Ok(value) => value,
-                Err((code, message)) => {
-                    return portal_access::reject_pair(
-                        &mut state,
+        let (agent_id, connection_resume_token, managed_connection_id) = match self
+            .resolve_pairing_target(&state, controller_id, &request, now, now_instant)
+        {
+            Ok(value) => value,
+            Err((code, message)) => {
+                // 仅当自动恢复失败明确证明属于当前 PortalAi 受管授权失效时，复用完整按连接清理函数摘槽，
+                // 防止误摘 NativeAi/Human/新换绑连接，也避免遗漏 TCP、审批、在途请求与工具遥测。
+                if let Some(expected_session) = request.expected_session_id
+                    && let Some(connection_id) = self.should_detach_portal_slot_on_recovery_failure(
+                        &state,
+                        expected_session,
                         controller_id,
-                        request.request_id,
+                        controller_generation,
+                        &request,
                         code,
-                        message,
+                        now_instant,
+                    )
+                {
+                    portal_access::end_portal_binding_for_connection(
+                        &mut state,
+                        expected_session,
+                        connection_id,
+                        "受管恢复已终止，绑定已解除",
+                        self.tool_telemetry(),
                     );
+                    let agent_online = state
+                        .agents
+                        .values()
+                        .find(|agent| agent.session_id == expected_session)
+                        .is_some_and(|agent| agent.ready && agent.sender.is_some());
+                    state
+                        .portal_disconnects
+                        .entry(connection_id)
+                        .or_insert_with(|| {
+                            portal_access::PortalDisconnectTracker::new(now_instant, agent_online)
+                        });
                 }
-            };
+                return portal_access::reject_pair(
+                    &mut state,
+                    controller_id,
+                    request.request_id,
+                    code,
+                    message,
+                );
+            }
+        };
         let Some(agent) = state.agents.get(&agent_id) else {
             return PairResult {
                 request_id: request.request_id,
@@ -3862,11 +3981,28 @@ impl Relay {
                             .any(|(slot, _)| slot != target_slot)
                     });
             if !another_channel_remains {
-                state.in_flight.retain(|_, request| {
-                    request.session_id != session_id
-                        || request.controller_id != binding.controller_id
-                        || request.controller_generation != binding.controller_generation
-                });
+                let dropped_requests: Vec<RequestId> = state
+                    .in_flight
+                    .iter()
+                    .filter(|(_, request)| {
+                        request.session_id == session_id
+                            && request.controller_id == binding.controller_id
+                            && request.controller_generation == binding.controller_generation
+                    })
+                    .map(|(req_id, _)| *req_id)
+                    .collect();
+                for req_id in &dropped_requests {
+                    state.in_flight.remove(req_id);
+                }
+                if !dropped_requests.is_empty() {
+                    tools::clear_requests(
+                        self.tool_telemetry(),
+                        &mut state.tool_state,
+                        &dropped_requests,
+                        "controller_replaced",
+                        "控制连接已被替换",
+                    );
+                }
             }
         }
         if let Some(bindings) = state.session_bindings.get(&session_id) {
@@ -3878,6 +4014,14 @@ impl Relay {
             .expect("Controller 已在同一锁内验证")
             .sessions
             .insert(session_id);
+        if let Some(connection_id) = managed_connection_id {
+            state.portal_disconnects.remove(&connection_id);
+            if let Some(boot_id) = state.agents.get(&agent_id).map(|agent| agent.hello.boot_id) {
+                state
+                    .portal_active_by_agent
+                    .insert(agent_id, (boot_id, session_id, connection_id));
+            }
+        }
         send_session_connection_update(
             &state,
             session_id,
@@ -3988,10 +4132,27 @@ impl Relay {
                 || approval.controller_id != binding.controller_id
                 || approval.controller_generation != binding.controller_generation
         });
-        state.in_flight.retain(|_, request| {
-            request.session_id != session
-                || !constant_time_eq(request.binding_token.as_bytes(), token.as_bytes())
-        });
+        let dropped_requests: Vec<RequestId> = state
+            .in_flight
+            .iter()
+            .filter(|(_, request)| {
+                request.session_id == session
+                    && constant_time_eq(request.binding_token.as_bytes(), token.as_bytes())
+            })
+            .map(|(req_id, _)| *req_id)
+            .collect();
+        for req_id in &dropped_requests {
+            state.in_flight.remove(req_id);
+        }
+        if !dropped_requests.is_empty() {
+            tools::clear_requests(
+                self.tool_telemetry(),
+                &mut state.tool_state,
+                &dropped_requests,
+                "agent_disconnected_controller",
+                "现场人员已断开连接",
+            );
+        }
         let _ = agent_sender.send(WireMessage::ControllerBindingRevoked {
             session_id: session,
             binding_token: binding.binding_token,
@@ -3999,6 +4160,7 @@ impl Relay {
         send_session_connection_update(&state, session, None);
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn release_controller_session(
         &self,
         controller_id: ControllerInstanceId,
@@ -4016,23 +4178,89 @@ impl Relay {
             };
         };
         let controller_kind = controller.kind;
-        let owned_portal =
-            state
-                .session_bindings
-                .get(&request.session_id)
-                .is_some_and(|bindings| {
-                    bindings.managed_connection_id.is_some()
-                        && bindings.slot_for_controller(controller_id, controller_generation)
-                            == Some(BindingSlot::PortalAi)
-                });
-        if owned_portal {
-            let result = self.close_managed_target(&mut state, request.session_id);
+        let controller_snapshot = ControllerRecord {
+            protocol_version: controller.protocol_version,
+            peer_ip: controller.peer_ip,
+            installation_id: controller.installation_id,
+            sender: controller.sender.clone(),
+            last_seen: controller.last_seen,
+            sessions: BTreeSet::new(),
+            owner_id: controller.owner_id,
+            kind: controller.kind,
+            connection_generation: controller.connection_generation,
+            hostname: None,
+            mac_address: None,
+        };
+        let current_slot = state
+            .session_bindings
+            .get(&request.session_id)
+            .and_then(|bindings| {
+                bindings.slot_for_controller(controller_id, controller_generation)
+            });
+        let owned_portal_connection = (current_slot == Some(BindingSlot::PortalAi))
+            .then(|| {
+                state
+                    .session_bindings
+                    .get(&request.session_id)
+                    .and_then(|bindings| bindings.managed_connection_id)
+            })
+            .flatten();
+        if let Some(connection_id) = owned_portal_connection {
+            let result = self.close_managed_connection_by_id(&mut state, connection_id);
+            if result.is_err() {
+                // 首次关闭门户库写失败时，立即摘除本控制端已核实的 PortalAi 槽位并登记 0 秒强制补救，
+                // 防止孤儿释放发后即忘、控制端继续发心跳导致该授权永久被判活。
+                portal_access::end_portal_binding_for_connection(
+                    &mut state,
+                    request.session_id,
+                    connection_id,
+                    "受管远程访问已解绑，等待后台补救清理",
+                    self.tool_telemetry(),
+                );
+                state.portal_force_close.insert(connection_id);
+            }
             return ReleaseSessionResult {
                 request_id: request.request_id,
                 session_id: request.session_id,
                 released: result.is_ok(),
                 error: result.err().map(|_| "受管授权撤销失败，请重试".to_owned()),
             };
+        }
+        // 仅当控制端当前未占用该会话任何槽位（例如重连换代后尚未恢复绑槽）时，才按精确消费者身份兜底释放门户连接；
+        // Hybrid 下持有 NativeAi / Human 槽位的控制端必须直接走普通解绑，绝不被通道 2 门户连接拦截。
+        if current_slot.is_none() && controller_kind == ControllerKind::Ai {
+            match self.release_unrebound_portal_connection_locked(
+                &mut state,
+                request.session_id,
+                controller_id,
+                &controller_snapshot,
+            ) {
+                Ok(portal_access::UnreboundPortalRelease::Closed) => {
+                    return ReleaseSessionResult {
+                        request_id: request.request_id,
+                        session_id: request.session_id,
+                        released: true,
+                        error: None,
+                    };
+                }
+                Ok(portal_access::UnreboundPortalRelease::OwnedByOther) => {
+                    return ReleaseSessionResult {
+                        request_id: request.request_id,
+                        session_id: request.session_id,
+                        released: false,
+                        error: Some("当前控制端未持有该受管会话授权".to_owned()),
+                    };
+                }
+                Ok(portal_access::UnreboundPortalRelease::NotApplicable) => {}
+                Err(_) => {
+                    return ReleaseSessionResult {
+                        request_id: request.request_id,
+                        session_id: request.session_id,
+                        released: false,
+                        error: Some("受管授权撤销失败，请重试".to_owned()),
+                    };
+                }
+            }
         }
         let removed_binding = state
             .session_bindings
@@ -4045,16 +4273,43 @@ impl Relay {
         {
             controller.sessions.remove(&request.session_id);
         }
-        if let Some((removed_slot, _)) = &removed_binding {
+        if let Some((removed_slot, binding)) = &removed_binding {
+            // 在同一状态锁内经非阻塞队列向 Agent 投递旧撤销，防止后续快速重绑超车。
+            if let Some(agent_sender) = state
+                .agents
+                .values()
+                .find(|agent| agent.session_id == request.session_id && agent.ready)
+                .and_then(|agent| agent.sender.clone())
+            {
+                let _ = agent_sender.send(WireMessage::ControllerBindingRevoked {
+                    session_id: request.session_id,
+                    binding_token: binding.binding_token.clone(),
+                });
+            }
             if let Some(bindings) = state.session_bindings.get_mut(&request.session_id) {
                 if *removed_slot == BindingSlot::Human {
                     bindings.human_takeover = false;
                 }
                 if bindings.is_empty() {
                     state.session_bindings.remove(&request.session_id);
-                    state
+                    let dropped_requests: Vec<RequestId> = state
                         .in_flight
-                        .retain(|_, entry| entry.session_id != request.session_id);
+                        .iter()
+                        .filter(|(_, entry)| entry.session_id == request.session_id)
+                        .map(|(req_id, _)| *req_id)
+                        .collect();
+                    for req_id in &dropped_requests {
+                        state.in_flight.remove(req_id);
+                    }
+                    if !dropped_requests.is_empty() {
+                        tools::clear_requests(
+                            self.tool_telemetry(),
+                            &mut state.tool_state,
+                            &dropped_requests,
+                            "connection_closed",
+                            "会话已释放",
+                        );
+                    }
                 }
             }
             if *removed_slot == BindingSlot::Human {
@@ -4069,20 +4324,6 @@ impl Relay {
                 || approval.controller_id != controller_id
                 || approval.controller_generation != controller_generation
         });
-        let agent_sender = removed_binding.as_ref().and_then(|_| {
-            state
-                .agents
-                .values()
-                .find(|agent| agent.session_id == request.session_id && agent.ready)
-                .and_then(|agent| agent.sender.clone())
-        });
-        drop(state);
-        if let (Some(sender), Some((_, binding))) = (agent_sender, removed_binding) {
-            let _ = sender.send(WireMessage::ControllerBindingRevoked {
-                session_id: request.session_id,
-                binding_token: binding.binding_token,
-            });
-        }
         ReleaseSessionResult {
             request_id: request.request_id,
             session_id: request.session_id,
@@ -4741,6 +4982,35 @@ impl Relay {
         };
 
         if matches!(request.operation, RemoteOperation::CloseConnection) {
+            let has_other_bindings =
+                state
+                    .session_bindings
+                    .get(&request.session_id)
+                    .is_some_and(|bindings| {
+                        [
+                            BindingSlot::Human,
+                            BindingSlot::NativeAi,
+                            BindingSlot::PortalAi,
+                        ]
+                        .into_iter()
+                        .any(|slot| slot != binding_slot && bindings.get_slot(slot).is_some())
+                    });
+            if has_other_bindings {
+                // Hybrid 多通道共存时绝不关闭其他通道桌面或向 Agent 转发整会话 CloseConnection；
+                // 直接返回成功响应，由紧随其后的 ReleaseSessionRequest 按当前绑定令牌隔离撤销。
+                let _ = controller_sender.send(WireMessage::RemoteResponse(RemoteResponse {
+                    request_id: request.request_id,
+                    session_id: request.session_id,
+                    exit_code: Some(0),
+                    summary: "多通道会话已转为仅解绑当前控制端，保留同会话其他控制端资源"
+                        .to_owned(),
+                    error_code: None,
+                    payload_base64: None,
+                    sha256: None,
+                    details: None,
+                }));
+                return;
+            }
             desktop::close(&mut state, request.session_id);
         }
         if matches!(request.operation, RemoteOperation::ReleaseHumanTakeover) {
@@ -5137,11 +5407,15 @@ impl Relay {
     async fn mark_agent_disconnected(&self, agent_id: AgentInstanceId, connection_generation: u64) {
         let (update, failures) = {
             let mut state = self.state.lock().await;
-            let update = if let Some(agent) = state.agents.get_mut(&agent_id) {
+            let now_instant = time::Instant::now();
+            let now_utc = Utc::now();
+            let disconnected_meta = if let Some(agent) = state.agents.get_mut(&agent_id) {
                 if agent.connection_generation == connection_generation {
                     agent.sender = None;
                     agent.ready = false;
                     let session_id = agent.session_id;
+                    let boot_id = agent.hello.boot_id;
+                    let lease_valid = agent.lease.is_valid_at(now_utc);
                     let update = descriptor(agent, ConnectionState::Reconnecting);
                     if let Some(bindings) = state.session_bindings.get_mut(&session_id) {
                         for (_, binding) in bindings.ai_bindings_mut() {
@@ -5149,14 +5423,25 @@ impl Relay {
                             binding.control_state = None;
                         }
                     }
-                    Some((session_id, update))
+                    Some((boot_id, session_id, lease_valid, update))
                 } else {
                     None
                 }
             } else {
                 None
             };
-            let update = update.map(|(_, update)| update);
+            // Agent 断线瞬间若租约仍有效，立即暂停同 boot/session 活动门户连接的失联宽限累计，
+            // 不依赖后台周期扫描，防止 SQLite 退避期间把离线时长误计入宽限期。
+            if let Some((boot_id, session_id, true, _)) = &disconnected_meta
+                && let Some(&(tracked_boot, tracked_session, conn_id)) =
+                    state.portal_active_by_agent.get(&agent_id)
+                && tracked_boot == *boot_id
+                && tracked_session == *session_id
+                && let Some(tracker) = state.portal_disconnects.get_mut(&conn_id)
+            {
+                tracker.pause(now_instant);
+            }
+            let update = disconnected_meta.map(|(_, _, _, update)| update);
             let mut failures = Vec::new();
             if let Some(descriptor) = &update {
                 tools::clear_session(
@@ -5221,21 +5506,14 @@ impl Relay {
         connection_generation: u64,
         stale_before: Option<time::Instant>,
     ) {
-        let revocations = {
-            let mut state = self.state.lock().await;
-            remove_controller_locked(
-                &mut state,
-                controller_id,
-                connection_generation,
-                stale_before,
-            )
-        };
-        for (sender, session_id, binding_token) in revocations {
-            let _ = sender.send(WireMessage::ControllerBindingRevoked {
-                session_id,
-                binding_token,
-            });
-        }
+        let mut state = self.state.lock().await;
+        let _ = remove_controller_locked(
+            &mut state,
+            controller_id,
+            connection_generation,
+            stale_before,
+            self.tool_telemetry(),
+        );
     }
 
     async fn cleanup_stale_controllers(&self) {
@@ -5393,11 +5671,15 @@ impl Relay {
                     info!(agent_instance_id = %agent_id, "已回收长期过期且未配对的 Agent 身份");
                 }
             }
-            if (removed_any || removed_unconfirmed || reclaimed_tests)
-                && let Err(error) = self.persist_state_locked(&state)
+            if (removed_any || removed_unconfirmed || reclaimed_tests || state.state_dirty)
+                && self.persist_state_locked(&state).is_ok()
             {
-                warn!(error = %error, "Relay 无法持久化租约清理结果");
+                state.state_dirty = false;
+            } else if removed_any || removed_unconfirmed || reclaimed_tests {
+                state.state_dirty = true;
+                warn!("Relay 无法持久化租约清理结果，将在后续周期重试");
             }
+            self.reconcile_portal_connections_locked(&mut state, time::Instant::now(), now);
             (notifications, failures)
         };
         for (sender, descriptor) in notifications {
@@ -5443,12 +5725,15 @@ fn append_audit(
 }
 
 /// The existing disconnect cleanup, shared with atomic installation revocation.
+/// 在同一状态锁内经非阻塞出站队列投递 `ControllerBindingRevoked`，避免快速重连的新绑定超车旧撤销，
+/// 同时返回并登记被解绑的受管门户连接标识以启动单调时钟宽限计时。
 fn remove_controller_locked(
     state: &mut RelayState,
     controller_id: ControllerInstanceId,
     connection_generation: u64,
     stale_before: Option<time::Instant>,
-) -> Vec<(Sender, SessionId, String)> {
+    tool_telemetry: Option<&tools::ToolTelemetryRuntime>,
+) -> Vec<Uuid> {
     if state
         .controllers
         .get(&controller_id)
@@ -5459,13 +5744,18 @@ fn remove_controller_locked(
     {
         return Vec::new();
     }
+    let now_instant = time::Instant::now();
     let controller = state
         .controllers
         .remove(&controller_id)
         .expect("Controller 已在同一锁内验证");
     controller.sender.slow_consumer.notify_one();
-    let mut revocations = Vec::new();
+    let mut removed_portal_ids = Vec::new();
     for session_id in controller.sessions {
+        let managed_connection_id = state
+            .session_bindings
+            .get(&session_id)
+            .and_then(|bindings| bindings.managed_connection_id);
         let removed_binding = state
             .session_bindings
             .get_mut(&session_id)
@@ -5473,13 +5763,32 @@ fn remove_controller_locked(
                 bindings.remove_owned(controller.kind, controller_id, connection_generation)
             });
         if let Some((removed_slot, binding)) = removed_binding {
+            if removed_slot == BindingSlot::PortalAi
+                && let Some(connection_id) = managed_connection_id
+            {
+                let agent_online = state
+                    .agents
+                    .values()
+                    .find(|agent| agent.session_id == session_id)
+                    .is_some_and(|agent| agent.ready && agent.sender.is_some());
+                state
+                    .portal_disconnects
+                    .entry(connection_id)
+                    .or_insert_with(|| {
+                        portal_access::PortalDisconnectTracker::new(now_instant, agent_online)
+                    });
+                removed_portal_ids.push(connection_id);
+            }
             if let Some(agent_sender) = state
                 .agents
                 .values()
                 .find(|agent| agent.session_id == session_id && agent.ready)
                 .and_then(|agent| agent.sender.clone())
             {
-                revocations.push((agent_sender, session_id, binding.binding_token));
+                let _ = agent_sender.send(WireMessage::ControllerBindingRevoked {
+                    session_id,
+                    binding_token: binding.binding_token,
+                });
             }
             if let Some(bindings) = state.session_bindings.get_mut(&session_id) {
                 if removed_slot == BindingSlot::Human {
@@ -5487,10 +5796,25 @@ fn remove_controller_locked(
                 }
                 if bindings.is_empty() {
                     state.session_bindings.remove(&session_id);
-                    // 最后一个绑定被撤销时，沿用 Agent 的整 session 清理边界。
-                    state
+                    // 最后一个绑定被撤销时，沿用 Agent 的整 session 清理边界并同步清理工具遥测。
+                    let dropped_requests: Vec<RequestId> = state
                         .in_flight
-                        .retain(|_, request| request.session_id != session_id);
+                        .iter()
+                        .filter(|(_, request)| request.session_id == session_id)
+                        .map(|(req_id, _)| *req_id)
+                        .collect();
+                    for req_id in &dropped_requests {
+                        state.in_flight.remove(req_id);
+                    }
+                    if !dropped_requests.is_empty() {
+                        tools::clear_requests(
+                            tool_telemetry,
+                            &mut state.tool_state,
+                            &dropped_requests,
+                            "controller_disconnected",
+                            "控制端已断开连接",
+                        );
+                    }
                 }
             }
             if removed_slot == BindingSlot::Human {
@@ -5505,7 +5829,7 @@ fn remove_controller_locked(
             || approval.controller_generation != connection_generation
     });
     // 保留在途请求的原代次；断线不等于 Agent 已确认取消。
-    revocations
+    removed_portal_ids
 }
 
 /// Append to the complete JSON filename, including its extension, so arbitrary legacy
