@@ -5808,7 +5808,7 @@ async fn wait_for_mcp_shutdown_signal() {
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
-            _ = async {
+            () = async {
                 match sigterm.as_mut() {
                     Some(stream) => {
                         let _ = stream.recv().await;
@@ -5816,7 +5816,7 @@ async fn wait_for_mcp_shutdown_signal() {
                     None => std::future::pending::<()>().await,
                 }
             } => {}
-            _ = async {
+            () = async {
                 match sighup.as_mut() {
                     Some(stream) => {
                         let _ = stream.recv().await;
