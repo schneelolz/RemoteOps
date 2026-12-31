@@ -2389,7 +2389,7 @@ impl SystemDevice {
         .await
     }
 
-    #[cfg(any(windows, test))]
+    #[cfg(windows)]
     async fn run_process_streaming_with_environment(
         &self,
         executable: String,
@@ -3485,7 +3485,7 @@ fn require_ssh_host_trusted(path: &Path, host: &str, port: u16) -> Result<(), De
 }
 
 /// 将信任文件作为一个 OpenSSH 配置值传递，避免空格拆成多个信任来源。
-#[cfg(test)]
+#[cfg(all(test, windows))]
 fn ssh_known_hosts_option(path: &Path) -> Result<String, DeviceError> {
     if path.to_str().is_none() {
         return Err(DeviceError::InvalidInput(
