@@ -17,6 +17,7 @@ LegalCopyright = "Copyright (c) RemoteOps contributors"
 
 [dependencies]
 remoteops-tool-center = { path = "../../crates/remoteops-tool-center", features = ["json-schema"] }
+remoteops-tool-runtime = { path = "../../crates/remoteops-tool-runtime", features = ["json-schema"] }
 remoteops-i18n = { path = "../../crates/remoteops-i18n" }
 anyhow.workspace = true
 async-trait.workspace = true
