@@ -455,26 +455,43 @@ mod tests {
 
     #[test]
     fn portal_disconnect_grace_seconds_enforces_bounds() {
-        let default_args = Args::try_parse_from(["remoteops-relay"]).unwrap();
+        let owner_id = super::ControllerOwnerId::new().to_string();
+        let default_args =
+            Args::try_parse_from(["remoteops-relay", "--controller-owner-id", &owner_id]).unwrap();
         assert_eq!(default_args.portal_disconnect_grace_seconds, 90);
-        let min_args =
-            Args::try_parse_from(["remoteops-relay", "--portal-disconnect-grace-seconds", "60"])
-                .unwrap();
+        let min_args = Args::try_parse_from([
+            "remoteops-relay",
+            "--controller-owner-id",
+            &owner_id,
+            "--portal-disconnect-grace-seconds",
+            "60",
+        ])
+        .unwrap();
         assert_eq!(min_args.portal_disconnect_grace_seconds, 60);
         let max_args = Args::try_parse_from([
             "remoteops-relay",
+            "--controller-owner-id",
+            &owner_id,
             "--portal-disconnect-grace-seconds",
             "600",
         ])
         .unwrap();
         assert_eq!(max_args.portal_disconnect_grace_seconds, 600);
         assert!(
-            Args::try_parse_from(["remoteops-relay", "--portal-disconnect-grace-seconds", "59",])
-                .is_err()
+            Args::try_parse_from([
+                "remoteops-relay",
+                "--controller-owner-id",
+                &owner_id,
+                "--portal-disconnect-grace-seconds",
+                "59",
+            ])
+            .is_err()
         );
         assert!(
             Args::try_parse_from([
                 "remoteops-relay",
+                "--controller-owner-id",
+                &owner_id,
                 "--portal-disconnect-grace-seconds",
                 "601",
             ])
