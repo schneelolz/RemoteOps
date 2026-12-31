@@ -24,6 +24,8 @@
   "agent.preferences.light": "亮色",
   "agent.preferences.dark": "暗色",
   "agent.engineer.connected": "工程师已连接",
+  "agent.controller.ai": "AI 控制端",
+  "agent.controller.human": "人工工程师",
   "app.agent_title": "RemoteOps 远程协助",
   "app.agent_brand": "RemoteOps Agent",
   "app.controller_title": "RemoteOps 控制中心",

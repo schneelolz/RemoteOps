@@ -1,5 +1,10 @@
 //! Bounded activity view driven exclusively by actual task events.
-use crate::egui;
+use crate::{
+    appearance::Palette,
+    egui,
+    ui_kit::{self, Tone},
+};
+use egui_phosphor::regular as icons;
 use remoteops_agent::{AgentEvent, AgentOperationState};
 use remoteops_domain::RequestId;
 use remoteops_i18n::Language;
@@ -133,6 +138,18 @@ impl ActivityModel {
         });
     }
     pub fn render(&self, ui: &mut egui::Ui, language: Language) {
+        self.render_with_max_height(ui, language, None);
+    }
+
+    /// 渲染活动卡片；传入 `max_card_height` 时按剩余空间精确限制卡片与滚动视口高度，
+    /// 避免紧凑窗口下挤占下方控制码横条或底部托盘。
+    pub(crate) fn render_with_max_height(
+        &self,
+        ui: &mut egui::Ui,
+        language: Language,
+        max_card_height: Option<f32>,
+    ) {
+        let colors = Palette::current(ui.ctx());
         let zh = language == Language::ZhCn;
         let active = !self.running.is_empty();
         let waiting = !active && self.connected && self.ran;
@@ -151,44 +168,66 @@ impl ActivityModel {
         } else {
             "Activity"
         };
-        ui.label(format!("{title}{}", if waiting { dots } else { "" }));
-        let (rect, _) =
-            ui.allocate_exact_size(egui::vec2(ui.available_width(), 2.0), egui::Sense::hover());
-        if active {
-            #[allow(clippy::cast_possible_truncation)]
-            let phase = (time.fract()) as f32;
-            let x = rect.left() + phase * rect.width();
-            ui.painter().hline(
-                x..=(x + 40.0).min(rect.right()),
-                rect.center().y,
-                egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
-            );
-        }
-        egui::ScrollArea::vertical()
-            .id_salt("product-activity")
-            .max_height(80.0)
-            .min_scrolled_height(80.0)
-            .stick_to_bottom(true)
+        let (tile_tone, tile_icon) = if active {
+            (Tone::Accent, icons::SPINNER_GAP)
+        } else if waiting {
+            (Tone::Neutral, icons::CLOCK)
+        } else {
+            (Tone::Neutral, icons::LIST_BULLETS)
+        };
+        let compact_card = max_card_height.is_some_and(|limit| limit < 156.0);
+        let margin_y = if compact_card { 7 } else { 10 };
+        let tile_size = if compact_card { 24.0 } else { 28.0 };
+        let icon_size = if compact_card { 14.0 } else { 15.0 };
+        let header_gap = if compact_card { 6.0 } else { 8.0 };
+        let track_gap = if compact_card { 4.0 } else { 6.0 };
+        let chrome_height =
+            f32::from(margin_y) * 2.0 + tile_size + header_gap + 2.0 + track_gap + 4.0;
+        // 卡片外框画在默认渲染函数内部，避免定制产品替换 Activity 扩展区时出现双重边框。
+        let scroll_height = match max_card_height {
+            Some(limit) => (limit - chrome_height).clamp(24.0, 224.0),
+            None => (ui.available_height() - 108.0).clamp(40.0, 224.0),
+        };
+        ui_kit::card_frame(colors)
+            .inner_margin(egui::Margin::symmetric(12, margin_y))
             .show(ui, |ui| {
-                for row in &self.summaries {
-                    let text = row
-                        .terminal
-                        .map_or(row.text.as_str(), |state| terminal_text(state, zh));
-                    // 计数先占右侧空间，长正文省略时仍可看到总次数。
-                    ui.allocate_ui_with_layout(
-                        egui::vec2(ui.available_width(), 20.0),
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            if row.repetitions > 1 {
-                                ui.label(format!("× {}", row.repetitions));
-                            }
-                            ui.add_sized(
-                                egui::vec2(ui.available_width(), 20.0),
-                                egui::Label::new(text).truncate(),
-                            );
-                        },
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 0.0;
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().interact_size.y = 0.0;
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui_kit::icon_tile(ui, colors, tile_tone, tile_icon, tile_size, icon_size);
+                    ui.label(
+                        egui::RichText::new(format!("{title}{}", if waiting { dots } else { "" }))
+                            .font(ui_kit::semibold_font(14.0))
+                            .color(colors.text),
                     );
-                }
+                    if active {
+                        ui_kit::pill(
+                            ui,
+                            colors,
+                            Tone::Accent,
+                            None,
+                            &self.running.len().to_string(),
+                            11.0,
+                        );
+                    }
+                });
+                ui.add_space(header_gap);
+                ui_kit::progress_track(ui, colors, active);
+                ui.add_space(track_gap);
+                egui::ScrollArea::vertical()
+                    .id_salt("product-activity")
+                    .max_height(scroll_height)
+                    .min_scrolled_height(scroll_height.min(56.0))
+                    .stick_to_bottom(true)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let total_rows = self.summaries.len();
+                        for (index, row) in self.summaries.iter().enumerate() {
+                            render_activity_row(ui, colors, row, zh, index + 1 == total_rows);
+                        }
+                    });
             });
         if (active || waiting)
             && ui.is_rect_visible(ui.min_rect())
@@ -203,6 +242,88 @@ impl ActivityModel {
         }
     }
 }
+fn render_activity_row(ui: &mut egui::Ui, colors: Palette, row: &Summary, zh: bool, is_last: bool) {
+    let text = row
+        .terminal
+        .map_or(row.text.as_str(), |state| terminal_text(state, zh));
+    let (row_color, row_icon) = match row.terminal {
+        Some(AgentOperationState::Succeeded) => (
+            colors.success_text,
+            Some((icons::CHECK_CIRCLE, colors.success)),
+        ),
+        Some(AgentOperationState::Failed) => (
+            colors.danger_text,
+            Some((icons::X_CIRCLE, colors.danger_text)),
+        ),
+        Some(AgentOperationState::Cancelled | AgentOperationState::Interrupted) => (
+            colors.warning_text,
+            Some((icons::WARNING, colors.warning_text)),
+        ),
+        Some(AgentOperationState::Running) => (
+            colors.accent_text,
+            Some((icons::ARROW_CLOCKWISE, colors.accent)),
+        ),
+        None => (colors.text, None),
+    };
+    let fill = if is_last {
+        colors.surface_inset
+    } else {
+        egui::Color32::TRANSPARENT
+    };
+    egui::Frame::new()
+        .fill(fill)
+        .corner_radius(egui::CornerRadius::same(7))
+        .inner_margin(egui::Margin::symmetric(8, 3))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // 计数先占右侧空间，长正文省略时仍可看到总次数。
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 20.0),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if row.repetitions > 1 {
+                        egui::Frame::new()
+                            .fill(colors.surface_inset)
+                            .stroke(egui::Stroke::new(1.0, colors.border))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(6, 1))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("×{}", row.repetitions))
+                                        .font(ui_kit::code_font(11.0))
+                                        .color(colors.secondary),
+                                );
+                            });
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if let Some((icon, color)) = row_icon {
+                            ui.label(
+                                egui::RichText::new(icon)
+                                    .font(ui_kit::body_font(14.0))
+                                    .color(color),
+                            );
+                        } else {
+                            let (dot_rect, _) = ui
+                                .allocate_exact_size(egui::vec2(14.0, 14.0), egui::Sense::hover());
+                            ui.painter()
+                                .circle_filled(dot_rect.center(), 2.5, colors.tertiary);
+                        }
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(text)
+                                    .font(ui_kit::body_font(13.0))
+                                    .color(row_color),
+                            )
+                            .truncate(),
+                        );
+                    });
+                },
+            );
+        });
+}
+
 fn terminal_text(state: AgentOperationState, zh: bool) -> &'static str {
     match (state, zh) {
         (AgentOperationState::Succeeded, true) => "执行成功",

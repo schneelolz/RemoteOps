@@ -3619,7 +3619,11 @@ async fn execute_request(
                     },
                 );
             }
-            if let Some(details) = &response.details {
+            // 图形观察与输入响应体包含整屏截图或 UIA 树，已在 RemoteResponse.details 完整返回；
+            // 不再重复序列化转义写入 OutputChunk，避免双倍大帧流量冲击连接。
+            if should_emit_details_output_chunk(&request.operation)
+                && let Some(details) = &response.details
+            {
                 send_response_event(
                     sender,
                     sequence,
@@ -3664,6 +3668,10 @@ async fn execute_request(
         }
     }
     final_terminal
+}
+
+fn should_emit_details_output_chunk(operation: &RemoteOperation) -> bool {
+    !operation.is_visual()
 }
 
 fn cancelled_operation_response(
@@ -5811,10 +5819,7 @@ async fn detect_environment_profile_inner(
         }
     })
     .collect();
-    let ssh_executable = SystemDevice::openssh_executable()
-        .ok()
-        .filter(|path| path.is_file());
-    let ssh_available = policy.allows("ssh") && ssh_executable.is_some();
+    let ssh_available = policy.allows("ssh");
     let keyscan_available = policy.allows("ssh") && device.has_ssh_scanner();
 
     EnvironmentProfile {
@@ -5832,10 +5837,8 @@ async fn detect_environment_profile_inner(
             #[allow(unused_mut)]
             let mut tools = ssh_tool_profiles(
                 ssh_available,
-                (ssh_available && versions)
-                    .then(|| command_summary_line(ssh_executable.as_ref()?, &["-V"]))
-                    .flatten(),
-                cfg!(windows) && device.has_bundled_ssh(),
+                ssh_available.then(|| "native_russh".to_owned()),
+                false,
                 keyscan_available,
             );
             #[cfg(target_os = "linux")]
@@ -11182,6 +11185,233 @@ mod resource_response_tests {
                 .error_code
                 .as_deref(),
             Some("cancelled")
+        );
+    }
+
+    struct ReadyVisualProvider;
+
+    #[async_trait]
+    impl VisualProvider for ReadyVisualProvider {
+        async fn observe(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            include_screenshot: bool,
+            include_ui_tree: bool,
+            _display_id: Option<&str>,
+        ) -> Result<remoteops_domain::VisualObservation, remoteops_visual::VisualProviderError>
+        {
+            Ok(remoteops_domain::VisualObservation {
+                request_id,
+                session_id,
+                provider_instance_id: "ready-mock".to_owned(),
+                state: remoteops_domain::VisualSessionState::Ready,
+                windows: vec![remoteops_domain::VisualWindow {
+                    window_id: "0x1".to_owned(),
+                    process_id: 1,
+                    process_name: "explorer".to_owned(),
+                    title: "Desktop".to_owned(),
+                    automation_id: None,
+                    session_id: "1".to_owned(),
+                    left: 0,
+                    top: 0,
+                    width: 1920,
+                    height: 1080,
+                    fingerprint: "win-fp".to_owned(),
+                }],
+                displays: Vec::new(),
+                active_window_fingerprint: Some("win-fp".to_owned()),
+                ui_tree: include_ui_tree.then(|| serde_json::json!({"available": true})),
+                screenshot_base64: include_screenshot.then(|| "fake-png".to_owned()),
+                screenshot_width: include_screenshot.then_some(1920),
+                screenshot_height: include_screenshot.then_some(1080),
+                screenshot_scale_percent: include_screenshot.then_some(100),
+                cursor_x: Some(10),
+                cursor_y: Some(20),
+                redacted: false,
+            })
+        }
+
+        async fn focus_window(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            window_fingerprint: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .focus_window(request_id, session_id, window_fingerprint)
+                .await
+        }
+
+        async fn wait_for(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            condition: &str,
+            timeout_millis: u64,
+        ) -> Result<remoteops_domain::VisualObservation, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .wait_for(request_id, session_id, condition, timeout_millis)
+                .await
+        }
+
+        async fn invoke(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            target: &remoteops_domain::VisualTarget,
+            action: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .invoke(request_id, session_id, target, action)
+                .await
+        }
+
+        async fn type_text(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            target: &remoteops_domain::VisualTarget,
+            text: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .type_text(request_id, session_id, target, text)
+                .await
+        }
+
+        async fn send_input(
+            &self,
+            request_id: RequestId,
+            session_id: SessionId,
+            target: &remoteops_domain::VisualTarget,
+            input: &str,
+        ) -> Result<remoteops_domain::VisualActionResult, remoteops_visual::VisualProviderError>
+        {
+            remoteops_visual::MockVisualProvider
+                .send_input(request_id, session_id, target, input)
+                .await
+        }
+
+        async fn stop(
+            &self,
+            _session_id: SessionId,
+        ) -> Result<(), remoteops_visual::VisualProviderError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn visual_operations_omit_details_output_chunk_across_all_platforms() {
+        for visual_op in runtime::visual_operations() {
+            assert!(
+                !should_emit_details_output_chunk(&visual_op),
+                "图形操作不得将巨型 details 重复塞入 OutputChunk：{visual_op:?}"
+            );
+        }
+        assert!(should_emit_details_output_chunk(
+            &RemoteOperation::GetTargetContext
+        ));
+        assert!(should_emit_details_output_chunk(
+            &RemoteOperation::TestPort {
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            }
+        ));
+    }
+
+    #[tokio::test]
+    async fn visual_observe_omits_duplicate_output_chunk_while_preserving_response_details() {
+        // RuntimeBoundary::snapshot() 实时核验宿主机交互桌面事实，无头 Linux/Session 0 Runner 上
+        // 不允许放行图形请求；仅在有真实交互桌面的宿主上执行完整 execute_request 端到端验证。
+        if remoteops_native_host::collect().interactive_desktop != Some(true) {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let device = SystemDevice::with_transfer_root(dir.path()).unwrap();
+        let (sender, mut receiver) = mpsc::unbounded_channel();
+        let sequence = Arc::new(AtomicU64::new(1));
+        let mut options = AgentRuntimeOptions::interactive(ProductProfile::default());
+        options.visual_enabled = true;
+        options.visual_provider_factory = Some(Arc::new(|| Arc::new(ReadyVisualProvider)));
+        let facts = remoteops_domain::TargetRuntimeFacts {
+            process_session_id: Some(1),
+            interactive_desktop: remoteops_domain::CapabilityAvailability::Available,
+            observed_at: Utc::now(),
+            source: "test".to_owned(),
+        };
+        let (boundary, visual_provider, _) =
+            runtime::prepare(&options, &EnvironmentProfile::empty(), facts)
+                .await
+                .unwrap();
+        let runtime_state = RequestRuntimeState {
+            protocol_version: remoteops_protocol::PROTOCOL_VERSION,
+            desktop_close: None,
+            binding_token: "test-binding".to_owned(),
+            log_observer: None,
+            file_commit: FileCommitControl::default(),
+            boundary: Arc::new(boundary),
+            shell_sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            serial_sessions: Arc::new(Mutex::new(BTreeMap::new())),
+            file_uploads: Arc::new(Mutex::new(BTreeMap::new())),
+            used_credential_envelopes: Arc::new(Mutex::new(BTreeSet::new())),
+            visual_provider,
+        };
+        let request = RemoteRequest {
+            request_id: RequestId::new(),
+            session_id: SessionId::new(),
+            source: remoteops_domain::EventSource::Ai,
+            operation: RemoteOperation::VisualObserve {
+                include_screenshot: true,
+                include_ui_tree: true,
+                display_id: None,
+            },
+            approval_id: None,
+            payload_base64: None,
+            control_proof: None,
+        };
+        let terminal = AtomicTaskTerminal::running();
+        let keys = CredentialEncryptionKeyPair::generate();
+        let final_state = execute_request(
+            &device,
+            &sender,
+            &sequence,
+            &runtime_state,
+            AgentInstanceId::new(),
+            &keys,
+            request,
+            &terminal,
+        )
+        .await;
+        assert_eq!(final_state, TaskTerminal::Completed);
+        let mut saw_output_chunk = false;
+        let mut saw_response_details = false;
+        while let Ok(message) = receiver.try_recv() {
+            match message {
+                WireMessage::RemoteEvent(RemoteEvent {
+                    payload: EventPayload::OutputChunk { .. },
+                    ..
+                }) => saw_output_chunk = true,
+                WireMessage::RemoteResponse(resp) => {
+                    saw_response_details = resp
+                        .details
+                        .as_ref()
+                        .and_then(|d| d.get("screenshot_base64"))
+                        .is_some();
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            !saw_output_chunk,
+            "图形观察不得再将巨型 details 重复塞入 OutputChunk"
+        );
+        assert!(
+            saw_response_details,
+            "RemoteResponse.details 必须完整保留图形观察结果"
         );
     }
 }

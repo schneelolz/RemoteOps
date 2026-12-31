@@ -565,6 +565,54 @@ pub(super) fn close_session(state: &mut RelayState, session_id: SessionId, reaso
     }
 }
 
+/// 仅关闭指定会话下属于特定控制端与连接代次的持续 TCP 转发，不干扰同会话的其他通道。
+pub(super) fn close_for_binding(
+    state: &mut RelayState,
+    session_id: SessionId,
+    controller_id: ControllerInstanceId,
+    controller_generation: u64,
+    reason: &str,
+) {
+    let ids = state
+        .tcp
+        .forwards
+        .iter()
+        .filter(|(_, forward)| {
+            forward.session_id == session_id
+                && forward.controller_id == controller_id
+                && forward.controller_generation == controller_generation
+        })
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    for id in ids {
+        close(state, id, reason);
+    }
+}
+
+/// 清理指定会话下属于某控制端、但对应连接代次已失效的残留 TCP 转发。
+pub(super) fn close_stale_for_controller_session(
+    state: &mut RelayState,
+    session_id: SessionId,
+    controller_id: ControllerInstanceId,
+    reason: &str,
+) {
+    let ids = state
+        .tcp
+        .forwards
+        .iter()
+        .filter(|(_, forward)| {
+            forward.session_id == session_id
+                && forward.controller_id == controller_id
+                && active_controller(state, forward.controller_id, forward.controller_generation)
+                    .is_none()
+        })
+        .map(|(id, _)| *id)
+        .collect::<Vec<_>>();
+    for id in ids {
+        close(state, id, reason);
+    }
+}
+
 pub(super) fn close(state: &mut RelayState, id: RequestId, reason: &str) {
     let Some(forward) = state.tcp.forwards.remove(&id) else {
         return;

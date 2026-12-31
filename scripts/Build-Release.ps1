@@ -4,7 +4,8 @@ param(
     [switch]$SkipLinux,
     [switch]$CleanLegacyArtifacts,
     [string]$PlinkSourcePath,
-    [switch]$IncludeNativePreview
+    [switch]$IncludeNativePreview,
+    [switch]$IncludeLegacyEgui
 )
 
 Set-StrictMode -Version Latest
@@ -103,7 +104,8 @@ New-Item -ItemType Directory -Force -Path $resolvedReleaseRoot | Out-Null
 & (Join-Path $PSScriptRoot 'Build-Windows.ps1') `
     -OutputDirectory $windowsOutput `
     -PlinkSourcePath $PlinkSourcePath `
-    -IncludeNativePreview:$IncludeNativePreview
+    -IncludeNativePreview:$IncludeNativePreview `
+    -IncludeLegacyEgui:$IncludeLegacyEgui
 if ($LASTEXITCODE -ne 0) {
     throw 'Windows 发布构建失败。'
 }

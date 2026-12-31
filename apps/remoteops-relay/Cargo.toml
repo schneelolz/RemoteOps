@@ -1,6 +1,6 @@
 [package]
 name = "remoteops-relay"
-version = "0.2.0-preview.39"
+version = "0.2.0-preview.40"
 publish = false
 edition.workspace = true
 license.workspace = true
@@ -47,6 +47,7 @@ remoteops-build = { path = "../../crates/remoteops-build" }
 winresource.workspace = true
 
 [dev-dependencies]
+rusqlite.workspace = true
 tower = { version = "0.5", features = ["util"] }
 tokio = { workspace = true, features = ["test-util"] }
 

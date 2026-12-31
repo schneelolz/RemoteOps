@@ -90,18 +90,23 @@ if ($forbiddenFiles.Count -gt 0) {
     throw "Release artifact contains forbidden files: $($relativeNames -join ', ')"
 }
 
-$agentGui = Join-Path $resolvedArtifactRoot 'remoteops-agent-gui.exe'
-if (Test-Path -LiteralPath $agentGui -PathType Leaf) {
+$agentGuiExecutables = @(
+    @('remoteops-agent-native-prototype.exe', 'remoteops-agent-gui.exe') |
+        Where-Object { Test-Path -LiteralPath (Join-Path $resolvedArtifactRoot $_) -PathType Leaf }
+)
+if ($agentGuiExecutables.Count -gt 0) {
     $askpass = Join-Path $resolvedArtifactRoot 'remoteops-ssh-askpass.exe'
     $manifestPath = Join-Path $resolvedArtifactRoot 'manifest.json'
-    if (-not (Test-Path -LiteralPath $askpass -PathType Leaf)) {
-        throw 'Windows Agent GUI 发布目录缺少 remoteops-ssh-askpass.exe。'
-    }
     if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
         throw 'Windows Agent GUI 发布目录缺少 manifest.json。'
     }
     $manifest = @(Get-Content -LiteralPath $manifestPath -Raw | ConvertFrom-Json)
-    foreach ($requiredExecutable in @('remoteops-agent-gui.exe', 'remoteops-ssh-askpass.exe')) {
+    # 纯 Rust 原生 SSH 已内置于 Agent，remoteops-ssh-askpass.exe 不再作为必选伴随组件；仅当目录内存在时核对清单。
+    $requiredExecutables = @($agentGuiExecutables)
+    if (Test-Path -LiteralPath $askpass -PathType Leaf) {
+        $requiredExecutables += 'remoteops-ssh-askpass.exe'
+    }
+    foreach ($requiredExecutable in $requiredExecutables) {
         $entries = @($manifest | Where-Object File -CEQ $requiredExecutable)
         if ($entries.Count -ne 1) {
             throw "manifest.json 必须且只能包含一个 ${requiredExecutable} 条目。"

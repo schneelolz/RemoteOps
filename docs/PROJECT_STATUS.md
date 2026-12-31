@@ -1,6 +1,6 @@
 # 项目状态
 
-更新时间：2026-12-29
+更新时间：2026-12-30
 
 ## 当前基线
 
@@ -16,9 +16,9 @@
 | 组件 | 当前源码版本 | 说明 |
 | --- | --- | --- |
 | `remoteops-agent` | `0.2.0-preview.48` | 现场 Agent 核心与 CLI |
-| `remoteops-controller-mcp` | `0.2.0-preview.42` | 本地 STDIO MCP Server（默认 57 项工具，含测试 UI 共 59 项） |
-| `remoteops-relay` | `0.2.0-preview.39` | TLS 中继、权限权威与管理 API |
-| `remoteops-agent-gui` | `0.2.0-preview.38` | Windows 现场被控端 GUI |
+| `remoteops-controller-mcp` | `0.2.0-preview.43` | 本地 STDIO MCP Server（默认 57 项工具，含测试 UI 共 59 项） |
+| `remoteops-relay` | `0.2.0-preview.40` | TLS 中继、权限权威与管理 API |
+| `remoteops-agent-gui` | `0.2.0-preview.39` | Windows 现场被控端 GUI |
 | `remoteops-agent-service` | `0.2.0-preview.19` | Windows / Linux 无界面服务宿主 |
 | `remoteops-controller-gui` | `0.2.0-preview.12` | 控制端桌面 GUI |
 | `remoteops-controller-cli` | `0.2.0-preview.9` | 控制端 CLI |

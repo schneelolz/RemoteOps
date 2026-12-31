@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param()
 
 Set-StrictMode -Version Latest
@@ -9,12 +9,12 @@ $fixtureRoot = Join-Path ([IO.Path]::GetTempPath()) ('remoteops-artifact-gate-' 
 $manifestPath = Join-Path $fixtureRoot 'manifest.json'
 
 function New-VersionFixture {
-    param([string]$Executable, [string]$Version)
+    param([string]$Executable, [string]$Version, [string]$FileVersion = '0.2.0.0')
     # Add-Type alone omits native resources; Windows FileVersionInfo needs them.
     Add-Type -AssemblyName Microsoft.CodeAnalysis.CSharp
     $source = @"
 using System.Reflection;
-[assembly: AssemblyFileVersion("0.2.0.0")]
+[assembly: AssemblyFileVersion("$FileVersion")]
 [assembly: AssemblyInformationalVersion("$Version")]
 public static class ArtifactFixture { }
 "@
@@ -64,14 +64,15 @@ try {
     # The preview numbers intentionally differ, matching independent components.
     $manifest = @(
         foreach ($component in @(
-            @{ Package = 'remoteops-agent-gui'; Version = '0.2.0-preview.9' },
-            @{ Package = 'remoteops-ssh-askpass'; Version = '0.2.0-preview.6' }
+            @{ Package = 'remoteops-agent-native-prototype'; Version = '0.5.7'; FileVersion = '0.5.7.0' },
+            @{ Package = 'remoteops-agent-gui'; Version = '0.2.0-preview.9'; FileVersion = '0.2.0.0' },
+            @{ Package = 'remoteops-ssh-askpass'; Version = '0.2.0-preview.6'; FileVersion = '0.2.0.0' }
         )) {
             $executable = Join-Path $fixtureRoot ($component.Package + '.exe')
-            New-VersionFixture -Executable $executable -Version $component.Version
+            New-VersionFixture -Executable $executable -Version $component.Version -FileVersion $component.FileVersion
             $item = Get-Item -LiteralPath $executable
             if (
-                $item.VersionInfo.FileVersion -cne '0.2.0.0' -or
+                $item.VersionInfo.FileVersion -cne $component.FileVersion -or
                 $item.VersionInfo.ProductVersion -cne $component.Version
             ) {
                 throw "Fixture is missing expected Windows version resources: $($component.Package)"
@@ -91,42 +92,44 @@ try {
     Write-FixtureManifest $manifest
     & $gate -ArtifactRoot $fixtureRoot
 
-    $manifest[1].CargoVersion = $manifest[0].CargoVersion
+    $manifest[2].CargoVersion = $manifest[1].CargoVersion
     Write-FixtureManifest $manifest
     Assert-GateRejects 'Windows 文件版本与自身 Cargo 版本不匹配'
 
     $manifest = @($baseline | ConvertFrom-Json)
-    $manifest[1].CargoVersion = ''
+    $manifest[2].CargoVersion = ''
     Write-FixtureManifest $manifest
     Assert-GateRejects 'manifest.json 中缺少 Cargo 版本'
 
     foreach ($field in @('FileVersion', 'ProductVersion')) {
         $manifest = @($baseline | ConvertFrom-Json)
-        $manifest[1].$field = '0.0.0'
+        $manifest[2].$field = '0.0.0'
         Write-FixtureManifest $manifest
         Assert-GateRejects 'manifest.json 中的 Windows 文件版本不匹配'
     }
 
     $manifest = @($baseline | ConvertFrom-Json)
-    $manifest[1].Sha256 = '0' * 64
+    $manifest[2].Sha256 = '0' * 64
     Write-FixtureManifest $manifest
     Assert-GateRejects 'manifest.json 中的 SHA-256 不匹配'
 
     $manifest = @($baseline | ConvertFrom-Json)
-    $manifest[1].Length += 1
+    $manifest[2].Length += 1
     Write-FixtureManifest $manifest
     Assert-GateRejects 'manifest.json 中的文件大小不匹配'
 
     $manifest = @($baseline | ConvertFrom-Json)
-    Write-FixtureManifest @($manifest[0], $manifest[1], $manifest[1])
+    Write-FixtureManifest @($manifest[0], $manifest[1], $manifest[2], $manifest[2])
     Assert-GateRejects 'manifest.json 必须且只能包含一个 remoteops-ssh-askpass.exe 条目'
 
-    Write-FixtureManifest @($manifest[0])
+    Write-FixtureManifest @($manifest[0], $manifest[1])
     Assert-GateRejects 'manifest.json 必须且只能包含一个 remoteops-ssh-askpass.exe 条目'
 
-    Write-FixtureManifest $manifest
+    # 默认仅交付 Win32 原生 Agent（不含遗留 egui 也不再要求 remoteops-ssh-askpass.exe）时门禁同样通过。
+    Remove-Item -LiteralPath (Join-Path $fixtureRoot 'remoteops-agent-gui.exe')
     Remove-Item -LiteralPath (Join-Path $fixtureRoot 'remoteops-ssh-askpass.exe')
-    Assert-GateRejects 'Windows Agent GUI 发布目录缺少 remoteops-ssh-askpass.exe'
+    Write-FixtureManifest @($manifest[0])
+    & $gate -ArtifactRoot $fixtureRoot
 
     # Verify macOS Desktop .app path sanitization boundaries: first-party dylibs must not
     # leak user profile paths, and third-party runtime dylibs must still reject workspace paths.

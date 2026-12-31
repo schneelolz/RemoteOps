@@ -10,6 +10,7 @@ pub use bundled_tools::{BundledToolPaths, BundledTools, EmbeddedTool, SSH_SCANNE
 #[allow(unsafe_code)]
 mod ssh_atomic_file;
 mod ssh_host_keys;
+mod ssh_native;
 pub use ssh_host_keys::{
     scan_ssh_host_keys, scan_ssh_host_keys_async, scan_ssh_host_keys_with_tools,
     trust_ssh_host_keys, trust_ssh_host_keys_verified, trust_ssh_host_keys_verified_with_tools,
@@ -20,7 +21,7 @@ mod private_files;
 #[allow(unsafe_code)]
 mod ssh_credential;
 use ssh_credential::PasswordChannel;
-#[cfg(windows)]
+#[cfg(all(test, windows))]
 mod ssh_plink;
 #[cfg(windows)]
 #[allow(unsafe_code)]
@@ -402,6 +403,7 @@ struct ManagedChild {
 
 #[derive(Clone, Copy, Debug)]
 enum ProcessOutputEncoding {
+    #[cfg(any(windows, test))]
     Utf8,
     #[cfg(not(windows))]
     PlainUtf8,
@@ -458,6 +460,7 @@ impl ProcessOutputDecoder {
     fn push(&mut self, bytes: &[u8], final_chunk: bool) -> String {
         self.pending.extend_from_slice(bytes);
         match self.encoding {
+            #[cfg(any(windows, test))]
             ProcessOutputEncoding::Utf8 => decode_utf8_incremental(&mut self.pending, final_chunk),
             #[cfg(not(windows))]
             ProcessOutputEncoding::PlainUtf8 => self
@@ -1759,24 +1762,11 @@ impl SystemDevice {
         Ok(PathBuf::from("/usr/bin/ssh"))
     }
 
-    /// 返回主机密钥扫描能力；Windows 只承认内嵌组件或摘要核验的固定随包路径。
+    /// 返回主机密钥扫描能力；内置纯 Rust `russh` 扫描引擎在全平台原生可用，无需外挂 `ssh-keyscan`。
     #[must_use]
     pub fn has_ssh_scanner(&self) -> bool {
-        if self
-            .bundled_tools
-            .as_ref()
-            .is_some_and(BundledTools::has_ssh_scanner)
-        {
-            return true;
-        }
-        #[cfg(windows)]
-        {
-            bundled_tools::prepare_sidecar_ssh_scanner().is_ok_and(|scanner| scanner.is_some())
-        }
-        #[cfg(not(windows))]
-        {
-            command_exists("ssh-keyscan")
-        }
+        let _ = self;
+        true
     }
 
     /// 返回规范化后的文件交换根目录。
@@ -2379,6 +2369,7 @@ impl SystemDevice {
         .await
     }
 
+    #[cfg(windows)]
     async fn run_process_streaming_with_encoding(
         &self,
         executable: String,
@@ -2398,6 +2389,7 @@ impl SystemDevice {
         .await
     }
 
+    #[cfg(windows)]
     async fn run_process_streaming_with_environment(
         &self,
         executable: String,
@@ -3150,7 +3142,7 @@ impl SshProvider for SystemDevice {
 }
 
 impl SystemDevice {
-    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    #[allow(clippy::too_many_arguments)]
     async fn run_ssh_command_streaming(
         &self,
         host: &str,
@@ -3178,231 +3170,42 @@ impl SystemDevice {
                 "密码 SSH 不能同时指定 identity_file".to_owned(),
             ));
         }
-        let mut backend = "preparation";
-        let operation = async {
-            let password = password.map(|value| Zeroizing::new(value.to_owned()));
-            if password.is_none() && !self.allow_ssh_without_password {
-                return Err(DeviceError::Unsupported(
-                    "当前策略禁止无密码 SSH".to_owned(),
-                ));
-            }
-            let known_hosts_file = resolve_ssh_known_hosts_file(
-                self.transfer_root(),
-                known_hosts_file,
-                password.is_some(),
+        let password = password.map(|value| Zeroizing::new(value.to_owned()));
+        if password.is_none() && !self.allow_ssh_without_password {
+            return Err(DeviceError::Unsupported(
+                "当前策略禁止无密码 SSH".to_owned(),
+            ));
+        }
+        let known_hosts_path = resolve_ssh_known_hosts_file(
+            self.transfer_root(),
+            known_hosts_file,
+            password.is_some(),
+            host,
+            port,
+        )?;
+        let resolved_identity = identity_file
+            .map(|path| resolve_existing_transfer_path(self.transfer_root(), path))
+            .transpose()?;
+        ssh_native::execute_native_ssh(
+            ssh_native::NativeSshParams {
                 host,
                 port,
-            )?;
-            #[cfg(windows)]
-            let prepared_plink = if password.is_some() && identity_file.is_none() {
-                self.bundled_tools
-                    .as_ref()
-                    .map(BundledTools::prepare_plink)
-                    .transpose()?
-            } else {
-                None
-            };
-            #[cfg(windows)]
-            let plink_path = prepared_plink
-                .as_ref()
-                .map_or_else(ssh_plink::bundled_executable, |tool| {
-                    Some(tool.path().to_path_buf())
-                });
-            #[cfg(windows)]
-            if password.is_some()
-                && identity_file.is_none()
-                && let Some(plink) = &plink_path
-                && let Some(mut arguments) =
-                    ssh_plink::arguments(&known_hosts_file, host, port, username, command)?
-            {
-                let credential = PasswordChannel::new(password.expect("密码模式已检查"))?;
-                let index = arguments.len() - 2;
-                arguments.splice(
-                    index..index,
-                    ["-pwfile".to_owned(), credential.plink_path()],
-                );
-                let mut process = Command::new(plink);
-                process
-                    .args(arguments)
-                    .current_dir(plink.parent().expect("Plink 位于组件目录"));
-                backend = "plink";
-                execution.backend = backend;
-                execution.selection_reason = "bundled_plink_exact_pinned_keys";
-                ssh_backend_preparing(&output, "Plink", "已找到随包组件与精确固定密钥");
-                let diagnostic_output = output.clone();
-                let result = self
-                    .run_prepared_process_streaming(
-                        process,
-                        timeout_seconds,
-                        output,
-                        ProcessOutputEncoding::Utf8,
-                        Vec::new(),
-                        Some(credential),
-                    )
-                    .await;
-                let result = classify_ssh_result("plink", result)?;
-                ssh_diagnostic_hint(&diagnostic_output, "plink", &result);
-                return Ok(result);
-            }
-            backend = "openssh";
-            execution.backend = backend;
-            #[cfg(windows)]
-            {
-                execution.selection_reason = if password.is_none() {
-                    "private_key_or_passwordless"
-                } else if plink_path.is_none() {
-                    "bundled_plink_unavailable"
-                } else {
-                    "trust_rules_require_openssh"
-                };
-            }
-            #[cfg(not(windows))]
-            {
-                execution.selection_reason = "platform_openssh";
-            }
-            #[cfg(windows)]
-            let fallback_reason = if password.is_none() {
-                "当前采用私钥／无密码模式"
-            } else if plink_path.is_none() {
-                "未找到 Agent 同目录 tools/plink.exe"
-            } else {
-                "主机信任规则不能等价映射为 Plink 指纹，保留 OpenSSH 验证"
-            };
-            #[cfg(not(windows))]
-            let fallback_reason = "当前平台使用系统 OpenSSH";
-            ssh_backend_preparing(&output, "OpenSSH", fallback_reason);
-            let null_config = if cfg!(windows) { "NUL" } else { "/dev/null" };
-            let mut arguments = vec![
-                "-T".to_owned(),
-                "-F".to_owned(),
-                null_config.to_owned(),
-                "-o".to_owned(),
-                format!(
-                    "BatchMode={}",
-                    if password.is_some() { "no" } else { "yes" }
-                ),
-                "-o".to_owned(),
-                "StrictHostKeyChecking=yes".to_owned(),
-                "-o".to_owned(),
-                // 独立信任文件不能叠加系统级主机库；显式 pin 不接受其他来源。
-                format!("GlobalKnownHostsFile={null_config}"),
-                "-o".to_owned(),
-                ssh_known_hosts_option(&known_hosts_file)?,
-            ];
-            if let Some(identity_file) = identity_file {
-                let identity_file =
-                    resolve_existing_transfer_path(self.transfer_root(), identity_file)?;
-                arguments.extend([
-                    "-o".to_owned(),
-                    "IdentitiesOnly=yes".to_owned(),
-                    "-i".to_owned(),
-                    path_for_child_process(&identity_file),
-                ]);
-            }
-            let mut environment = Vec::new();
-            let mut credential = None;
-            // 保持已验证工具句柄直到子进程结束，不能在密码参数准备块结束时释放。
-            let mut askpass_guard = None;
-            if let Some(password) = password {
-                if let Some(bundle) = &self.bundled_tools {
-                    askpass_guard = Some(bundle.prepare_askpass()?);
-                }
-                let askpass = askpass_guard
-                    .as_ref()
-                    .map(|tool| tool.path().to_path_buf())
-                    .or_else(|| {
-                        std::env::current_exe()
-                            .ok()
-                            .and_then(|path| {
-                                path.parent().map(|parent| {
-                                    parent.join(format!(
-                                        "remoteops-ssh-askpass{}",
-                                        env::consts::EXE_SUFFIX
-                                    ))
-                                })
-                            })
-                            .filter(|path| path.is_file())
-                    })
-                    .ok_or_else(|| {
-                        DeviceError::InvalidInput(
-                            "密码 SSH 需要与 Agent 同目录的 remoteops-ssh-askpass helper"
-                                .to_owned(),
-                        )
-                    })?;
-                let (probe_output, receiver) = mpsc::unbounded_channel();
-                drop(receiver);
-                let compatible = self
-                    .run_process_streaming_with_environment(
-                        path_for_child_process(&askpass),
-                        vec!["--protocol-version".to_owned()],
-                        timeout_seconds,
-                        probe_output,
-                        ProcessOutputEncoding::Utf8,
-                        Vec::new(),
-                    )
-                    .await
-                    .is_ok_and(|result| {
-                        result.exit_code == Some(0)
-                            && result.stdout == "remoteops-askpass-channel-v2"
-                    });
-                if !compatible {
-                    return Err(DeviceError::InvalidInput(
-                        "SSH fallback 需要支持凭据通道的新版 askpass helper".to_owned(),
-                    ));
-                }
-                arguments.extend([
-                    "-o".to_owned(),
-                    "NumberOfPasswordPrompts=1".to_owned(),
-                    "-o".to_owned(),
-                    "PreferredAuthentications=password,keyboard-interactive".to_owned(),
-                    "-o".to_owned(),
-                    "PubkeyAuthentication=no".to_owned(),
-                ]);
-                let channel = PasswordChannel::new(password)?;
-                environment.extend([
-                    ("SSH_ASKPASS".to_owned(), path_for_child_process(&askpass)),
-                    ("SSH_ASKPASS_REQUIRE".to_owned(), "force".to_owned()),
-                    ("DISPLAY".to_owned(), "remoteops".to_owned()),
-                    ("REMOTEOPS_SSH_CHANNEL".to_owned(), channel.name.clone()),
-                ]);
-                credential = Some(channel);
-            }
-            arguments.extend([
-                "-p".to_owned(),
-                port.to_string(),
-                format!("{username}@{host}"),
-                command.to_owned(),
-            ]);
-            let executable = Self::openssh_executable()?;
-            let mut process = Command::new(&executable);
-            process
-                .args(arguments)
-                .current_dir(executable.parent().expect("OpenSSH 位于系统目录"));
-            let diagnostic_output = output.clone();
-            let result = self
-                .run_prepared_process_streaming(
-                    process,
-                    timeout_seconds,
-                    output,
-                    ProcessOutputEncoding::Utf8,
-                    environment,
-                    credential,
-                )
-                .await;
-            let result = classify_ssh_result("openssh", result)?;
-            ssh_diagnostic_hint(&diagnostic_output, "openssh", &result);
-            Ok(result)
-        };
-        match timeout(Duration::from_secs(timeout_seconds.max(1)), operation).await {
-            Ok(result) => result,
-            Err(_) => Err(DeviceError::Ssh {
-                backend,
-                category: "timeout",
-            }),
-        }
+                username,
+                password,
+                identity_file: resolved_identity.as_deref(),
+                known_hosts_file: &known_hosts_path,
+                command,
+                timeout_seconds,
+            },
+            output,
+            execution,
+        )
+        .await
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn ssh_backend_preparing(
     output: &mpsc::UnboundedSender<CommandOutputChunk>,
     backend: &str,
@@ -3416,6 +3219,8 @@ fn ssh_backend_preparing(
     });
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn ssh_failure_category(stderr: &str) -> Option<&'static str> {
     let text = stderr.to_ascii_lowercase();
     if [
@@ -3467,6 +3272,8 @@ fn ssh_failure_category(stderr: &str) -> Option<&'static str> {
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn ssh_diagnostic_hint(
     output: &mpsc::UnboundedSender<CommandOutputChunk>,
     backend: &str,
@@ -3481,6 +3288,8 @@ fn ssh_diagnostic_hint(
     }
 }
 
+#[cfg(test)]
+#[allow(dead_code)]
 fn classify_ssh_result(
     backend: &'static str,
     result: Result<CommandResult, DeviceError>,
@@ -3676,6 +3485,7 @@ fn require_ssh_host_trusted(path: &Path, host: &str, port: u16) -> Result<(), De
 }
 
 /// 将信任文件作为一个 OpenSSH 配置值传递，避免空格拆成多个信任来源。
+#[cfg(all(test, windows))]
 fn ssh_known_hosts_option(path: &Path) -> Result<String, DeviceError> {
     if path.to_str().is_none() {
         return Err(DeviceError::InvalidInput(

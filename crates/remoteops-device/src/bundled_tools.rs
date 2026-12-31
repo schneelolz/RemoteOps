@@ -249,7 +249,8 @@ impl BundledTools {
 /// 随包微软扫描组件的固定版本；Preview 属性不能省略。
 pub const SSH_SCANNER_VERSION: &str = "10.4.0.0p1-Preview";
 
-#[cfg(windows)]
+#[cfg(all(test, windows))]
+#[allow(dead_code)]
 pub(crate) fn prepare_sidecar_ssh_scanner() -> Result<Option<PreparedSshScanner>, DeviceError> {
     let executable = std::env::current_exe().map_err(|_| invalid("无法定位随包 SSH 扫描器"))?;
     let Some(parent) = executable.parent() else {
@@ -262,7 +263,7 @@ pub(crate) fn prepare_sidecar_ssh_scanner() -> Result<Option<PreparedSshScanner>
     prepare_sidecar_ssh_scanner_at(&directory).map(Some)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(test)]
 fn prepare_sidecar_ssh_scanner_at(directory: &Path) -> Result<PreparedSshScanner, DeviceError> {
     // 摘要来自微软官方 ZIP，不能接受同目录可替换 manifest 提供的任意摘要。
     const FILES: [(&str, u64, &str); 4] = [

@@ -1,6 +1,6 @@
 [package]
 name = "remoteops-device"
-version = "0.2.0-preview.7"
+version = "0.2.0-preview.8"
 publish = false
 edition.workspace = true
 license.workspace = true
@@ -11,7 +11,9 @@ rust-version.workspace = true
 async-trait.workspace = true
 base64.workspace = true
 process-wrap.workspace = true
+regex.workspace = true
 remoteops-domain = { path = "../remoteops-domain" }
+russh.workspace = true
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true

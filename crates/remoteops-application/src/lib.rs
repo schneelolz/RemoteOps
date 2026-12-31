@@ -12,7 +12,7 @@ use std::{
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
 };
 
@@ -47,6 +47,7 @@ use tracing::warn;
 
 const CONTROLLER_CONNECT_TIMEOUT: TokioDuration = TokioDuration::from_secs(20);
 const CONTROLLER_HEARTBEAT_TIMEOUT: TokioDuration = TokioDuration::from_secs(45);
+const MAX_ABANDONED_PAIR_REQUESTS: usize = 256;
 
 /// 默认远程操作等待预算（3 分钟）。
 pub const DEFAULT_OPERATION_WAIT_BUDGET: TokioDuration = TokioDuration::from_mins(3);
@@ -413,6 +414,59 @@ impl Drop for PendingRegistration {
     }
 }
 
+type ClosingLateReleaseSender = mpsc::UnboundedSender<(SessionId, Option<String>)>;
+type UnackedOrphanReleaseMap = BTreeMap<RequestId, (u64, oneshot::Receiver<ReleaseSessionResult>)>;
+
+/// 自动恢复在途目标：同时绑定原控制码/受管凭据与发起时的本地绑定代次，防止旧恢复失败抹除换绑后的普通或受管连接。
+#[derive(Clone, Debug)]
+struct AutomaticPairTarget {
+    pairing_code: Option<AccessCode>,
+    session_id: SessionId,
+    resume_token: Option<String>,
+    binding_epoch: Option<u64>,
+}
+
+/// 同会话在途释放的终态分类：严格区分 Relay 真实确认与旧绑定作废跳过，防止新绑定复用“未发包”的成功。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum InFlightReleaseOutcome {
+    ConfirmedReleased,
+    SkippedStale,
+    Failed(String),
+}
+
+#[derive(Clone)]
+struct InFlightReleaseEntry {
+    expected: ExpectedBinding,
+    receiver: watch::Receiver<Option<InFlightReleaseOutcome>>,
+}
+
+/// 关闭或释放请求发起时快照的本地绑定标识，防止旧释放误伤同一 `session_id` 上随后建立的新绑定（受管或普通）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExpectedBinding {
+    epoch: Option<u64>,
+    managed_token: Option<String>,
+    /// 关停阶段已提前提取受管表，仍必须向 Relay 发送释放请求。
+    force_send: bool,
+}
+
+impl ExpectedBinding {
+    fn matches_same_binding(&self, other: &Self) -> bool {
+        if self.epoch.is_some() || other.epoch.is_some() {
+            return self.epoch == other.epoch && self.managed_token == other.managed_token;
+        }
+        self.managed_token == other.managed_token
+    }
+}
+
+/// 持久延迟孤儿记录：同时保存产生该孤儿时的传输代次与当时遮挡它的旧本地绑定代次，
+/// 仅当该精确凭据被接受或出现更高新绑定代次时才消除，避免在旧恢复 `AgentOffline` 重试间隔或 `ConnectionUpdated(Online)` 后丢弃新门户孤儿。
+#[derive(Clone, Copy, Debug)]
+struct DeferredOrphanEntry {
+    generation: u64,
+    shadowed_epoch: Option<u64>,
+    reverify_shadowed: bool,
+}
+
 struct ClientInner {
     human_denial: watch::Sender<Option<(String, String)>>,
     test_pairing_supported: std::sync::atomic::AtomicBool,
@@ -438,9 +492,40 @@ struct ClientInner {
         Mutex<BTreeMap<RequestId, oneshot::Sender<Result<WireMessage, ApplicationError>>>>,
     tcp_events: broadcast::Sender<WireMessage>,
     connected: watch::Sender<bool>,
+    // 进入关停阶段时立即阻止新配对与自动恢复，同时保持现有传输可用以等待释放回执。
+    closing: AtomicBool,
+    // 并发调用 shutdown() 时共享同一有界关停任务，防止二次调用提前中断首轮释放。
+    shutdown_state: Mutex<Option<watch::Receiver<Option<usize>>>>,
+    // 关停期间接收晚到受管配对结果并纳入统一释放截止时间。
+    closing_late_releases: std::sync::Mutex<Option<ClosingLateReleaseSender>>,
+    // 追踪当前正在等待回执的显式会话释放数量，便于新配对按因果顺序等待其完成。
+    active_releases: watch::Sender<usize>,
+    // 配对登记入队与显式/延迟孤儿释放发包的互斥边界，消除检查释放计数与发起配对之间的乱序窗口。
+    wire_pair_release_gate: Mutex<()>,
+    // 同会话在途显式释放结果表（带原绑定身份，随释放完成自动移除，不持续增长），供并发 shutdown 按身份复用。
+    in_flight_releases: Mutex<BTreeMap<SessionId, InFlightReleaseEntry>>,
+    // 本地会话绑定单调代次（受管与普通绑定均递增，ConnectionRemoved 或释放即清除），避免旧关闭误伤新绑定。
+    next_binding_epoch: AtomicU64,
+    session_binding_epochs: std::sync::Mutex<BTreeMap<SessionId, u64>>,
+    // 持久登记的延迟孤儿待释放目标（(session_id, resume_token) -> DeferredOrphanEntry），
+    // 仅当同一凭据已被接受、新代次已接管或旧恢复终态释放后才消除。
+    deferred_orphan_releases: std::sync::Mutex<BTreeMap<(SessionId, String), DeferredOrphanEntry>>,
+    // 常态孤儿释放在 wire_pair_release_gate 内先登记 release_pending 与本表再同步入队，读循环不等待；
+    // 收到 ReleaseSessionResult 或断线时清理，并发关停在共享截止时间内接手未确认项，防止慢 writer 丢包。
+    unacked_orphan_releases: std::sync::Mutex<UnackedOrphanReleaseMap>,
+    // 正在处理中的 PairResult 计数，消除 pair_pending 移除到 core/managed 提交之间的空窗。
+    handling_pair_results: std::sync::atomic::AtomicUsize,
+    // pair_pending / abandoned / handling_pair_results 变化时唤醒关停与延迟孤儿检查。
+    pair_pending_notify: Arc<tokio::sync::Notify>,
+    // 全部释放完成后触发，通知后台 supervisor 与传输任务立即退出，避免泄漏后台任务。
+    shutdown: watch::Sender<bool>,
+    // 后台 connection_supervisor 退出时置为 true，便于 shutdown 观察实际结束。
+    supervisor_done: watch::Sender<bool>,
     core: Mutex<ControllerCore>,
     pending: Arc<PendingRegistry>,
     pair_pending: Mutex<BTreeMap<RequestId, PendingPairRequest>>,
+    // 记录已发出但因超时或取消被移除的配对请求及其传输代次，捕获迟到成功回执并主动释放孤儿绑定。
+    abandoned_pair_requests: Mutex<BTreeMap<RequestId, u64>>,
     release_pending: Mutex<BTreeMap<RequestId, oneshot::Sender<ReleaseSessionResult>>>,
     approval_pending: Mutex<BTreeMap<RequestId, oneshot::Sender<ApprovalResult>>>,
     controller_modes: Mutex<Vec<ControllerControlModeUpdate>>,
@@ -449,7 +534,8 @@ struct ClientInner {
     known_pairings: Mutex<BTreeMap<AccessCode, SessionId>>,
     // 受管连接不保留已兑换的一次码，凭据仅存在本Controller进程。
     managed_pairings: Mutex<BTreeMap<SessionId, String>>,
-    automatic_pair_pending: Mutex<BTreeMap<RequestId, (Option<AccessCode>, SessionId)>>,
+    // 自动恢复请求记录发送时的访问码、会话号与受管恢复令牌，防止旧恢复失败误删新绑定。
+    automatic_pair_pending: Mutex<BTreeMap<RequestId, AutomaticPairTarget>>,
     events: broadcast::Sender<RemoteEvent>,
     event_history: Mutex<VecDeque<RemoteEvent>>,
     audit: Option<Arc<JsonlAuditStore>>,
@@ -461,6 +547,8 @@ struct PendingPairRequest {
     pairing_code: AccessCode,
     // 只记录本请求等待期间已结束的会话，随请求完成或取消一起释放。
     excluded_sessions: BTreeSet<SessionId>,
+    // 单次配对调用的绝对截止时间；首次发包与后台重放在实际入队前均须校验未超期。
+    deadline: Instant,
     // 同一传输只发送一次；重连时复用同一请求标识进行幂等兑换。
     last_sent_generation: Option<u64>,
     sender: oneshot::Sender<PairResult>,
@@ -486,6 +574,195 @@ struct ActiveTransport {
     generation: u64,
     sender: mpsc::UnboundedSender<WireMessage>,
     tcp_sender: mpsc::Sender<WireMessage>,
+}
+
+/// `RelayClient::connect` 在握手等待期间被取消或失败时自动终止后台 supervisor。
+struct ConnectCancelGuard {
+    inner: Arc<ClientInner>,
+    armed: bool,
+}
+
+impl Drop for ConnectCancelGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            self.inner.closing.store(true, Ordering::Release);
+            self.inner.shutdown.send_replace(true);
+        }
+    }
+}
+
+/// 保证显式会话释放异常退出或被取消时清理 `release_pending` 条目。
+struct ReleasePendingGuard {
+    inner: Arc<ClientInner>,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl Drop for ReleasePendingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Ok(mut pending) = self.inner.release_pending.try_lock() {
+            pending.remove(&self.request_id);
+        } else {
+            let inner = self.inner.clone();
+            let request_id = self.request_id;
+            tokio::spawn(async move {
+                inner.release_pending.lock().await.remove(&request_id);
+            });
+        }
+    }
+}
+
+/// 记录在途显式释放数量，供同客户端新配对按顺序等待释放完成。
+struct ActiveReleaseGuard {
+    inner: Arc<ClientInner>,
+}
+
+impl ActiveReleaseGuard {
+    fn enter(inner: &Arc<ClientInner>) -> Self {
+        inner.active_releases.send_modify(|count| *count += 1);
+        Self {
+            inner: inner.clone(),
+        }
+    }
+}
+
+impl Drop for ActiveReleaseGuard {
+    fn drop(&mut self) {
+        self.inner
+            .active_releases
+            .send_modify(|count| *count = count.saturating_sub(1));
+    }
+}
+
+/// 配对 future 被调用方直接取消（Drop）时转入孤儿追踪、通知等待者并触发延迟孤儿复核。
+struct PairPendingGuard {
+    inner: Arc<ClientInner>,
+    request_id: RequestId,
+    armed: bool,
+}
+
+impl Drop for PairPendingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let inner = self.inner.clone();
+        let request_id = self.request_id;
+        if let (Ok(mut pending), Ok(mut abandoned)) = (
+            inner.pair_pending.try_lock(),
+            inner.abandoned_pair_requests.try_lock(),
+        ) {
+            if let Some(entry) = pending.remove(&request_id)
+                && let Some(sent_generation) = entry.last_sent_generation
+            {
+                push_abandoned_locked(&mut abandoned, request_id, sent_generation);
+            }
+            drop(abandoned);
+            drop(pending);
+            inner.pair_pending_notify.notify_waiters();
+            if !inner
+                .deferred_orphan_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+            {
+                let flush_inner = inner.clone();
+                tokio::spawn(async move {
+                    flush_deferred_orphan_releases(&flush_inner).await;
+                });
+            }
+        } else {
+            tokio::spawn(async move {
+                {
+                    let mut pending = inner.pair_pending.lock().await;
+                    let mut abandoned = inner.abandoned_pair_requests.lock().await;
+                    if let Some(entry) = pending.remove(&request_id)
+                        && let Some(sent_generation) = entry.last_sent_generation
+                    {
+                        push_abandoned_locked(&mut abandoned, request_id, sent_generation);
+                    }
+                }
+                inner.pair_pending_notify.notify_waiters();
+                flush_deferred_orphan_releases(&inner).await;
+            });
+        }
+    }
+}
+
+/// 标记 `WireMessage::PairResult` 正在处理中，消除从 `pair_pending` 移出到提交 `core` 的空窗。
+struct HandlingPairResultGuard<'a> {
+    inner: &'a ClientInner,
+}
+
+impl<'a> HandlingPairResultGuard<'a> {
+    fn enter(inner: &'a ClientInner) -> Self {
+        inner.handling_pair_results.fetch_add(1, Ordering::SeqCst);
+        Self { inner }
+    }
+}
+
+impl Drop for HandlingPairResultGuard<'_> {
+    fn drop(&mut self) {
+        self.inner
+            .handling_pair_results
+            .fetch_sub(1, Ordering::SeqCst);
+        self.inner.pair_pending_notify.notify_waiters();
+    }
+}
+
+/// 保证同会话在途释放登记在返回或被取消时自动移除，避免锁表只增不减并通知共享等待者。
+struct InFlightReleaseGuard {
+    inner: Arc<ClientInner>,
+    session_id: SessionId,
+    sender: Option<watch::Sender<Option<InFlightReleaseOutcome>>>,
+}
+
+impl InFlightReleaseGuard {
+    fn finish(mut self, outcome: InFlightReleaseOutcome) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Some(outcome));
+        }
+        let inner = self.inner.clone();
+        let session_id = self.session_id;
+        if let Ok(mut map) = inner.in_flight_releases.try_lock() {
+            map.remove(&session_id);
+        } else {
+            tokio::spawn(async move {
+                inner.in_flight_releases.lock().await.remove(&session_id);
+            });
+        }
+    }
+}
+
+impl Drop for InFlightReleaseGuard {
+    fn drop(&mut self) {
+        if let Some(sender) = self.sender.take() {
+            let _ = sender.send(Some(InFlightReleaseOutcome::Failed(
+                "会话释放已取消".to_owned(),
+            )));
+            let inner = self.inner.clone();
+            let session_id = self.session_id;
+            if let Ok(mut map) = inner.in_flight_releases.try_lock() {
+                map.remove(&session_id);
+            } else {
+                tokio::spawn(async move {
+                    inner.in_flight_releases.lock().await.remove(&session_id);
+                });
+            }
+        }
+    }
+}
+
+/// 标记后台 `connection_supervisor` 任务实际结束。
+struct SupervisorDoneGuard(Arc<ClientInner>);
+
+impl Drop for SupervisorDoneGuard {
+    fn drop(&mut self) {
+        self.0.supervisor_done.send_replace(true);
+    }
 }
 
 /// Controller Core 的真实 Relay 客户端。
@@ -520,6 +797,8 @@ impl RelayClient {
         .map_err(|error| ApplicationError::Transport(error.to_string()))?;
         let (events, _) = broadcast::channel(512);
         let (connected, _) = watch::channel(false);
+        let (shutdown, _) = watch::channel(false);
+        let (supervisor_done, _) = watch::channel(false);
         let audit = config
             .audit_log
             .clone()
@@ -547,9 +826,24 @@ impl RelayClient {
             desktop_events: broadcast::channel(128).0,
             desktop_version: AtomicU64::new(0),
             connected,
+            closing: AtomicBool::new(false),
+            shutdown_state: Mutex::new(None),
+            closing_late_releases: std::sync::Mutex::new(None),
+            active_releases: watch::channel(0).0,
+            wire_pair_release_gate: Mutex::new(()),
+            in_flight_releases: Mutex::new(BTreeMap::new()),
+            next_binding_epoch: AtomicU64::new(0),
+            session_binding_epochs: std::sync::Mutex::new(BTreeMap::new()),
+            deferred_orphan_releases: std::sync::Mutex::new(BTreeMap::new()),
+            unacked_orphan_releases: std::sync::Mutex::new(BTreeMap::new()),
+            handling_pair_results: std::sync::atomic::AtomicUsize::new(0),
+            pair_pending_notify: Arc::new(tokio::sync::Notify::new()),
+            shutdown,
+            supervisor_done,
             core: Mutex::new(ControllerCore::default()),
             pending: Arc::new(PendingRegistry::default()),
             pair_pending: Mutex::new(BTreeMap::new()),
+            abandoned_pair_requests: Mutex::new(BTreeMap::new()),
             release_pending: Mutex::new(BTreeMap::new()),
             approval_pending: Mutex::new(BTreeMap::new()),
             controller_modes: Mutex::new(Vec::new()),
@@ -564,10 +858,16 @@ impl RelayClient {
         });
 
         let (initial_sender, initial_receiver) = oneshot::channel();
+        // 若 connect() 在握手等待期间被调用方取消或失败，Drop 立即通知后台 supervisor 停止，避免孤儿心跳。
+        let mut cancel_guard = ConnectCancelGuard {
+            inner: inner.clone(),
+            armed: true,
+        };
         tokio::spawn(connection_supervisor(inner.clone(), initial_sender));
         initial_receiver
             .await
             .map_err(|_| ApplicationError::Transport("Controller 连接任务意外退出".to_owned()))??;
+        cancel_guard.armed = false;
 
         Ok(Self { inner })
     }
@@ -582,6 +882,36 @@ impl RelayClient {
     #[must_use]
     pub fn is_connected(&self) -> bool {
         *self.inner.connected.borrow()
+    }
+
+    /// 优雅关闭客户端：阻断新配对与自动恢复，在有界总超时内并发释放全部受管门户会话并等待回执，
+    /// 并将关停竞态中迟到的受管配对成功也纳入同一截止时间释放，最后终止后台传输与重连任务并等待 supervisor 收尾。
+    /// 多次或并发调用共享单次后台关停任务；即使调用方 future 被取消，关停任务仍会在后台完成释放与收尾。
+    pub async fn shutdown(&self, release_timeout: TokioDuration) -> usize {
+        let mut state_rx = {
+            let mut state = self.inner.shutdown_state.lock().await;
+            if let Some(existing_rx) = state.as_ref() {
+                existing_rx.clone()
+            } else {
+                let (result_tx, result_rx) = watch::channel(None);
+                *state = Some(result_rx.clone());
+                let inner = self.inner.clone();
+                tokio::spawn(async move {
+                    let released = execute_client_shutdown(inner, release_timeout).await;
+                    let _ = result_tx.send(Some(released));
+                });
+                result_rx
+            }
+        };
+        if let Some(count) = *state_rx.borrow() {
+            return count;
+        }
+        while state_rx.changed().await.is_ok() {
+            if let Some(count) = *state_rx.borrow() {
+                return count;
+            }
+        }
+        0
     }
 
     /// 查询当前在线 Relay 公告的已发布版本及与本机的关系。
@@ -900,36 +1230,106 @@ impl RelayClient {
     /// # Errors
     ///
     /// Relay 不支持设备核对、设备不匹配或配对失败时返回错误。
+    #[allow(clippy::too_many_lines)]
     pub async fn pair_for_agent(
         &self,
         pairing_code: impl Into<remoteops_domain::AccessCode>,
         expected_agent_id: Option<remoteops_domain::AgentInstanceId>,
     ) -> Result<ConnectionDescriptor, ApplicationError> {
+        if self.inner.closing.load(Ordering::Acquire) || *self.inner.shutdown.borrow() {
+            return Err(ApplicationError::Transport(
+                "Controller 客户端正在关闭".to_owned(),
+            ));
+        }
         let pairing_code = pairing_code.into();
         let deadline = Instant::now() + TokioDuration::from_secs(20);
-        let request_id = RequestId::new();
-        let (sender, receiver) = oneshot::channel();
-        self.inner.pair_pending.lock().await.insert(
-            request_id,
-            PendingPairRequest {
-                expected_agent_id,
-                pairing_code: pairing_code.clone(),
-                excluded_sessions: BTreeSet::new(),
-                last_sent_generation: None,
-                sender,
-            },
-        );
-        // 未收到结果的兑换请求跨传输保留；只重发配对，不重放任何远程操作。
-        let transport = self.inner.transport.lock().await.clone();
-        if let Some(transport) = transport {
-            let _ =
-                send_pending_pairings(&self.inner, &transport.sender, transport.generation).await;
-        }
-        let response = timeout_at(deadline, receiver).await;
-        self.inner.pair_pending.lock().await.remove(&request_id);
-        let result = response
-            .map_err(|_| ApplicationError::Timeout)?
-            .map_err(|_| ApplicationError::Transport("Relay 配对响应通道已关闭".to_owned()))?;
+        // 循环等待在途显式释放归零，并在同一 deadline 约束下获取 wire_pair_release_gate，
+        // 实际入队前再次核对截止时钟，超时直接返回 Timeout 绝不继续发包。
+        let mut release_rx = self.inner.active_releases.subscribe();
+        let (request_id, mut pair_guard, receiver) = loop {
+            if Instant::now() >= deadline {
+                return Err(ApplicationError::Timeout);
+            }
+            if *release_rx.borrow() > 0 {
+                timeout_at(deadline, release_rx.wait_for(|&count| count == 0))
+                    .await
+                    .map_err(|_| ApplicationError::Timeout)?
+                    .map_err(|_| {
+                        ApplicationError::Transport("Controller 客户端正在关闭".to_owned())
+                    })?;
+            }
+            let _gate = timeout_at(deadline, self.inner.wire_pair_release_gate.lock())
+                .await
+                .map_err(|_| ApplicationError::Timeout)?;
+            if *release_rx.borrow() > 0 {
+                continue;
+            }
+            if Instant::now() >= deadline {
+                return Err(ApplicationError::Timeout);
+            }
+            if self.inner.closing.load(Ordering::Acquire) || *self.inner.shutdown.borrow() {
+                return Err(ApplicationError::Transport(
+                    "Controller 客户端正在关闭".to_owned(),
+                ));
+            }
+            let request_id = RequestId::new();
+            let (sender, receiver) = oneshot::channel();
+            timeout_at(deadline, self.inner.pair_pending.lock())
+                .await
+                .map_err(|_| ApplicationError::Timeout)?
+                .insert(
+                    request_id,
+                    PendingPairRequest {
+                        expected_agent_id,
+                        pairing_code: pairing_code.clone(),
+                        excluded_sessions: BTreeSet::new(),
+                        deadline,
+                        last_sent_generation: None,
+                        sender,
+                    },
+                );
+            let pair_guard = PairPendingGuard {
+                inner: self.inner.clone(),
+                request_id,
+                armed: true,
+            };
+            // 未收到结果的兑换请求跨传输保留；在同一互斥门与同一 deadline 内入队发送，超期绝不再发包。
+            if Instant::now() < deadline {
+                let transport = timeout_at(deadline, self.inner.transport.lock())
+                    .await
+                    .ok()
+                    .and_then(|guard| guard.clone());
+                if let Some(transport) = transport
+                    && Instant::now() < deadline
+                {
+                    let _ = send_pending_pairings_locked(
+                        &self.inner,
+                        &transport.sender,
+                        transport.generation,
+                        Some(deadline),
+                    )
+                    .await;
+                }
+            }
+            break (request_id, pair_guard, receiver);
+        };
+        let result = match timeout_at(deadline, receiver).await {
+            Ok(Ok(result)) => {
+                pair_guard.armed = false;
+                self.inner.pair_pending_notify.notify_waiters();
+                result
+            }
+            Ok(Err(_)) => {
+                // 保持 pair_guard.armed = true，由 Drop 立即交接清理与孤儿冲刷，避免尾部无界等待内部锁。
+                return Err(ApplicationError::Transport(
+                    "Relay 配对响应通道已关闭".to_owned(),
+                ));
+            }
+            Err(_) => {
+                // 保持 pair_guard.armed = true，由 Drop 立即尝试或异步转入孤儿追踪，确保到达截止时间立刻返回 Timeout。
+                return Err(ApplicationError::Timeout);
+            }
+        };
         if result.error.is_some() || result.error_code.is_some() {
             return Err(ApplicationError::Remote {
                 code: "pairing_failed".to_owned(),
@@ -1456,35 +1856,102 @@ impl RelayClient {
     }
 
     /// 关闭远程会话并从当前控制端列表移除。
+    #[allow(clippy::too_many_lines)]
     pub async fn close_connection(
         &self,
         target: &str,
     ) -> Result<OperationResult, ApplicationError> {
-        let session_id = {
+        // 在同一锁序临界区（managed_pairings -> core -> session_binding_epochs）原子捕获目标会话、
+        // 受管令牌与绑定代次，绝不拼出“旧令牌 + 新代次”。
+        let (session_id, expected_binding) = {
+            let managed = self.inner.managed_pairings.lock().await;
             let core = self.inner.core.lock().await;
-            core.resolve_target(target)?
-        };
-        let pending = self
-            .start_execute(
-                &session_id.to_string(),
-                EventSource::Human,
-                RemoteOperation::CloseConnection,
-                None,
-                None,
-                None,
+            let session_id = core.resolve_target(target)?;
+            let managed_token = managed.get(&session_id).cloned();
+            let epoch = self
+                .inner
+                .session_binding_epochs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&session_id)
+                .copied();
+            (
+                session_id,
+                ExpectedBinding {
+                    epoch,
+                    managed_token,
+                    force_send: false,
+                },
             )
-            .await?;
+        };
+        let close_deadline = Instant::now() + TokioDuration::from_secs(20);
+        // 首包 CloseConnection 同样先等待先发在途配对结算，再在 wire_pair_release_gate 内复核绑定代次后入队，
+        // 防止旧关闭首包在换绑后转发给新绑定并关闭其终端/串口/资源。
+        let Some(pending) = self
+            .start_close_connection_for_binding(session_id, &expected_binding, close_deadline)
+            .await?
+        else {
+            return Ok(OperationResult {
+                response: RemoteResponse {
+                    request_id: RequestId::new(),
+                    session_id,
+                    exit_code: Some(0),
+                    summary: "原会话绑定已结束或换绑，已跳过关闭".to_owned(),
+                    error_code: None,
+                    payload_base64: None,
+                    sha256: None,
+                    details: None,
+                },
+            });
+        };
         let request_id = pending.request_id;
         match pending.wait().await {
             Ok(result) => {
-                self.release_session_request(session_id).await?;
+                release_session_until_deadline_with_token(
+                    &self.inner,
+                    session_id,
+                    Instant::now() + TokioDuration::from_secs(20),
+                    expected_binding,
+                )
+                .await?;
                 Ok(result)
+            }
+            // Relay 已通过 ConnectionRemoved 或其他并发释放移除原会话时，绝不再补发第二条释放请求，
+            // 防止误伤同一会话上随后建立的新绑定。
+            Err(ApplicationError::Remote { code, .. })
+                if code == "connection_removed" || code == "connection_closed" =>
+            {
+                cleanup_session_local_state_if_unreplaced(
+                    &self.inner,
+                    session_id,
+                    &expected_binding,
+                )
+                .await;
+                Ok(OperationResult {
+                    response: RemoteResponse {
+                        request_id,
+                        session_id,
+                        exit_code: Some(0),
+                        summary: "会话已由 Relay 移除或关闭".to_owned(),
+                        error_code: None,
+                        payload_base64: None,
+                        sha256: None,
+                        details: None,
+                    },
+                })
             }
             Err(
                 error @ (ApplicationError::Remote { .. }
                 | ApplicationError::OperationTimedOut { .. }
                 | ApplicationError::Timeout),
-            ) => match self.release_session_request(session_id).await {
+            ) => match release_session_until_deadline_with_token(
+                &self.inner,
+                session_id,
+                Instant::now() + TokioDuration::from_secs(20),
+                expected_binding,
+            )
+            .await
+            {
                 Ok(()) => {
                     let summary = match &error {
                         ApplicationError::Remote { code, .. } if code == "agent_offline" => {
@@ -1512,72 +1979,103 @@ impl RelayClient {
         }
     }
 
-    /// 仅解除发起方的临时配对，保留其他角色的终端和串口。
-    pub async fn release_binding(&self, session_id: SessionId) -> Result<(), ApplicationError> {
-        if self
-            .inner
-            .managed_pairings
-            .lock()
-            .await
-            .contains_key(&session_id)
-        {
-            return Err(ApplicationError::Transport(
-                "此受管授权需要通过管理端结束".into(),
-            ));
+    /// 受 `wire_pair_release_gate` 与绑定代次保护的 `CloseConnection` 首包入队：
+    /// 先放锁等待同传输先发配对结算，再在门内复核本地绑定未被移除或换绑，确认有效后才审计并入队发送。
+    async fn start_close_connection_for_binding(
+        &self,
+        session_id: SessionId,
+        expected: &ExpectedBinding,
+        deadline: Instant,
+    ) -> Result<Option<PendingOperation>, ApplicationError> {
+        loop {
+            if Instant::now() >= deadline {
+                return Err(ApplicationError::Timeout);
+            }
+            let notified = self.inner.pair_pending_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if has_live_sent_manual_pairs_on_current_transport(&self.inner).await {
+                timeout_at(deadline, &mut notified)
+                    .await
+                    .map_err(|_| ApplicationError::Timeout)?;
+                continue;
+            }
+            let _gate = timeout_at(deadline, self.inner.wire_pair_release_gate.lock())
+                .await
+                .map_err(|_| ApplicationError::Timeout)?;
+            if Instant::now() >= deadline {
+                return Err(ApplicationError::Timeout);
+            }
+            if has_live_sent_manual_pairs_on_current_transport(&self.inner).await {
+                continue;
+            }
+            let request = {
+                let managed = timeout_at(deadline, self.inner.managed_pairings.lock())
+                    .await
+                    .map_err(|_| ApplicationError::Timeout)?;
+                let mut core = timeout_at(deadline, self.inner.core.lock())
+                    .await
+                    .map_err(|_| ApplicationError::Timeout)?;
+                let current_epoch = self
+                    .inner
+                    .session_binding_epochs
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get(&session_id)
+                    .copied();
+                if binding_was_replaced_or_removed(
+                    expected,
+                    current_epoch,
+                    managed.get(&session_id),
+                    core.get_connection(session_id).is_some(),
+                ) {
+                    return Ok(None);
+                }
+                core.prepare_request(
+                    session_id,
+                    EventSource::Human,
+                    RemoteOperation::CloseConnection,
+                    None,
+                )?
+            };
+            if Instant::now() >= deadline {
+                return Err(ApplicationError::Timeout);
+            }
+            let pending = self.queue_request(request, None, None).await?;
+            return Ok(Some(pending));
         }
-        self.release_session_request(session_id).await
     }
 
-    async fn release_session_request(&self, session_id: SessionId) -> Result<(), ApplicationError> {
-        let request_id = RequestId::new();
-        let (sender, receiver) = oneshot::channel();
-        self.inner
-            .release_pending
-            .lock()
-            .await
-            .insert(request_id, sender);
-        if let Err(error) = self
-            .send_wire(WireMessage::ReleaseSessionRequest(ReleaseSessionRequest {
-                request_id,
-                session_id,
-            }))
-            .await
-        {
-            self.inner.release_pending.lock().await.remove(&request_id);
-            return Err(error);
-        }
-        let release = receive_pending(
-            &self.inner.release_pending,
-            request_id,
-            receiver,
-            TokioDuration::from_secs(20),
-            "Relay 会话释放响应通道已关闭",
-        )
-        .await?;
-        if release.session_id != session_id {
-            return Err(ApplicationError::Transport(
-                "Relay 返回了不匹配的会话释放结果".to_owned(),
-            ));
-        }
-        if !release.released {
-            return Err(ApplicationError::Remote {
-                code: "session_release_failed".to_owned(),
-                message: release
-                    .error
-                    .unwrap_or_else(|| "Relay 未确认会话绑定已经释放".to_owned()),
-            });
-        }
-        forget_session_pairing(&self.inner, session_id).await;
-        // 受管会话会先收到ConnectionRemoved，成功释放后的本地收尾必须幂等。
-        let _ = self.inner.core.lock().await.remove_connection(session_id);
-        self.inner.control_states.lock().await.remove(&session_id);
-        fail_session_pending(
+    /// 仅解除发起方的临时配对，保留其他角色的终端和串口。
+    pub async fn release_binding(&self, session_id: SessionId) -> Result<(), ApplicationError> {
+        // 将“受管禁释检查 + 绑定代次快照”合并在单次锁范围内，防止两次取锁之间发生换绑。
+        let expected_binding = {
+            let managed = self.inner.managed_pairings.lock().await;
+            if managed.contains_key(&session_id) {
+                return Err(ApplicationError::Transport(
+                    "此受管授权需要通过管理端结束".into(),
+                ));
+            }
+            let epoch = self
+                .inner
+                .session_binding_epochs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&session_id)
+                .copied();
+            ExpectedBinding {
+                epoch,
+                managed_token: None,
+                force_send: false,
+            }
+        };
+        release_session_until_deadline_with_token(
             &self.inner,
             session_id,
-            "connection_closed",
-            "会话已关闭，未完成操作不再等待远端结果",
-        );
-        Ok(())
+            Instant::now() + TokioDuration::from_secs(20),
+            expected_binding,
+        )
+        .await
     }
 
     /// 实时读取指定会话的安全上下文；不会调用图形 Provider。
@@ -1755,13 +2253,830 @@ async fn receive_pending<T>(
     }
 }
 
+#[cfg(test)]
+async fn snapshot_expected_binding(inner: &ClientInner, session_id: SessionId) -> ExpectedBinding {
+    let managed = inner.managed_pairings.lock().await;
+    let managed_token = managed.get(&session_id).cloned();
+    let epoch = inner
+        .session_binding_epochs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&session_id)
+        .copied();
+    ExpectedBinding {
+        epoch,
+        managed_token,
+        force_send: false,
+    }
+}
+
+fn binding_was_replaced_or_removed(
+    expected: &ExpectedBinding,
+    current_epoch: Option<u64>,
+    current_managed: Option<&String>,
+    core_has_connection: bool,
+) -> bool {
+    if expected.force_send {
+        return false;
+    }
+    if expected.epoch.is_some() {
+        return current_epoch != expected.epoch;
+    }
+    current_epoch.is_some()
+        || !core_has_connection
+        || (current_managed.is_some() && current_managed != expected.managed_token.as_ref())
+}
+
+async fn has_in_flight_wire_pairs_on_current_transport(inner: &ClientInner) -> bool {
+    let Some(current_gen) = inner
+        .transport
+        .lock()
+        .await
+        .as_ref()
+        .map(|transport| transport.generation)
+    else {
+        return false;
+    };
+    // 严格按与写端（handling += 1 -> pair_pending.remove -> commit -> handling -= 1）相反的顺序读取：
+    // 先查 pair_pending / abandoned，最后再以 SeqCst 复查 handling_pair_results，数学上彻底消除“先读 0 再移表”的空窗。
+    {
+        let pending = inner.pair_pending.lock().await;
+        if pending
+            .values()
+            .any(|entry| entry.last_sent_generation == Some(current_gen))
+        {
+            return true;
+        }
+        let abandoned = inner.abandoned_pair_requests.lock().await;
+        if abandoned
+            .values()
+            .any(|&generation| generation == current_gen)
+        {
+            return true;
+        }
+    }
+    inner.handling_pair_results.load(Ordering::SeqCst) > 0
+}
+
+async fn has_live_sent_manual_pairs_on_current_transport(inner: &ClientInner) -> bool {
+    let Some(current_gen) = inner
+        .transport
+        .lock()
+        .await
+        .as_ref()
+        .map(|transport| transport.generation)
+    else {
+        return false;
+    };
+    {
+        let pending = inner.pair_pending.lock().await;
+        if pending.values().any(|entry| {
+            !entry.sender.is_closed() && entry.last_sent_generation == Some(current_gen)
+        }) {
+            return true;
+        }
+    }
+    inner.handling_pair_results.load(Ordering::SeqCst) > 0
+}
+
+/// 执行单次共享的客户端优雅关停：在 `wire_pair_release_gate` 互斥保护下置位 closing 并开启迟到释放通道，
+/// 提取全部受管会话与延迟孤儿并发释放，同时在共享总截止时间内等待当前传输上已发出但尚未返回结果的配对与迟到受管结果结算并等待真实回执，
+/// 最后通知后台传输退出并等待 supervisor 结束。
+#[allow(clippy::too_many_lines)]
+async fn execute_client_shutdown(inner: Arc<ClientInner>, release_timeout: TokioDuration) -> usize {
+    let (late_tx, mut late_rx) = mpsc::unbounded_channel::<(SessionId, Option<String>)>();
+    let (current_gen, managed_entries, unacked_orphans) = {
+        // 与新配对/重放/孤儿冲刷共享 wire_pair_release_gate：
+        // 先安装迟到通道再发布 closing=true，确保任何观测到 closing=true 的孤儿都能准确移交关停并等待回执。
+        let _gate = inner.wire_pair_release_gate.lock().await;
+        {
+            *inner
+                .closing_late_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(late_tx);
+        }
+        inner.closing.store(true, Ordering::Release);
+        let current_gen = inner
+            .transport
+            .lock()
+            .await
+            .as_ref()
+            .map(|transport| transport.generation);
+        let mut managed = inner.managed_pairings.lock().await;
+        let mut auto = inner.automatic_pair_pending.lock().await;
+        let epochs = inner
+            .session_binding_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut entries: Vec<(SessionId, Option<u64>, Option<String>)> =
+            std::mem::take(&mut *managed)
+                .into_iter()
+                .map(|(sid, token)| (sid, epochs.get(&sid).copied(), Some(token)))
+                .collect();
+        drop(epochs);
+        if !entries.is_empty() {
+            auto.retain(|_, target| !entries.iter().any(|(sid, _, _)| *sid == target.session_id));
+        }
+        // 把尚未发包的延迟孤儿也一并纳入关停释放。
+        let deferred = std::mem::take(
+            &mut *inner
+                .deferred_orphan_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for ((sid, token), entry) in deferred {
+            if Some(entry.generation) == current_gen
+                && !entries.iter().any(|(target, _, _)| *target == sid)
+            {
+                entries.push((sid, None, Some(token)));
+            }
+        }
+        // 接手关停前常态孤儿冲刷已登记并入队、但尚未收到回执的释放请求，确保在共享截止时间内等真实回执再停 writer。
+        let unacked: Vec<(RequestId, oneshot::Receiver<ReleaseSessionResult>)> = std::mem::take(
+            &mut *inner
+                .unacked_orphan_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+        .into_iter()
+        .filter_map(|(request_id, (generation, rx))| {
+            (Some(generation) == current_gen).then_some((request_id, rx))
+        })
+        .collect();
+        (current_gen, entries, unacked)
+    };
+    let mut released_count = 0;
+    let connected = *inner.connected.borrow();
+    if connected && !release_timeout.is_zero() {
+        let deadline = Instant::now() + release_timeout;
+        let mut tasks = tokio::task::JoinSet::new();
+        let spawn_shutdown_release = |tasks: &mut tokio::task::JoinSet<bool>,
+                                      session_id: SessionId,
+                                      epoch: Option<u64>,
+                                      token: Option<String>| {
+            let task_inner = inner.clone();
+            tasks.spawn(async move {
+                release_session_until_deadline_with_token(
+                    &task_inner,
+                    session_id,
+                    deadline,
+                    ExpectedBinding {
+                        epoch,
+                        managed_token: token,
+                        force_send: true,
+                    },
+                )
+                .await
+                .is_ok()
+            });
+        };
+        for (session_id, epoch, token) in managed_entries {
+            spawn_shutdown_release(&mut tasks, session_id, epoch, token);
+        }
+        for (request_id, rx) in unacked_orphans {
+            let task_inner = inner.clone();
+            tasks.spawn(async move {
+                let mut pending_guard = ReleasePendingGuard {
+                    inner: task_inner,
+                    request_id,
+                    armed: true,
+                };
+                match timeout_at(deadline, rx).await {
+                    Ok(Ok(result)) => {
+                        pending_guard.armed = false;
+                        result.released && result.error.is_none()
+                    }
+                    Ok(Err(_)) | Err(_) => false,
+                }
+            });
+        }
+        loop {
+            while let Ok((late_sid, late_token)) = late_rx.try_recv() {
+                spawn_shutdown_release(&mut tasks, late_sid, None, late_token);
+            }
+            // 同步吸纳刚由读循环写入 deferred_orphan_releases 的取消孤儿，确保不走裸发而等待真实回执。
+            {
+                let deferred = std::mem::take(
+                    &mut *inner
+                        .deferred_orphan_releases
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                );
+                for ((sid, token), entry) in deferred {
+                    if Some(entry.generation) == current_gen {
+                        spawn_shutdown_release(&mut tasks, sid, None, Some(token));
+                    }
+                }
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            if tasks.is_empty() {
+                let notified = inner.pair_pending_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if !has_in_flight_wire_pairs_on_current_transport(&inner).await {
+                    let mut spawned_any = false;
+                    while let Ok((late_sid, late_token)) = late_rx.try_recv() {
+                        spawn_shutdown_release(&mut tasks, late_sid, None, late_token);
+                        spawned_any = true;
+                    }
+                    let deferred = std::mem::take(
+                        &mut *inner
+                            .deferred_orphan_releases
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    );
+                    for ((sid, token), entry) in deferred {
+                        if Some(entry.generation) == current_gen {
+                            spawn_shutdown_release(&mut tasks, sid, None, Some(token));
+                            spawned_any = true;
+                        }
+                    }
+                    if spawned_any {
+                        continue;
+                    }
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    Some((late_sid, late_token)) = late_rx.recv() => {
+                        spawn_shutdown_release(&mut tasks, late_sid, None, late_token);
+                    }
+                    () = &mut notified => {}
+                    () = tokio::time::sleep_until(deadline) => {
+                        break;
+                    }
+                }
+                continue;
+            }
+            tokio::select! {
+                biased;
+                Some(joined) = tasks.join_next() => {
+                    if matches!(joined, Ok(true)) {
+                        released_count += 1;
+                    }
+                }
+                Some((late_sid, late_token)) = late_rx.recv() => {
+                    spawn_shutdown_release(&mut tasks, late_sid, None, late_token);
+                }
+                () = tokio::time::sleep_until(deadline) => {
+                    break;
+                }
+            }
+        }
+        // 在 wire_pair_release_gate 内封闭迟到通道后再排空一次边界消息与延迟孤儿，并在剩余 deadline 内汇合。
+        {
+            let _gate = timeout_at(deadline, inner.wire_pair_release_gate.lock()).await;
+            *inner
+                .closing_late_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        }
+        if Instant::now() < deadline {
+            while let Ok((late_sid, late_token)) = late_rx.try_recv() {
+                spawn_shutdown_release(&mut tasks, late_sid, None, late_token);
+            }
+            let deferred = std::mem::take(
+                &mut *inner
+                    .deferred_orphan_releases
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            );
+            for ((sid, token), entry) in deferred {
+                if Some(entry.generation) == current_gen {
+                    spawn_shutdown_release(&mut tasks, sid, None, Some(token));
+                }
+            }
+        }
+        while !tasks.is_empty() {
+            match timeout_at(deadline, tasks.join_next()).await {
+                Ok(Some(joined)) => {
+                    if matches!(joined, Ok(true)) {
+                        released_count += 1;
+                    }
+                }
+                Ok(None) => break,
+                Err(_) => {
+                    tasks.abort_all();
+                    while tasks.join_next().await.is_some() {}
+                    break;
+                }
+            }
+        }
+    } else {
+        *inner
+            .closing_late_releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+        if !unacked_orphans.is_empty() {
+            let mut release_pending = inner.release_pending.lock().await;
+            for (request_id, _) in unacked_orphans {
+                release_pending.remove(&request_id);
+            }
+        }
+    }
+    inner.shutdown.send_replace(true);
+    let mut done_rx = inner.supervisor_done.subscribe();
+    let _ = timeout(
+        TokioDuration::from_millis(500),
+        wait_for_shutdown(&mut done_rx),
+    )
+    .await;
+    released_count
+}
+
+/// 按统一锁序原子比对并清理本地会话状态；若 `session_id` 已换绑新连接（受管或普通）则完整保留新状态。
+async fn cleanup_session_local_state_if_unreplaced(
+    inner: &ClientInner,
+    session_id: SessionId,
+    expected: &ExpectedBinding,
+) {
+    let current_generation = inner
+        .transport
+        .lock()
+        .await
+        .as_ref()
+        .map(|transport| transport.generation);
+    let should_fail_pending = {
+        let mut known = inner.known_pairings.lock().await;
+        let mut managed = inner.managed_pairings.lock().await;
+        let mut auto = inner.automatic_pair_pending.lock().await;
+        let mut abandoned = inner.abandoned_pair_requests.lock().await;
+        let mut core = inner.core.lock().await;
+        let mut control_states = inner.control_states.lock().await;
+        let mut epochs = inner
+            .session_binding_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_epoch = epochs.get(&session_id).copied();
+        let current_managed = managed.get(&session_id);
+        let core_has = core.get_connection(session_id).is_some();
+        let replaced = if expected.force_send {
+            false
+        } else if expected.epoch.is_some() {
+            current_epoch != expected.epoch
+        } else {
+            current_epoch.is_some()
+                || (current_managed.is_some() && current_managed != expected.managed_token.as_ref())
+        };
+        if replaced
+            || (!expected.force_send
+                && expected.epoch.is_none()
+                && !core_has
+                && current_managed.is_none())
+        {
+            false
+        } else {
+            known.retain(|_, paired| *paired != session_id);
+            managed.remove(&session_id);
+            auto.retain(|req_id, target| {
+                if target.session_id == session_id {
+                    if target.pairing_code.is_none()
+                        && let Some(generation) = current_generation
+                    {
+                        push_abandoned_locked(&mut abandoned, *req_id, generation);
+                    }
+                    return false;
+                }
+                true
+            });
+            let _ = core.remove_connection(session_id);
+            control_states.remove(&session_id);
+            epochs.remove(&session_id);
+            true
+        }
+    };
+    if should_fail_pending {
+        fail_session_pending(
+            inner,
+            session_id,
+            "connection_closed",
+            "会话已关闭，未完成操作不再等待远端结果",
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn release_session_until_deadline_with_token(
+    inner: &Arc<ClientInner>,
+    session_id: SessionId,
+    deadline: Instant,
+    expected: ExpectedBinding,
+) -> Result<(), ApplicationError> {
+    // 按绑定身份复用同会话在途释放结果，并严格区分“Relay 真实确认”与“旧代次作废跳过”；
+    // 若在途旧释放未发包即作废（或属于不同绑定），新调用方在原 deadline 内复核并亲自发包。
+    let in_flight_guard = loop {
+        if Instant::now() >= deadline {
+            return Err(ApplicationError::Timeout);
+        }
+        let existing_entry = {
+            let mut in_flight = timeout_at(deadline, inner.in_flight_releases.lock())
+                .await
+                .map_err(|_| ApplicationError::Timeout)?;
+            if let Some(entry) = in_flight.get(&session_id) {
+                Some(entry.clone())
+            } else {
+                let (tx, rx) = watch::channel(None);
+                in_flight.insert(
+                    session_id,
+                    InFlightReleaseEntry {
+                        expected: expected.clone(),
+                        receiver: rx,
+                    },
+                );
+                break InFlightReleaseGuard {
+                    inner: inner.clone(),
+                    session_id,
+                    sender: Some(tx),
+                };
+            }
+        };
+        if let Some(mut entry) = existing_entry {
+            let waited = timeout_at(deadline, entry.receiver.wait_for(Option::is_some))
+                .await
+                .map_err(|_| ApplicationError::Timeout)?;
+            if let Ok(guard) = waited {
+                // 先区分绑定身份：异代绑定的三类结果（ConfirmedReleased / SkippedStale / Failed）
+                // 一律不复用也不透传，让新绑定在原 deadline 内重新核验并自行发包。
+                let same_binding = entry.expected.matches_same_binding(&expected);
+                match guard.as_ref() {
+                    Some(InFlightReleaseOutcome::ConfirmedReleased) if same_binding => {
+                        return Ok(());
+                    }
+                    Some(InFlightReleaseOutcome::Failed(message))
+                        if same_binding && !(expected.force_send && Instant::now() < deadline) =>
+                    {
+                        return Err(ApplicationError::Transport(message.clone()));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    };
+    let result = release_session_once_until_deadline(inner, session_id, deadline, expected).await;
+    let outcome = match &result {
+        Ok(true) => InFlightReleaseOutcome::ConfirmedReleased,
+        Ok(false) => InFlightReleaseOutcome::SkippedStale,
+        Err(error) => InFlightReleaseOutcome::Failed(error.to_string()),
+    };
+    in_flight_guard.finish(outcome);
+    result.map(|_| ())
+}
+
+/// 返回 `Ok(true)` 表示 Relay 已返回真实释放确认；返回 `Ok(false)` 表示绑定代次已过期/换绑而安全跳过发包。
+#[allow(clippy::too_many_lines)]
+async fn release_session_once_until_deadline(
+    inner: &Arc<ClientInner>,
+    session_id: SessionId,
+    deadline: Instant,
+    expected: ExpectedBinding,
+) -> Result<bool, ApplicationError> {
+    if Instant::now() >= deadline {
+        return Err(ApplicationError::Timeout);
+    }
+    let request_id = RequestId::new();
+    let (sender, receiver) = oneshot::channel();
+    let mut pending_guard = ReleasePendingGuard {
+        inner: inner.clone(),
+        request_id,
+        armed: false,
+    };
+    let _active_guard = loop {
+        if Instant::now() >= deadline {
+            return Err(ApplicationError::Timeout);
+        }
+        // 非关停的显式释放发包前，若当前传输已有先发出的手工配对在途，先放锁等其结算再复核绑定代次，
+        // 避免“B 已发未回时旧 A 释放排到 B 之后误解绑 B”。
+        if !expected.force_send {
+            let notified = inner.pair_pending_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if has_live_sent_manual_pairs_on_current_transport(inner).await {
+                timeout_at(deadline, &mut notified)
+                    .await
+                    .map_err(|_| ApplicationError::Timeout)?;
+                continue;
+            }
+        }
+        // 在 wire_pair_release_gate 内原子复查在途配对、绑定代次并入队发送，全程受同一 deadline 约束。
+        let _gate = timeout_at(deadline, inner.wire_pair_release_gate.lock())
+            .await
+            .map_err(|_| ApplicationError::Timeout)?;
+        if Instant::now() >= deadline {
+            return Err(ApplicationError::Timeout);
+        }
+        if !expected.force_send && has_live_sent_manual_pairs_on_current_transport(inner).await {
+            continue;
+        }
+        {
+            let managed = timeout_at(deadline, inner.managed_pairings.lock())
+                .await
+                .map_err(|_| ApplicationError::Timeout)?;
+            let core = timeout_at(deadline, inner.core.lock())
+                .await
+                .map_err(|_| ApplicationError::Timeout)?;
+            let current_epoch = inner
+                .session_binding_epochs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&session_id)
+                .copied();
+            if binding_was_replaced_or_removed(
+                &expected,
+                current_epoch,
+                managed.get(&session_id),
+                core.get_connection(session_id).is_some(),
+            ) {
+                return Ok(false);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(ApplicationError::Timeout);
+        }
+        let active_guard = ActiveReleaseGuard::enter(inner);
+        timeout_at(deadline, inner.release_pending.lock())
+            .await
+            .map_err(|_| ApplicationError::Timeout)?
+            .insert(request_id, sender);
+        pending_guard.armed = true;
+        let transport = timeout_at(deadline, inner.transport.lock())
+            .await
+            .map_err(|_| ApplicationError::Timeout)?
+            .clone();
+        if Instant::now() >= deadline {
+            inner.release_pending.lock().await.remove(&request_id);
+            pending_guard.armed = false;
+            return Err(ApplicationError::Timeout);
+        }
+        let send_result = match transport {
+            Some(transport) => transport
+                .sender
+                .send(WireMessage::ReleaseSessionRequest(ReleaseSessionRequest {
+                    request_id,
+                    session_id,
+                }))
+                .map_err(|_| ApplicationError::Transport("Relay 发送通道已关闭".to_owned())),
+            None => Err(ApplicationError::Transport("尚未连接 Relay".to_owned())),
+        };
+        if let Err(error) = send_result {
+            inner.release_pending.lock().await.remove(&request_id);
+            pending_guard.armed = false;
+            return Err(error);
+        }
+        break active_guard;
+    };
+    let release = match timeout_at(deadline, receiver).await {
+        Ok(Ok(result)) => {
+            pending_guard.armed = false;
+            result
+        }
+        Ok(Err(_)) => {
+            inner.release_pending.lock().await.remove(&request_id);
+            pending_guard.armed = false;
+            return Err(ApplicationError::Transport(
+                "Relay 会话释放响应通道已关闭".to_owned(),
+            ));
+        }
+        Err(_) => {
+            inner.release_pending.lock().await.remove(&request_id);
+            pending_guard.armed = false;
+            return Err(ApplicationError::Timeout);
+        }
+    };
+    if release.session_id != session_id {
+        return Err(ApplicationError::Transport(
+            "Relay 返回了不匹配的会话释放结果".to_owned(),
+        ));
+    }
+    if !release.released {
+        return Err(ApplicationError::Remote {
+            code: "session_release_failed".to_owned(),
+            message: release
+                .error
+                .unwrap_or_else(|| "Relay 未确认会话绑定已经释放".to_owned()),
+        });
+    }
+    cleanup_session_local_state_if_unreplaced(inner, session_id, &expected).await;
+    Ok(true)
+}
+
+fn push_deferred_orphan(
+    inner: &ClientInner,
+    session_id: SessionId,
+    resume_token: String,
+    generation: u64,
+    shadowed_epoch: Option<u64>,
+) {
+    let mut deferred = inner
+        .deferred_orphan_releases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if deferred.len() >= MAX_ABANDONED_PAIR_REQUESTS {
+        deferred.pop_first();
+    }
+    deferred.insert(
+        (session_id, resume_token),
+        DeferredOrphanEntry {
+            generation,
+            shadowed_epoch,
+            reverify_shadowed: true,
+        },
+    );
+}
+
+/// 当所有在途手工配对与 `PairResult` 提交全部收敛后，在 `wire_pair_release_gate` 互斥保护下
+/// 统一复核持久登记的延迟孤儿：
+/// - 若已进入 `closing`，绝不裸发无回执释放，一律移交 `closing_late_releases` 由关停任务等真实回执；
+/// - 若仍被登记时的同一旧绑定代次遮挡（含 `AgentOffline` 重试间隔无 `auto_pending` 的窗口），保留直至旧绑定终态清理后释放；
+/// - 常态发包也在门内先登记 `release_pending` 与 `unacked_orphan_releases` 再零 `.await` 同步投递，
+///   读循环不等待，且并发关停可立即接手未确认项等待真实回执。
+#[allow(clippy::too_many_lines)]
+async fn flush_deferred_orphan_releases(inner: &ClientInner) {
+    if inner
+        .deferred_orphan_releases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .is_empty()
+    {
+        return;
+    }
+    let _gate = inner.wire_pair_release_gate.lock().await;
+    // 先取稳定发送句柄再判定与出队，确保出队到发送之间零 .await、取消绝对不丢孤儿。
+    let Some(transport) = inner.transport.lock().await.clone() else {
+        return;
+    };
+    let current_generation = transport.generation;
+    // 关停阶段统一把所有待释放孤儿移交关停任务等待真实回执；仅在无活跃关停任务（如单测直接置 closing）时退回直发。
+    if inner.closing.load(Ordering::Acquire) {
+        let entries = std::mem::take(
+            &mut *inner
+                .deferred_orphan_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        let fallback_sessions: Vec<SessionId> = {
+            let late_guard = inner
+                .closing_late_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut fallbacks = BTreeSet::new();
+            for ((session_id, token), entry) in entries {
+                if entry.generation != current_generation {
+                    continue;
+                }
+                let handed = late_guard
+                    .as_ref()
+                    .is_some_and(|tx| tx.send((session_id, Some(token))).is_ok());
+                if !handed {
+                    fallbacks.insert(session_id);
+                }
+            }
+            fallbacks.into_iter().collect()
+        };
+        for session_id in fallback_sessions {
+            let _ =
+                transport
+                    .sender
+                    .send(WireMessage::ReleaseSessionRequest(ReleaseSessionRequest {
+                        request_id: RequestId::new(),
+                        session_id,
+                    }));
+        }
+        return;
+    }
+    // 按反序先查 pair_pending，最后用 SeqCst 复查 handling_pair_results，消除移出到提交的快照窗口。
+    {
+        let pending = inner.pair_pending.lock().await;
+        if pending.values().any(|entry| !entry.sender.is_closed()) {
+            return;
+        }
+    }
+    if inner.handling_pair_results.load(Ordering::SeqCst) > 0 {
+        return;
+    }
+    {
+        let known = inner.known_pairings.lock().await;
+        let managed = inner.managed_pairings.lock().await;
+        let auto_pending = inner.automatic_pair_pending.lock().await;
+        let core = inner.core.lock().await;
+        let mut release_pending = inner.release_pending.lock().await;
+        let epochs = inner
+            .session_binding_epochs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut deferred = inner
+            .deferred_orphan_releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut unacked = inner
+            .unacked_orphan_releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entries = std::mem::take(&mut *deferred);
+        let mut release_sessions = BTreeSet::new();
+        for ((session_id, orphan_token), entry) in entries {
+            if entry.generation != current_generation {
+                continue;
+            }
+            // 仅当这一精确受管凭据已被本地接受时，才直接消除孤儿记录。
+            if managed.get(&session_id) == Some(&orphan_token) {
+                continue;
+            }
+            let current_epoch = epochs.get(&session_id).copied();
+            let core_conn = core.get_connection(session_id);
+            let has_auto = auto_pending
+                .values()
+                .any(|target| target.session_id == session_id);
+            let unheld = core_conn.is_none()
+                && !managed.contains_key(&session_id)
+                && !known.values().any(|&paired| paired == session_id)
+                && !has_auto;
+            if unheld {
+                release_sessions.insert(session_id);
+                continue;
+            }
+            // 若新代次已明确接管该会话，安全消除旧孤儿记录避免误伤新绑定。
+            if core_conn.is_some()
+                && current_epoch.is_some()
+                && current_epoch != entry.shadowed_epoch
+            {
+                continue;
+            }
+            // 仍被登记时的同一旧绑定遮挡（包括 AgentOffline 重试间隔 auto_pending 为空）或旧自动恢复仍在途：
+            // 持续保留候选，待旧绑定终态清理后立刻释放。
+            deferred.insert((session_id, orphan_token), entry);
+        }
+        // 此处零 .await：在同一门与状态临界区内按 request_id 登记回执表并同步投递，
+        // 读循环不等待，且并发关停可立即接手未确认释放请求等待真实回执。
+        for session_id in release_sessions {
+            let request_id = RequestId::new();
+            let (tx, rx) = oneshot::channel();
+            if unacked.len() >= MAX_ABANDONED_PAIR_REQUESTS
+                && let Some((evicted_id, _)) = unacked.pop_first()
+            {
+                release_pending.remove(&evicted_id);
+            }
+            release_pending.insert(request_id, tx);
+            unacked.insert(request_id, (current_generation, rx));
+            if transport
+                .sender
+                .send(WireMessage::ReleaseSessionRequest(ReleaseSessionRequest {
+                    request_id,
+                    session_id,
+                }))
+                .is_err()
+            {
+                release_pending.remove(&request_id);
+                unacked.remove(&request_id);
+            }
+        }
+    }
+}
+
+fn push_abandoned_locked(
+    abandoned: &mut BTreeMap<RequestId, u64>,
+    request_id: RequestId,
+    generation: u64,
+) {
+    if abandoned.len() >= MAX_ABANDONED_PAIR_REQUESTS {
+        abandoned.pop_first();
+    }
+    abandoned.insert(request_id, generation);
+}
+
+async fn wait_for_shutdown(rx: &mut watch::Receiver<bool>) {
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+}
+
 async fn connection_supervisor(
     inner: Arc<ClientInner>,
     initial_sender: oneshot::Sender<Result<(), ApplicationError>>,
 ) {
+    let _done_guard = SupervisorDoneGuard(inner.clone());
     let mut initial_sender = Some(initial_sender);
+    let mut shutdown_rx = inner.shutdown.subscribe();
     loop {
-        let connection = open_controller_connection(&inner).await;
+        if *shutdown_rx.borrow() {
+            if let Some(sender) = initial_sender.take() {
+                let _ = sender.send(Err(ApplicationError::Transport(
+                    "Controller 客户端已关闭".to_owned(),
+                )));
+            }
+            return;
+        }
+        let connection = tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => return,
+            result = open_controller_connection(&inner) => result,
+        };
         let stream = match connection {
             Ok(stream) => stream,
             Err(error) => {
@@ -1777,26 +3092,33 @@ async fn connection_supervisor(
                         .send_replace(Some((code.clone(), message.clone())));
                     return;
                 }
-                sleep(
-                    inner
-                        .config
-                        .reconnect_delay
-                        .max(TokioDuration::from_millis(250)),
-                )
-                .await;
+                let delay = inner
+                    .config
+                    .reconnect_delay
+                    .max(TokioDuration::from_millis(250));
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut shutdown_rx) => return,
+                    () = sleep(delay) => {}
+                }
                 continue;
             }
         };
 
         let result = run_transport(inner.clone(), stream, initial_sender.take()).await;
         set_transport_disconnected(&inner, result.err()).await;
-        sleep(
-            inner
-                .config
-                .reconnect_delay
-                .max(TokioDuration::from_millis(250)),
-        )
-        .await;
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let delay = inner
+            .config
+            .reconnect_delay
+            .max(TokioDuration::from_millis(250));
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => return,
+            () = sleep(delay) => {}
+        }
     }
 }
 
@@ -1945,8 +3267,13 @@ async fn run_transport(
             controller_modes: initial_controller_modes,
         });
     }
-    if let Some(sender) = initial_sender {
-        let _ = sender.send(Ok(()));
+    if let Some(sender) = initial_sender
+        && sender.send(Ok(())).is_err()
+    {
+        // connect() 调用方已取消等待，立即停止后台任务不再启动心跳与重连。
+        inner.closing.store(true, Ordering::Release);
+        inner.shutdown.send_replace(true);
+        return Ok(());
     }
 
     let pairing_recovery_inner = inner.clone();
@@ -2006,8 +3333,50 @@ async fn send_pending_pairings(
     sender: &mpsc::UnboundedSender<WireMessage>,
     generation: u64,
 ) -> bool {
-    let mut pending = inner.pair_pending.lock().await;
-    pending.retain(|_, request| !request.sender.is_closed());
+    // 后台重放与显式释放、关停共享同一 wire_pair_release_gate，避免在途释放期间乱序重发配对。
+    let _gate = inner.wire_pair_release_gate.lock().await;
+    if *inner.active_releases.borrow() > 0 {
+        return !inner.closing.load(Ordering::Acquire) && !*inner.shutdown.borrow();
+    }
+    send_pending_pairings_locked(inner, sender, generation, None).await
+}
+
+async fn send_pending_pairings_locked(
+    inner: &ClientInner,
+    sender: &mpsc::UnboundedSender<WireMessage>,
+    generation: u64,
+    lock_deadline: Option<Instant>,
+) -> bool {
+    if inner.closing.load(Ordering::Acquire) || *inner.shutdown.borrow() {
+        return false;
+    }
+    let mut pending = if let Some(deadline) = lock_deadline {
+        let Ok(guard) = timeout_at(deadline, inner.pair_pending.lock()).await else {
+            return true;
+        };
+        guard
+    } else {
+        inner.pair_pending.lock().await
+    };
+    {
+        let mut abandoned = if let Some(deadline) = lock_deadline {
+            let Ok(guard) = timeout_at(deadline, inner.abandoned_pair_requests.lock()).await else {
+                return true;
+            };
+            guard
+        } else {
+            inner.abandoned_pair_requests.lock().await
+        };
+        pending.retain(|request_id, request| {
+            if request.sender.is_closed() {
+                if let Some(sent_gen) = request.last_sent_generation {
+                    push_abandoned_locked(&mut abandoned, *request_id, sent_gen);
+                }
+                return false;
+            }
+            true
+        });
+    }
     pending.retain(|request_id, request| {
         if request.pairing_code.is_long()
             && inner.bridge_protocol_version.load(Ordering::Acquire)
@@ -2038,8 +3407,10 @@ async fn send_pending_pairings(
         }
         true
     });
+    let mut send_ok = true;
     for (request_id, request) in pending.iter_mut() {
-        if request.last_sent_generation == Some(generation) {
+        // 实际发包前逐条核验单项 deadline，防止首次等锁或后台重放把已过 20 秒的配对发出兑换。
+        if request.last_sent_generation == Some(generation) || Instant::now() >= request.deadline {
             continue;
         }
         let message = WireMessage::PairRequest(remoteops_protocol::PairRequest {
@@ -2051,22 +3422,46 @@ async fn send_pending_pairings(
             permission_mode: inner.config.permission_mode,
         });
         if sender.send(message).is_err() {
-            return false;
+            send_ok = false;
+            break;
         }
         request.last_sent_generation = Some(generation);
     }
-    true
+    send_ok
 }
 
 async fn send_recoverable_pairings(
     inner: &ClientInner,
     sender: &mpsc::UnboundedSender<WireMessage>,
 ) -> bool {
-    // 同一锁序覆盖缓存、凭据和在途目标，结束会话后不会再次排队。
+    let _gate = inner.wire_pair_release_gate.lock().await;
+    if inner.closing.load(Ordering::Acquire) || *inner.shutdown.borrow() {
+        return false;
+    }
+    if *inner.active_releases.borrow() > 0 {
+        return true;
+    }
+    let current_generation = inner
+        .transport
+        .lock()
+        .await
+        .as_ref()
+        .map(|transport| transport.generation);
+    // 同一锁序覆盖缓存、凭据、绑定代次、延迟孤儿和在途目标，结束或换绑会话后不会再误删新连接。
     let known = inner.known_pairings.lock().await;
     let managed = inner.managed_pairings.lock().await;
     let mut pending = inner.automatic_pair_pending.lock().await;
     let core = inner.core.lock().await;
+    let epochs = inner
+        .session_binding_epochs
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    let deferred = inner
+        .deferred_orphan_releases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
     let targets = known
         .iter()
         .map(|(code, session)| (Some(code.clone()), *session, None))
@@ -2076,15 +3471,37 @@ async fn send_recoverable_pairings(
                 .map(|(session, token)| (None, *session, Some(token.clone()))),
         );
     for (pairing_code, session_id, connection_resume_token) in targets {
-        if pending.values().any(|(_, session)| *session == session_id)
-            || core
-                .get_connection(session_id)
-                .is_some_and(|connection| connection.state == ConnectionState::Online)
+        let current_epoch = epochs.get(&session_id).copied();
+        // 同传输、同遮挡代次存在异凭据延迟孤儿时，即使因其他通道加入收到 ConnectionUpdated(Online)，
+        // 也必须继续核验旧凭据，避免旧绑定永不触发终态清理而使新门户孤儿长期占槽。
+        let has_shadowed_orphan = current_generation.is_some()
+            && deferred.iter().any(|((orphan_sid, orphan_token), entry)| {
+                *orphan_sid == session_id
+                    && entry.reverify_shadowed
+                    && Some(entry.generation) == current_generation
+                    && entry.shadowed_epoch == current_epoch
+                    && connection_resume_token.as_deref() != Some(orphan_token.as_str())
+            });
+        if pending
+            .values()
+            .any(|target| target.session_id == session_id)
+            || (!has_shadowed_orphan
+                && core
+                    .get_connection(session_id)
+                    .is_some_and(|connection| connection.state == ConnectionState::Online))
         {
             continue;
         }
         let request_id = RequestId::new();
-        pending.insert(request_id, (pairing_code.clone(), session_id));
+        pending.insert(
+            request_id,
+            AutomaticPairTarget {
+                pairing_code: pairing_code.clone(),
+                session_id,
+                resume_token: connection_resume_token.clone(),
+                binding_epoch: epochs.get(&session_id).copied(),
+            },
+        );
         if sender
             .send(WireMessage::PairRequest(remoteops_protocol::PairRequest {
                 expected_agent_id: None,
@@ -2104,17 +3521,32 @@ async fn send_recoverable_pairings(
 }
 
 async fn forget_session_pairing(inner: &ClientInner, session_id: SessionId) {
+    let current_generation = inner
+        .transport
+        .lock()
+        .await
+        .as_ref()
+        .map(|transport| transport.generation);
     inner
         .known_pairings
         .lock()
         .await
         .retain(|_, paired| *paired != session_id);
     inner.managed_pairings.lock().await.remove(&session_id);
-    inner
-        .automatic_pair_pending
-        .lock()
-        .await
-        .retain(|_, (_, paired)| *paired != session_id);
+    let mut auto = inner.automatic_pair_pending.lock().await;
+    let mut abandoned = inner.abandoned_pair_requests.lock().await;
+    auto.retain(|request_id, target| {
+        if target.session_id == session_id {
+            // 受管自动恢复在途被遗忘时转入孤儿追踪，确保迟到的受管恢复成功回执被主动释放。
+            if target.pairing_code.is_none()
+                && let Some(generation) = current_generation
+            {
+                push_abandoned_locked(&mut abandoned, *request_id, generation);
+            }
+            return false;
+        }
+        true
+    });
 }
 
 async fn run_transport_io<R, W>(
@@ -2128,10 +3560,19 @@ where
     R: AsyncRead + Unpin + Send + 'static,
     W: AsyncWrite + Unpin + Send + 'static,
 {
+    let mut shutdown_rx = inner.shutdown.subscribe();
     let mut reader_task = tokio::spawn(read_transport_messages(inner, reader));
     let mut writer_task = tokio::spawn(write_transport_messages(writer, receiver, tcp_receiver));
 
     tokio::select! {
+        biased;
+        () = wait_for_shutdown(&mut shutdown_rx) => {
+            reader_task.abort();
+            writer_task.abort();
+            let _ = reader_task.await;
+            let _ = writer_task.await;
+            Ok(())
+        }
         result = &mut reader_task => {
             writer_task.abort();
             let _ = writer_task.await;
@@ -2241,6 +3682,18 @@ async fn fail_pending_requests(inner: &ClientInner, message: &str) {
         .lock()
         .await
         .retain(|_, pending| !pending.sender.is_closed());
+    inner.abandoned_pair_requests.lock().await.clear();
+    inner
+        .deferred_orphan_releases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    inner
+        .unacked_orphan_releases
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clear();
+    inner.pair_pending_notify.notify_waiters();
     let release_pending = std::mem::take(&mut *inner.release_pending.lock().await);
     drop(release_pending);
     let approval_pending = std::mem::take(&mut *inner.approval_pending.lock().await);
@@ -2254,7 +3707,7 @@ fn set_connected(sender: &watch::Sender<bool>, connected: bool) {
 }
 
 #[allow(clippy::too_many_lines)]
-async fn handle_wire_message(inner: &ClientInner, message: WireMessage) {
+async fn handle_wire_message(inner: &Arc<ClientInner>, message: WireMessage) {
     if inner.tool_center.handle(&message) {
         return;
     }
@@ -2328,98 +3781,205 @@ async fn handle_wire_message(inner: &ClientInner, message: WireMessage) {
             }
         }
         WireMessage::PairResult(mut result) => {
-            let manual = inner.pair_pending.lock().await.remove(&result.request_id);
-            let mut known = inner.known_pairings.lock().await;
-            let mut managed = inner.managed_pairings.lock().await;
-            let automatic = inner
-                .automatic_pair_pending
+            let handling_guard = HandlingPairResultGuard::enter(inner);
+            let current_generation = inner
+                .transport
                 .lock()
                 .await
-                .remove(&result.request_id);
-            if let Some(pending) = manual {
-                if result.error.is_none()
-                    && result.error_code.is_none()
-                    && let Some(mut connection) = result.connection.clone()
-                {
-                    if pending.excluded_sessions.contains(&connection.session_id) {
-                        result.connection = None;
-                        result.error =
-                            Some("Agent 会话已经结束，请使用新控制码重新配对".to_owned());
-                        result.error_code = Some(PairingErrorCode::SessionEnded);
-                        let _ = pending.sender.send(result);
-                        return;
-                    }
-                    let mut core = inner.core.lock().await;
-                    if pending.sender.is_closed() {
-                        return;
-                    }
-                    // 先在副本中分配序号和别名；接收端仍在等待时才同步提交连接和恢复目标。
-                    let mut registry = core.registry.clone();
-                    if connection.state != ConnectionState::Online {
-                        clear_runtime_paths(&mut connection);
-                    }
-                    result.connection = Some(registry.upsert(connection.clone()));
-                    let resume_token = result.connection_resume_token.clone();
-                    if pending.sender.send(result).is_ok() {
-                        core.registry = registry;
-                        if let Some(token) = resume_token {
-                            known.retain(|_, paired| *paired != connection.session_id);
-                            managed.insert(connection.session_id, token);
-                        } else {
-                            known.insert(pending.pairing_code, connection.session_id);
-                        }
-                    }
+                .as_ref()
+                .map(|transport| transport.generation);
+            let manual = inner.pair_pending.lock().await.remove(&result.request_id);
+            {
+                // 先释放 pair_pending 再进入核心锁序（known -> managed -> automatic -> abandoned -> core -> control_states），
+                // 既避免持 pair_pending 等 core 锁，又与 forget_session_pairing 保持同锁序消除转存空窗与关停快照竞态。
+                let mut known = inner.known_pairings.lock().await;
+                let mut managed = inner.managed_pairings.lock().await;
+                let mut automatic_pending = inner.automatic_pair_pending.lock().await;
+                let mut abandoned = inner.abandoned_pair_requests.lock().await;
+                let automatic = if manual.is_none() {
+                    automatic_pending.remove(&result.request_id)
                 } else {
-                    let _ = pending.sender.send(result);
-                }
-            } else if let Some((pairing_code, expected_session_id)) = automatic {
-                let still_expected = match &pairing_code {
-                    Some(code) => known.get(code) == Some(&expected_session_id),
-                    None => managed.contains_key(&expected_session_id),
+                    None
                 };
-                if !still_expected {
-                    return;
-                }
-                if result.error.is_none()
+                let abandoned_gen = if manual.is_none() && automatic.is_none() {
+                    abandoned.remove(&result.request_id)
+                } else {
+                    None
+                };
+                let is_closing = inner.closing.load(Ordering::Acquire);
+                // 统一所有孤儿先按精确受管凭据与当前遮挡代次登记到 deferred_orphan_releases，
+                // 绝不在门外裸发无回执释放；随后在 wire_pair_release_gate 内决定移交关停等待回执、保留等待旧恢复或立即释放。
+                let record_managed_orphan =
+                    |managed: &BTreeMap<SessionId, String>,
+                     sid: SessionId,
+                     resume_token: Option<String>| {
+                        let Some(token) = resume_token else {
+                            return;
+                        };
+                        if managed.get(&sid) == Some(&token) {
+                            return;
+                        }
+                        if let Some(generation) = current_generation {
+                            let shadowed_epoch = inner
+                                .session_binding_epochs
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .get(&sid)
+                                .copied();
+                            push_deferred_orphan(inner, sid, token, generation, shadowed_epoch);
+                        }
+                    };
+                if let Some(pending_entry) = manual {
+                    if result.error.is_none()
+                        && result.error_code.is_none()
+                        && let Some(mut connection) = result.connection.clone()
+                    {
+                        let sid = connection.session_id;
+                        let resume_token = result.connection_resume_token.clone();
+                        if is_closing {
+                            record_managed_orphan(&managed, sid, resume_token);
+                            result.connection = None;
+                            result.connection_resume_token = None;
+                            result.error = Some("Controller 客户端正在关闭".to_owned());
+                            result.error_code = Some(PairingErrorCode::Rejected);
+                            let _ = pending_entry.sender.send(result);
+                        } else if pending_entry.excluded_sessions.contains(&sid) {
+                            record_managed_orphan(&managed, sid, resume_token);
+                            result.connection = None;
+                            result.error =
+                                Some("Agent 会话已经结束，请使用新控制码重新配对".to_owned());
+                            result.error_code = Some(PairingErrorCode::SessionEnded);
+                            let _ = pending_entry.sender.send(result);
+                        } else {
+                            let mut core = inner.core.lock().await;
+                            if pending_entry.sender.is_closed() {
+                                record_managed_orphan(&managed, sid, resume_token);
+                            } else {
+                                // 先在副本中分配序号和别名；接收端仍在等待时才同步提交连接、绑定代次和恢复目标。
+                                let mut registry = core.registry.clone();
+                                if connection.state != ConnectionState::Online {
+                                    clear_runtime_paths(&mut connection);
+                                }
+                                result.connection = Some(registry.upsert(connection.clone()));
+                                if pending_entry.sender.send(result).is_ok() {
+                                    core.registry = registry;
+                                    let epoch =
+                                        inner.next_binding_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+                                    inner
+                                        .session_binding_epochs
+                                        .lock()
+                                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                        .insert(sid, epoch);
+                                    if let Some(token) = resume_token {
+                                        known.retain(|_, paired| *paired != sid);
+                                        managed.insert(sid, token);
+                                    } else {
+                                        // 普通重绑原子替换同会话的旧受管与旧普通映射，防止旧自动恢复失败误删新绑定。
+                                        managed.remove(&sid);
+                                        known.retain(|_, paired| *paired != sid);
+                                        known.insert(pending_entry.pairing_code, sid);
+                                    }
+                                } else {
+                                    record_managed_orphan(&managed, sid, resume_token);
+                                }
+                            }
+                        }
+                    } else {
+                        let _ = pending_entry.sender.send(result);
+                    }
+                } else if let Some(target) = automatic {
+                    let current_epoch = inner
+                        .session_binding_epochs
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .get(&target.session_id)
+                        .copied();
+                    let still_expected = !is_closing
+                        && current_epoch == target.binding_epoch
+                        && match &target.pairing_code {
+                            Some(code) => known.get(code) == Some(&target.session_id),
+                            None => {
+                                target.resume_token.is_some()
+                                    && managed.get(&target.session_id)
+                                        == target.resume_token.as_ref()
+                            }
+                        };
+                    if !still_expected {
+                        if result.error.is_none()
+                            && result.error_code.is_none()
+                            && let Some(connection) = result.connection
+                        {
+                            record_managed_orphan(
+                                &managed,
+                                connection.session_id,
+                                result.connection_resume_token,
+                            );
+                        }
+                    } else if result.error.is_none()
+                        && result.error_code.is_none()
+                        && let Some(connection) = result.connection
+                        && connection.session_id == target.session_id
+                    {
+                        inner.core.lock().await.upsert_connection(connection);
+                        if target.pairing_code.is_none()
+                            && let Some(token) = result.connection_resume_token
+                        {
+                            managed.insert(target.session_id, token);
+                        }
+                        // 旧绑定已在本代传输上真实复核通过，取消对该遮挡代次的强制重验标志，避免无限轮询。
+                        let mut deferred = inner
+                            .deferred_orphan_releases
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        for ((orphan_sid, _), entry) in deferred.iter_mut() {
+                            if *orphan_sid == target.session_id
+                                && Some(entry.generation) == current_generation
+                                && entry.shadowed_epoch == target.binding_epoch
+                            {
+                                entry.reverify_shadowed = false;
+                            }
+                        }
+                    } else if result.error_code != Some(PairingErrorCode::AgentOffline) {
+                        // 仅当凭据与绑定代次均仍匹配原请求时才清理，旧自动恢复失败绝不擦除已换绑的新普通/受管记录。
+                        if let Some(code) = target.pairing_code {
+                            known.remove(&code);
+                        }
+                        managed.remove(&target.session_id);
+                        let _ = inner.core.lock().await.remove_connection(target.session_id);
+                        inner.control_states.lock().await.remove(&target.session_id);
+                        inner
+                            .session_binding_epochs
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .remove(&target.session_id);
+                    }
+                } else if result.error.is_none()
                     && result.error_code.is_none()
                     && let Some(connection) = result.connection
-                    && connection.session_id == expected_session_id
+                    && abandoned_gen.is_some()
+                    && abandoned_gen == current_generation
                 {
-                    inner.core.lock().await.upsert_connection(connection);
-                    if pairing_code.is_none()
-                        && let Some(token) = result.connection_resume_token
-                    {
-                        managed.insert(expected_session_id, token);
-                    }
-                } else if result.error_code != Some(PairingErrorCode::AgentOffline) {
-                    // 无结构化原因的失败也停止恢复，避免退回仅凭控制码重试。
-                    if let Some(code) = pairing_code {
-                        known.remove(&code);
-                    }
-                    managed.remove(&expected_session_id);
-                    let _ = inner
-                        .core
-                        .lock()
-                        .await
-                        .remove_connection(expected_session_id);
-                    inner
-                        .control_states
-                        .lock()
-                        .await
-                        .remove(&expected_session_id);
+                    record_managed_orphan(
+                        &managed,
+                        connection.session_id,
+                        result.connection_resume_token,
+                    );
                 }
             }
-            // 没有匹配的待处理请求时丢弃迟到结果，不能重新插入已结束连接。
+            drop(handling_guard);
+            // 全部状态锁已释放且所有孤儿均已落表；统一在 wire_pair_release_gate 内决定移交关停、保留或释放。
+            flush_deferred_orphan_releases(inner).await;
         }
         WireMessage::ReleaseSessionResult(result) => {
-            if let Some(sender) = inner
-                .release_pending
-                .lock()
-                .await
-                .remove(&result.request_id)
-            {
+            let request_id = result.request_id;
+            if let Some(sender) = inner.release_pending.lock().await.remove(&request_id) {
                 let _ = sender.send(result);
             }
+            inner
+                .unacked_orphan_releases
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&request_id);
         }
         WireMessage::ApprovalResult(result) => {
             if let Some(sender) = inner
@@ -2531,15 +4091,32 @@ async fn handle_wire_message(inner: &ClientInner, message: WireMessage) {
         WireMessage::ConnectionRemoved { session_id, reason } => {
             {
                 let mut pending = inner.pair_pending.lock().await;
-                pending.retain(|_, request| !request.sender.is_closed());
+                let mut abandoned = inner.abandoned_pair_requests.lock().await;
+                pending.retain(|request_id, request| {
+                    if request.sender.is_closed() {
+                        // 移除别的已取消请求前保留其已发代次，防止晚到的受管成功结果沦为无主孤儿。
+                        if let Some(sent_gen) = request.last_sent_generation {
+                            push_abandoned_locked(&mut abandoned, *request_id, sent_gen);
+                        }
+                        return false;
+                    }
+                    true
+                });
                 for request in pending.values_mut() {
                     request.excluded_sessions.insert(session_id);
                 }
             }
+            inner.pair_pending_notify.notify_waiters();
             inner.control_states.lock().await.remove(&session_id);
+            inner
+                .session_binding_epochs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&session_id);
             forget_session_pairing(inner, session_id).await;
             let _ = inner.core.lock().await.remove_connection(session_id);
             fail_session_pending(inner, session_id, "connection_removed", &reason);
+            flush_deferred_orphan_releases(inner).await;
         }
         WireMessage::Error {
             code,
@@ -3107,6 +4684,7 @@ mod tests {
             expected_agent_id: Some(agent),
             pairing_code: AccessCode::parse("123456789").unwrap(),
             excluded_sessions: BTreeSet::new(),
+            deadline: Instant::now() + TokioDuration::from_secs(20),
             last_sent_generation: None,
             sender,
         };
@@ -3172,9 +4750,24 @@ mod tests {
             desktop_events: broadcast::channel(128).0,
             desktop_version: AtomicU64::new(0),
             connected,
+            closing: AtomicBool::new(false),
+            shutdown_state: Mutex::new(None),
+            closing_late_releases: std::sync::Mutex::new(None),
+            active_releases: watch::channel(0).0,
+            wire_pair_release_gate: Mutex::new(()),
+            in_flight_releases: Mutex::new(BTreeMap::new()),
+            next_binding_epoch: AtomicU64::new(0),
+            session_binding_epochs: std::sync::Mutex::new(BTreeMap::new()),
+            deferred_orphan_releases: std::sync::Mutex::new(BTreeMap::new()),
+            unacked_orphan_releases: std::sync::Mutex::new(BTreeMap::new()),
+            handling_pair_results: std::sync::atomic::AtomicUsize::new(0),
+            pair_pending_notify: Arc::new(tokio::sync::Notify::new()),
+            shutdown: watch::channel(false).0,
+            supervisor_done: watch::channel(true).0,
             core: Mutex::new(ControllerCore::default()),
             pending: Arc::new(PendingRegistry::default()),
             pair_pending: Mutex::new(BTreeMap::new()),
+            abandoned_pair_requests: Mutex::new(BTreeMap::new()),
             release_pending: Mutex::new(BTreeMap::new()),
             approval_pending: Mutex::new(BTreeMap::new()),
             controller_modes: Mutex::new(Vec::new()),
@@ -3644,6 +5237,7 @@ mod tests {
                 expected_agent_id: None,
                 pairing_code: AccessCode::parse("123456789").unwrap(),
                 excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
                 last_sent_generation: None,
                 sender,
             },
@@ -4182,6 +5776,7 @@ mod tests {
                 expected_agent_id: None,
                 pairing_code,
                 excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
                 last_sent_generation: None,
                 sender,
             },
@@ -4224,6 +5819,7 @@ mod tests {
                 expected_agent_id: None,
                 pairing_code,
                 excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
                 last_sent_generation: None,
                 sender,
             },
@@ -4256,6 +5852,7 @@ mod tests {
                 expected_agent_id: None,
                 pairing_code: AccessCode::parse("123456789").unwrap(),
                 excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
                 last_sent_generation: None,
                 sender,
             },
@@ -4299,6 +5896,7 @@ mod tests {
                 expected_agent_id: None,
                 pairing_code: AccessCode::parse("123456789").unwrap(),
                 excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
                 last_sent_generation: None,
                 sender,
             },
@@ -4442,6 +6040,7 @@ mod tests {
             generation: 1,
             sender,
         });
+        inner.connected.send_replace(true);
         let client = RelayClient {
             inner: inner.clone(),
         };
@@ -4727,11 +6326,15 @@ mod tests {
             .await
             .insert(pairing_code.clone(), session_id);
         let pending_request_id = RequestId::new();
-        inner
-            .automatic_pair_pending
-            .lock()
-            .await
-            .insert(pending_request_id, (Some(pairing_code), session_id));
+        inner.automatic_pair_pending.lock().await.insert(
+            pending_request_id,
+            AutomaticPairTarget {
+                pairing_code: Some(pairing_code),
+                session_id,
+                resume_token: None,
+                binding_epoch: None,
+            },
+        );
 
         forget_session_pairing(&inner, session_id).await;
 
@@ -4754,11 +6357,15 @@ mod tests {
             .lock()
             .await
             .insert(pairing_code.clone(), session_id);
-        inner
-            .automatic_pair_pending
-            .lock()
-            .await
-            .insert(RequestId::new(), (Some(pairing_code), session_id));
+        inner.automatic_pair_pending.lock().await.insert(
+            RequestId::new(),
+            AutomaticPairTarget {
+                pairing_code: Some(pairing_code),
+                session_id,
+                resume_token: None,
+                binding_epoch: None,
+            },
+        );
         let request_id = RequestId::new();
         let (response_sender, response_receiver) = oneshot::channel();
         inner.pending.lock().insert(
@@ -4854,6 +6461,7 @@ mod tests {
                 expected_agent_id: None,
                 pairing_code: AccessCode::parse("123456789").unwrap(),
                 excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
                 last_sent_generation: None,
                 sender: pair_sender,
             },
@@ -5357,6 +6965,2106 @@ mod tests {
         assert!(!rendered.contains("super-secret-pw"));
         assert!(!rendered.contains("secret-bearer-token"));
         assert!(rendered.contains("[REDACTED]"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_releases_only_managed_sessions_waits_for_receipt_and_stops_new_pairs() {
+        let inner = transport_test_inner();
+        let managed_a = SessionId::new();
+        let managed_b = SessionId::new();
+        let ordinary_c = SessionId::new();
+        {
+            let mut core = inner.core.lock().await;
+            core.upsert_connection(test_connection(managed_a, ConnectionState::Online));
+            core.upsert_connection(test_connection(managed_b, ConnectionState::Online));
+            core.upsert_connection(test_connection(ordinary_c, ConnectionState::Online));
+        }
+        {
+            let mut managed = inner.managed_pairings.lock().await;
+            managed.insert(managed_a, "resume-a".to_owned());
+            managed.insert(managed_b, "resume-b".to_owned());
+        }
+        inner
+            .known_pairings
+            .lock()
+            .await
+            .insert(AccessCode::parse("123456789").unwrap(), ordinary_c);
+        let (sender, mut outgoing) = mpsc::unbounded_channel();
+        *inner.transport.lock().await = Some(ActiveTransport {
+            tcp_sender: mpsc::channel(32).0,
+            generation: 1,
+            sender,
+        });
+        inner.connected.send_replace(true);
+        let client = RelayClient {
+            inner: inner.clone(),
+        };
+
+        // 模拟 Relay 在 200ms 后返回 managed_a 回执，而 managed_b 永不回执（触发共享截止超时并清理 release_pending）。
+        let peer_inner = inner.clone();
+        let peer = tokio::spawn(async move {
+            let mut seen_sessions = BTreeSet::new();
+            for _ in 0..2 {
+                let Some(WireMessage::ReleaseSessionRequest(req)) = outgoing.recv().await else {
+                    panic!("仅应发送受管会话的 ReleaseSessionRequest");
+                };
+                seen_sessions.insert(req.session_id);
+                if req.session_id == managed_a {
+                    tokio::time::sleep(TokioDuration::from_millis(200)).await;
+                    handle_wire_message(
+                        &peer_inner,
+                        WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                            request_id: req.request_id,
+                            session_id: req.session_id,
+                            released: true,
+                            error: None,
+                        }),
+                    )
+                    .await;
+                }
+            }
+            seen_sessions
+        });
+
+        let mut shutdown_rx = inner.shutdown.subscribe();
+        let released = client.shutdown(TokioDuration::from_secs(1)).await;
+        let seen = peer.await.unwrap();
+        assert_eq!(released, 1, "仅收到回执的 managed_a 计为已确认释放");
+        assert!(seen.contains(&managed_a));
+        assert!(seen.contains(&managed_b));
+        assert!(
+            !seen.contains(&ordinary_c),
+            "普通 known_pairings 不得发送释放"
+        );
+        assert!(inner.closing.load(Ordering::Acquire));
+        assert!(*shutdown_rx.borrow_and_update());
+        assert!(inner.managed_pairings.lock().await.is_empty());
+        assert!(
+            inner.release_pending.lock().await.is_empty(),
+            "超时未回执的 release_pending 条目必须已清理"
+        );
+        // 退出后拒绝任何新的配对请求。
+        assert!(matches!(
+            client.pair(AccessCode::parse("123456789").unwrap()).await,
+            Err(ApplicationError::Transport(_))
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn orphan_managed_pair_results_release_without_blocking_reader_and_protect_active_sessions()
+     {
+        let inner = transport_test_inner();
+        let (sender, mut outgoing) = mpsc::unbounded_channel();
+        *inner.transport.lock().await = Some(ActiveTransport {
+            tcp_sender: mpsc::channel(32).0,
+            generation: 7,
+            sender,
+        });
+
+        // 1. 真实超时路径（pair_for_agent 超时写入 abandoned_pair_requests），晚到的受管成功结果立即异步释放且不阻塞读循环。
+        let abandoned_req = RequestId::new();
+        let orphan_session = SessionId::new();
+        inner
+            .abandoned_pair_requests
+            .lock()
+            .await
+            .insert(abandoned_req, 7);
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                connection_resume_token: Some("orphan-resume-token".to_owned()),
+                request_id: abandoned_req,
+                connection: Some(test_connection(orphan_session, ConnectionState::Online)),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        // 紧接着处理 HeartbeatAck，证明读循环完全没有被释放等待阻塞。
+        handle_wire_message(
+            &inner,
+            WireMessage::HeartbeatAck {
+                received_at: Utc::now(),
+            },
+        )
+        .await;
+        let WireMessage::ReleaseSessionRequest(release_msg) = outgoing.try_recv().unwrap() else {
+            panic!("超时孤儿受管配对结果必须立即入队 ReleaseSessionRequest");
+        };
+        assert_eq!(release_msg.session_id, orphan_session);
+        assert!(
+            inner
+                .core
+                .lock()
+                .await
+                .get_connection(orphan_session)
+                .is_none()
+        );
+        assert!(inner.managed_pairings.lock().await.is_empty());
+
+        // 2. excluded_sessions 分支触发孤儿释放。
+        let excluded_req = RequestId::new();
+        let excluded_session = SessionId::new();
+        let (tx_ex, rx_ex) = oneshot::channel();
+        let mut excluded = BTreeSet::new();
+        excluded.insert(excluded_session);
+        inner.pair_pending.lock().await.insert(
+            excluded_req,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("123456789").unwrap(),
+                excluded_sessions: excluded,
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(7),
+                sender: tx_ex,
+            },
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                connection_resume_token: Some("excluded-resume-token".to_owned()),
+                request_id: excluded_req,
+                connection: Some(test_connection(excluded_session, ConnectionState::Online)),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        let ex_res = rx_ex.await.unwrap();
+        assert!(ex_res.connection.is_none());
+        let WireMessage::ReleaseSessionRequest(ex_release) = outgoing.try_recv().unwrap() else {
+            panic!("excluded_sessions 拒绝的受管连接必须入队 ReleaseSessionRequest");
+        };
+        assert_eq!(ex_release.session_id, excluded_session);
+
+        // 3. 重复配对超时保护：如果同一会话已活跃持有在 core + managed_pairings，晚到的孤儿回执绝不得误杀存活会话。
+        let active_session = SessionId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(active_session, ConnectionState::Online));
+        inner
+            .managed_pairings
+            .lock()
+            .await
+            .insert(active_session, "live-resume-token".to_owned());
+        let dup_req = RequestId::new();
+        inner
+            .abandoned_pair_requests
+            .lock()
+            .await
+            .insert(dup_req, 7);
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                connection_resume_token: Some("dup-resume-token".to_owned()),
+                request_id: dup_req,
+                connection: Some(test_connection(active_session, ConnectionState::Online)),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(
+            outgoing.try_recv().is_err(),
+            "正在使用的存活受管会话绝不得被重复配对的孤儿回执误释放"
+        );
+        assert!(
+            inner
+                .core
+                .lock()
+                .await
+                .get_connection(active_session)
+                .is_some()
+        );
+        assert!(
+            inner
+                .managed_pairings
+                .lock()
+                .await
+                .contains_key(&active_session)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn real_pair_timeout_cross_session_cancel_closing_and_ordinary_guard_work() {
+        let inner = transport_test_inner();
+        let (sender, mut outgoing) = mpsc::unbounded_channel();
+        *inner.transport.lock().await = Some(ActiveTransport {
+            tcp_sender: mpsc::channel(32).0,
+            generation: 9,
+            sender,
+        });
+        inner.connected.send_replace(true);
+        let client = RelayClient {
+            inner: inner.clone(),
+        };
+
+        // 1. 真实走 pair_for_agent 20s 超时路径：超时后写入 abandoned_pair_requests，晚到受管成功触发释放。
+        let pair_fut = tokio::spawn({
+            let client = client.clone();
+            async move { client.pair(AccessCode::parse("123456789").unwrap()).await }
+        });
+        let WireMessage::PairRequest(sent_pair) = outgoing.recv().await.unwrap() else {
+            panic!("应发出 PairRequest");
+        };
+        tokio::time::advance(TokioDuration::from_secs(21)).await;
+        assert!(matches!(
+            pair_fut.await.unwrap(),
+            Err(ApplicationError::Timeout)
+        ));
+        let timed_out_session = SessionId::new();
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                connection_resume_token: Some("late-timeout-resume".to_owned()),
+                request_id: sent_pair.request_id,
+                connection: Some(test_connection(timed_out_session, ConnectionState::Online)),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        let WireMessage::ReleaseSessionRequest(rel1) = outgoing.try_recv().unwrap() else {
+            panic!("真实超时后晚到的受管成功结果必须入队释放");
+        };
+        assert_eq!(rel1.session_id, timed_out_session);
+
+        // 2. 取消待配对 B 后，另一会话 A 收到 ConnectionRemoved：B 的记录必须转入 abandoned，迟到成功仍准确释放且不阻塞心跳。
+        let req_b = RequestId::new();
+        let (tx_b, rx_b) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_b,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("234567891").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(9),
+                sender: tx_b,
+            },
+        );
+        drop(rx_b);
+        handle_wire_message(
+            &inner,
+            WireMessage::ConnectionRemoved {
+                session_id: SessionId::new(),
+                reason: "unrelated session A closed".to_owned(),
+            },
+        )
+        .await;
+        let session_b = SessionId::new();
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                connection_resume_token: Some("cancelled-b-resume".to_owned()),
+                request_id: req_b,
+                connection: Some(test_connection(session_b, ConnectionState::Online)),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        handle_wire_message(
+            &inner,
+            WireMessage::HeartbeatAck {
+                received_at: Utc::now(),
+            },
+        )
+        .await;
+        let WireMessage::ReleaseSessionRequest(release_b) = outgoing.try_recv().unwrap() else {
+            panic!("被其他会话 ConnectionRemoved 清理的已取消受管请求 B 迟到成功必须释放");
+        };
+        assert_eq!(release_b.session_id, session_b);
+        assert!(outgoing.try_recv().is_err(), "只应释放 B 一次");
+
+        // 3. 普通非受管配对（无 connection_resume_token）取消后晚到，不得盲发 ReleaseSessionRequest 误伤并发普通配对。
+        let req_ord = RequestId::new();
+        inner
+            .abandoned_pair_requests
+            .lock()
+            .await
+            .insert(req_ord, 9);
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                connection_resume_token: None,
+                request_id: req_ord,
+                connection: Some(test_connection(SessionId::new(), ConnectionState::Online)),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(
+            outgoing.try_recv().is_err(),
+            "普通非受管孤儿配对不得盲发 ReleaseSessionRequest"
+        );
+
+        // 4. shutdown 已启动（closing=true）期间到达的受管配对成功，不得落盘到 managed_pairings，应立即触发释放。
+        let req_closing = RequestId::new();
+        let (tx_c, rx_c) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_closing,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("345678912").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(9),
+                sender: tx_c,
+            },
+        );
+        inner.closing.store(true, Ordering::Release);
+        let session_c = SessionId::new();
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                connection_resume_token: Some("closing-race-resume".to_owned()),
+                request_id: req_closing,
+                connection: Some(test_connection(session_c, ConnectionState::Online)),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        let res_c = rx_c.await.unwrap();
+        assert!(res_c.connection.is_none());
+        assert!(inner.managed_pairings.lock().await.is_empty());
+        let WireMessage::ReleaseSessionRequest(release_c) = outgoing.try_recv().unwrap() else {
+            panic!("关停期间晚到的受管成功结果必须立刻释放");
+        };
+        assert_eq!(release_c.session_id, session_c);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn round3_stale_recovery_close_removed_and_shutdown_concurrency_boundaries() {
+        // 1. 旧自动恢复失败绝不得擦除同一 session_id 上已换绑的新受管连接。
+        let inner = transport_test_inner();
+        let (tx, mut outgoing) = mpsc::unbounded_channel();
+        let (tcp_tx, _tcp_rx) = mpsc::channel(8);
+        *inner.transport.lock().await = Some(ActiveTransport {
+            generation: 11,
+            sender: tx,
+            tcp_sender: tcp_tx,
+        });
+        set_connected(&inner.connected, true);
+
+        let session_rebound = SessionId::new();
+        let req_stale_auto = RequestId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(session_rebound, ConnectionState::Online));
+        inner
+            .managed_pairings
+            .lock()
+            .await
+            .insert(session_rebound, "new-token-B".to_owned());
+        inner.automatic_pair_pending.lock().await.insert(
+            req_stale_auto,
+            AutomaticPairTarget {
+                pairing_code: None,
+                session_id: session_rebound,
+                resume_token: Some("old-token-A".to_owned()),
+                binding_epoch: None,
+            },
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_stale_auto,
+                connection: None,
+                connection_resume_token: None,
+                error: Some("old authorization ended".to_owned()),
+                error_code: Some(PairingErrorCode::SessionEnded),
+            }),
+        )
+        .await;
+        assert_eq!(
+            inner
+                .managed_pairings
+                .lock()
+                .await
+                .get(&session_rebound)
+                .map(String::as_str),
+            Some("new-token-B"),
+            "旧自动恢复失败绝不得擦除新绑定的受管令牌"
+        );
+        assert!(
+            inner
+                .core
+                .lock()
+                .await
+                .get_connection(session_rebound)
+                .is_some(),
+            "旧自动恢复失败绝不得移除已换绑的新连接"
+        );
+
+        // 2. close_connection 收到 connection_removed 时不得补发多余的 ReleaseSessionRequest，
+        // 且若期间同一 session_id 换绑了新令牌则保留新记录。
+        let client = RelayClient {
+            inner: inner.clone(),
+        };
+        let session_close = SessionId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(session_close, ConnectionState::Online));
+        inner
+            .managed_pairings
+            .lock()
+            .await
+            .insert(session_close, "close-token-A".to_owned());
+        let close_client = client.clone();
+        let close_task = tokio::spawn(async move {
+            close_client
+                .close_connection(&session_close.to_string())
+                .await
+        });
+        let WireMessage::RemoteRequest(close_req) = outgoing.recv().await.unwrap() else {
+            panic!("close_connection 应先发送 CloseConnection");
+        };
+        assert_eq!(close_req.operation, RemoteOperation::CloseConnection);
+        handle_wire_message(
+            &inner,
+            WireMessage::ConnectionRemoved {
+                session_id: session_close,
+                reason: "Relay 已主动移除旧绑定".to_owned(),
+            },
+        )
+        .await;
+        let close_result = close_task
+            .await
+            .unwrap()
+            .expect("connection_removed 应视为已移除");
+        assert_eq!(close_result.response.session_id, session_close);
+        assert!(
+            outgoing.try_recv().is_err(),
+            "收到 connection_removed 后绝不得再补发第二条 ReleaseSessionRequest"
+        );
+
+        // 3. 孤儿受管成功结果到达时若恰有其他手工配对在途，先延后判断：
+        // 若在途配对绑定了异会话，孤儿被及时释放；若绑定了同会话，则不误释放新绑定。
+        let orphan_diff = SessionId::new();
+        let req_orphan_1 = RequestId::new();
+        let req_inflight_other = RequestId::new();
+        let (tx_other, rx_other) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_inflight_other,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("555666777").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(11),
+                sender: tx_other,
+            },
+        );
+        inner
+            .abandoned_pair_requests
+            .lock()
+            .await
+            .insert(req_orphan_1, 11);
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_orphan_1,
+                connection: Some(test_connection(orphan_diff, ConnectionState::Online)),
+                connection_resume_token: Some("orphan-diff-resume".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(
+            outgoing.try_recv().is_err(),
+            "有在途手工配对时应先延后释放，等待在途配对收敛"
+        );
+        let other_sid = SessionId::new();
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_inflight_other,
+                connection: Some(test_connection(other_sid, ConnectionState::Online)),
+                connection_resume_token: Some("other-live-resume".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_other.await.unwrap().connection.is_some());
+        let deferred_msg = timeout(TokioDuration::from_secs(1), outgoing.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let WireMessage::ReleaseSessionRequest(rel_diff) = deferred_msg else {
+            panic!("异会话在途配对完成后，原孤儿会话必须被释放");
+        };
+        assert_eq!(rel_diff.session_id, orphan_diff);
+
+        // 3b. 同一会话在途配对绑定成功后，延后复查发现已持有，不得误发 ReleaseSessionRequest 杀掉新绑定。
+        let shared_sid = SessionId::new();
+        let req_orphan_same = RequestId::new();
+        let req_inflight_same = RequestId::new();
+        let (tx_same, rx_same) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_inflight_same,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("666777888").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(11),
+                sender: tx_same,
+            },
+        );
+        inner
+            .abandoned_pair_requests
+            .lock()
+            .await
+            .insert(req_orphan_same, 11);
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_orphan_same,
+                connection: Some(test_connection(shared_sid, ConnectionState::Online)),
+                connection_resume_token: Some("orphan-same-old".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_inflight_same,
+                connection: Some(test_connection(shared_sid, ConnectionState::Online)),
+                connection_resume_token: Some("live-same-new".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_same.await.unwrap().connection.is_some());
+        tokio::time::sleep(TokioDuration::from_millis(25)).await;
+        assert!(
+            outgoing.try_recv().is_err(),
+            "同会话已被在途新配对绑定后，延后复查绝不得误发 ReleaseSessionRequest"
+        );
+
+        // 4. 并发双 shutdown + 关停期间晚到受管配对成功：共享单次关停任务并把迟到受管连接纳入同一截止时间等待真实回执。
+        let inner_sd = transport_test_inner();
+        let (tx_sd, mut outgoing_sd) = mpsc::unbounded_channel();
+        let (tcp_tx_sd, _tcp_rx_sd) = mpsc::channel(8);
+        *inner_sd.transport.lock().await = Some(ActiveTransport {
+            generation: 21,
+            sender: tx_sd,
+            tcp_sender: tcp_tx_sd,
+        });
+        set_connected(&inner_sd.connected, true);
+
+        let sid_1 = SessionId::new();
+        inner_sd
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(sid_1, ConnectionState::Online));
+        inner_sd
+            .managed_pairings
+            .lock()
+            .await
+            .insert(sid_1, "sd-token-1".to_owned());
+        let req_late = RequestId::new();
+        let (tx_late, rx_late) = oneshot::channel();
+        inner_sd.pair_pending.lock().await.insert(
+            req_late,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("777888999").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(21),
+                sender: tx_late,
+            },
+        );
+
+        let client_sd = RelayClient {
+            inner: inner_sd.clone(),
+        };
+        let c1 = client_sd.clone();
+        let c2 = client_sd.clone();
+        let sd1 = tokio::spawn(async move { c1.shutdown(TokioDuration::from_secs(2)).await });
+        let WireMessage::ReleaseSessionRequest(rel_1) =
+            timeout(TokioDuration::from_secs(1), outgoing_sd.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("首轮 shutdown 应发送 sid_1 释放请求");
+        };
+        assert_eq!(rel_1.session_id, sid_1);
+
+        // 并发第二次 shutdown 不得提前触发 inner.shutdown 停止传输！
+        let sd2 = tokio::spawn(async move { c2.shutdown(TokioDuration::from_secs(2)).await });
+        tokio::task::yield_now().await;
+        assert!(
+            !*inner_sd.shutdown.borrow(),
+            "首轮释放未收齐回执前，并发第二次 shutdown 绝不得提前停止传输"
+        );
+
+        // 关停窗口内到达晚到受管成功结果 sid_2：纳入同一 shutdown 任务等待真实回执。
+        let sid_2 = SessionId::new();
+        handle_wire_message(
+            &inner_sd,
+            WireMessage::PairResult(PairResult {
+                request_id: req_late,
+                connection: Some(test_connection(sid_2, ConnectionState::Online)),
+                connection_resume_token: Some("sd-late-token-2".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_late.await.unwrap().connection.is_none());
+        let WireMessage::ReleaseSessionRequest(rel_2) =
+            timeout(TokioDuration::from_secs(1), outgoing_sd.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("关停窗口内的晚到受管结果应被纳入同一关停释放流程");
+        };
+        assert_eq!(rel_2.session_id, sid_2);
+
+        // 回复两条真实回执，两个并发 shutdown 调用方应一致获得 released=2 且随后置 shutdown=true。
+        handle_wire_message(
+            &inner_sd,
+            WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: rel_1.request_id,
+                session_id: sid_1,
+                released: true,
+                error: None,
+            }),
+        )
+        .await;
+        assert!(
+            !*inner_sd.shutdown.borrow(),
+            "迟到受管连接 sid_2 尚未收到回执前不得提前关闭传输"
+        );
+        handle_wire_message(
+            &inner_sd,
+            WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: rel_2.request_id,
+                session_id: sid_2,
+                released: true,
+                error: None,
+            }),
+        )
+        .await;
+        assert_eq!(sd1.await.unwrap(), 2);
+        assert_eq!(sd2.await.unwrap(), 2);
+        assert!(*inner_sd.shutdown.borrow());
+        assert!(inner_sd.release_pending.lock().await.is_empty());
+        assert!(inner_sd.in_flight_releases.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn round4_epoch_deferred_orphan_empty_shutdown_and_deadline_boundaries() {
+        // 1. 同会话由受管 A 换绑为普通 B（或收到 ConnectionRemoved 后未换绑）：旧 A 的延迟释放按绑定代次作废，
+        // 既不发 ReleaseSessionRequest 也不擦除普通 B。
+        let inner = transport_test_inner();
+        let (tx, mut outgoing) = mpsc::unbounded_channel();
+        let (tcp_tx, _tcp_rx) = mpsc::channel(8);
+        *inner.transport.lock().await = Some(ActiveTransport {
+            generation: 31,
+            sender: tx,
+            tcp_sender: tcp_tx,
+        });
+        set_connected(&inner.connected, true);
+
+        let shared_sid = SessionId::new();
+        let req_a = RequestId::new();
+        let (tx_a, rx_a) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_a,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("111222333").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(31),
+                sender: tx_a,
+            },
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_a,
+                connection: Some(test_connection(shared_sid, ConnectionState::Online)),
+                connection_resume_token: Some("managed-A".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_a.await.unwrap().connection.is_some());
+        let expected_a = snapshot_expected_binding(&inner, shared_sid).await;
+        assert!(expected_a.epoch.is_some());
+
+        // 模拟期间收到 ConnectionRemoved 并迅速以普通控制码重绑为 B（非受管）。
+        handle_wire_message(
+            &inner,
+            WireMessage::ConnectionRemoved {
+                session_id: shared_sid,
+                reason: "门户已替换".to_owned(),
+            },
+        )
+        .await;
+        let code_b = AccessCode::parse("222333444").unwrap();
+        let req_b = RequestId::new();
+        let (tx_b, rx_b) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_b,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: code_b.clone(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(31),
+                sender: tx_b,
+            },
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_b,
+                connection: Some(test_connection(shared_sid, ConnectionState::Online)),
+                connection_resume_token: None,
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_b.await.unwrap().connection.is_some());
+
+        // 迟到的旧 A 释放任务续跑：必须直接作废，0 发包且完整保留普通绑定 B。
+        release_session_until_deadline_with_token(
+            &inner,
+            shared_sid,
+            Instant::now() + TokioDuration::from_secs(2),
+            expected_a,
+        )
+        .await
+        .unwrap();
+        assert!(
+            outgoing.try_recv().is_err(),
+            "旧绑定代次已失效/换绑，绝不得向 Relay 补发 ReleaseSessionRequest 误关 B"
+        );
+        assert!(inner.core.lock().await.get_connection(shared_sid).is_some());
+        assert_eq!(
+            inner.known_pairings.lock().await.get(&code_b),
+            Some(&shared_sid),
+            "普通新绑定 B 的本地记录必须完整保留"
+        );
+
+        // 2. 延迟孤儿跨 B -> C 交错：孤儿 A 等 B 期间插入 C；B 先结束时 A 留在持久队列不丢失；
+        // C 失败后立即补释 A；若 C（未填 expected_agent_id）成功绑定 A 则不误释。
+        let orphan_a = SessionId::new();
+        let req_orphan = RequestId::new();
+        let req_other_b = RequestId::new();
+        let req_follow_c = RequestId::new();
+        let (tx_ob, rx_ob) = oneshot::channel();
+        let (tx_fc, rx_fc) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_other_b,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("333444555").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(31),
+                sender: tx_ob,
+            },
+        );
+        inner
+            .abandoned_pair_requests
+            .lock()
+            .await
+            .insert(req_orphan, 31);
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_orphan,
+                connection: Some(test_connection(orphan_a, ConnectionState::Online)),
+                connection_resume_token: Some("orphan-a-tok".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(outgoing.try_recv().is_err());
+        // 在 B 完成前插入新的在途请求 C。
+        inner.pair_pending.lock().await.insert(
+            req_follow_c,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("444555666").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(31),
+                sender: tx_fc,
+            },
+        );
+        // B 先完成（异会话）：C 仍在途，A 必须保留在 deferred_orphan_releases 不发包也不丢弃。
+        let other_b_sid = SessionId::new();
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_other_b,
+                connection: Some(test_connection(other_b_sid, ConnectionState::Online)),
+                connection_resume_token: Some("live-b-tok".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_ob.await.unwrap().connection.is_some());
+        assert!(outgoing.try_recv().is_err());
+        assert!(
+            inner
+                .deferred_orphan_releases
+                .lock()
+                .unwrap()
+                .keys()
+                .any(|(sid, _)| *sid == orphan_a),
+            "C 仍在途时延迟孤儿 A 必须持续保留"
+        );
+        // C 随后失败：在途手工配对全部清空，A 必须立刻被冲刷释放。
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_follow_c,
+                connection: None,
+                connection_resume_token: None,
+                error: Some("invalid code".to_owned()),
+                error_code: Some(PairingErrorCode::Rejected),
+            }),
+        )
+        .await;
+        assert!(rx_fc.await.unwrap().error.is_some());
+        let WireMessage::ReleaseSessionRequest(release_orphan_a) = outgoing.try_recv().unwrap()
+        else {
+            panic!("C 失败后延迟孤儿 A 必须被立即释放，不能永久占槽");
+        };
+        assert_eq!(release_orphan_a.session_id, orphan_a);
+        assert!(inner.deferred_orphan_releases.lock().unwrap().is_empty());
+
+        // 3. 空受管快照关停：首个已发在途配对在 Relay 刚兑换、回包未到时，shutdown 在总截止内等待结算并释放。
+        let inner_empty = transport_test_inner();
+        let (tx_e, mut outgoing_e) = mpsc::unbounded_channel();
+        let (tcp_tx_e, _tcp_rx_e) = mpsc::channel(8);
+        *inner_empty.transport.lock().await = Some(ActiveTransport {
+            generation: 41,
+            sender: tx_e,
+            tcp_sender: tcp_tx_e,
+        });
+        set_connected(&inner_empty.connected, true);
+        let req_first = RequestId::new();
+        let (tx_first, rx_first) = oneshot::channel();
+        inner_empty.pair_pending.lock().await.insert(
+            req_first,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("555777999").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(41),
+                sender: tx_first,
+            },
+        );
+        let client_empty = RelayClient {
+            inner: inner_empty.clone(),
+        };
+        let empty_sd =
+            tokio::spawn(async move { client_empty.shutdown(TokioDuration::from_secs(2)).await });
+        tokio::time::sleep(TokioDuration::from_millis(20)).await;
+        assert!(
+            !*inner_empty.shutdown.borrow(),
+            "存在当前传输已发在途配对时，空受管快照关停不得立刻掐断传输"
+        );
+        let sid_first = SessionId::new();
+        handle_wire_message(
+            &inner_empty,
+            WireMessage::PairResult(PairResult {
+                request_id: req_first,
+                connection: Some(test_connection(sid_first, ConnectionState::Online)),
+                connection_resume_token: Some("first-in-flight-tok".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_first.await.unwrap().connection.is_none());
+        let WireMessage::ReleaseSessionRequest(release_first_session) =
+            timeout(TokioDuration::from_secs(1), outgoing_e.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("空快照关停必须接住首个在途受管配对并发送释放");
+        };
+        assert_eq!(release_first_session.session_id, sid_first);
+        handle_wire_message(
+            &inner_empty,
+            WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: release_first_session.request_id,
+                session_id: sid_first,
+                released: true,
+                error: None,
+            }),
+        )
+        .await;
+        assert_eq!(empty_sd.await.unwrap(), 1);
+        assert!(*inner_empty.shutdown.borrow());
+
+        // 4. 关停总时限约束 + 复用同会话在途释放 + in_flight_releases 不泄漏。
+        let inner_dl = transport_test_inner();
+        let (tx_dl, mut outgoing_dl) = mpsc::unbounded_channel();
+        let (tcp_tx_dl, _tcp_rx_dl) = mpsc::channel(8);
+        *inner_dl.transport.lock().await = Some(ActiveTransport {
+            generation: 51,
+            sender: tx_dl,
+            tcp_sender: tcp_tx_dl,
+        });
+        set_connected(&inner_dl.connected, true);
+        let sid_dl = SessionId::new();
+        inner_dl
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(sid_dl, ConnectionState::Online));
+        inner_dl
+            .managed_pairings
+            .lock()
+            .await
+            .insert(sid_dl, "dl-tok".to_owned());
+        // 模拟显式释放先发起并占用同会话在途槽（超时 20s），且 Relay 暂不回包。
+        let exp_inner = inner_dl.clone();
+        let explicit_rel = tokio::spawn(async move {
+            release_session_until_deadline_with_token(
+                &exp_inner,
+                sid_dl,
+                Instant::now() + TokioDuration::from_secs(20),
+                ExpectedBinding {
+                    epoch: None,
+                    managed_token: Some("dl-tok".to_owned()),
+                    force_send: false,
+                },
+            )
+            .await
+        });
+        let WireMessage::ReleaseSessionRequest(first_rel_req) =
+            timeout(TokioDuration::from_secs(1), outgoing_dl.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("显式释放应已发送首包");
+        };
+        assert_eq!(first_rel_req.session_id, sid_dl);
+
+        // 此时以 80ms 预算触发 shutdown：必须严格在预算内返回、绝不苦等 20s 且不重复发第二包。
+        let client_dl = RelayClient {
+            inner: inner_dl.clone(),
+        };
+        let started = Instant::now();
+        let sd_released = client_dl.shutdown(TokioDuration::from_millis(80)).await;
+        assert_eq!(sd_released, 0);
+        assert!(
+            started.elapsed() < TokioDuration::from_secs(1),
+            "shutdown 必须严格受自身 deadline 约束，不得被同会话 20s 显式释放拖死"
+        );
+        assert!(
+            outgoing_dl.try_recv().is_err(),
+            "复用在途释放且已超时后，绝不得补发第二条 ReleaseSessionRequest"
+        );
+        explicit_rel.abort();
+        let _ = explicit_rel.await;
+        tokio::task::yield_now().await;
+        assert!(
+            inner_dl.in_flight_releases.lock().await.is_empty(),
+            "in_flight_releases 随释放结束/取消自动清理，不得只增不减"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn round5_final_timing_and_identity_boundaries() {
+        // 1. 新门户孤儿 B 取消回包时本地仍有旧 A 及其自动恢复：必须按凭据保留 B，待旧 A 恢复失败后立即释放 B。
+        let inner = transport_test_inner();
+        let (tx, mut outgoing) = mpsc::unbounded_channel();
+        let (tcp_tx, _tcp_rx) = mpsc::channel(8);
+        *inner.transport.lock().await = Some(ActiveTransport {
+            generation: 61,
+            sender: tx,
+            tcp_sender: tcp_tx,
+        });
+        set_connected(&inner.connected, true);
+
+        let sid_hybrid = SessionId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(sid_hybrid, ConnectionState::Reconnecting));
+        inner
+            .managed_pairings
+            .lock()
+            .await
+            .insert(sid_hybrid, "old-portal-A".to_owned());
+        inner
+            .session_binding_epochs
+            .lock()
+            .unwrap()
+            .insert(sid_hybrid, 1);
+        let req_auto_a = RequestId::new();
+        inner.automatic_pair_pending.lock().await.insert(
+            req_auto_a,
+            AutomaticPairTarget {
+                pairing_code: None,
+                session_id: sid_hybrid,
+                resume_token: Some("old-portal-A".to_owned()),
+                binding_epoch: Some(1),
+            },
+        );
+        let req_cancelled_b = RequestId::new();
+        inner
+            .abandoned_pair_requests
+            .lock()
+            .await
+            .insert(req_cancelled_b, 61);
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_cancelled_b,
+                connection: Some(test_connection(sid_hybrid, ConnectionState::Online)),
+                connection_resume_token: Some("new-portal-B".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(
+            outgoing.try_recv().is_err(),
+            "旧 A 仍在自动恢复时，暂缓释放新门户孤儿 B"
+        );
+        assert!(
+            inner
+                .deferred_orphan_releases
+                .lock()
+                .unwrap()
+                .contains_key(&(sid_hybrid, "new-portal-B".to_owned())),
+            "新门户孤儿 B 必须按精确凭据保留在延迟孤儿队列，不得被旧 A 掩盖丢弃"
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_auto_a,
+                connection: None,
+                connection_resume_token: None,
+                error: Some("old portal revoked".to_owned()),
+                error_code: Some(PairingErrorCode::AccessRevoked),
+            }),
+        )
+        .await;
+        let WireMessage::ReleaseSessionRequest(release_orphan_b) = outgoing.try_recv().unwrap()
+        else {
+            panic!("旧 A 恢复失败清理后，必须立即释放同会话孤儿 B，绝不永久占槽");
+        };
+        assert_eq!(release_orphan_b.session_id, sid_hybrid);
+        assert!(inner.deferred_orphan_releases.lock().unwrap().is_empty());
+
+        // 2. 断线未收到 ConnectionRemoved 时先以普通 NativeAi 重绑同 sid：
+        // 普通提交必须原子清掉旧 managed 并递增 epoch，随后旧 PortalAi 恢复遭 Rejected 绝不得抹除新普通绑定。
+        let sid_ordinary = SessionId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(sid_ordinary, ConnectionState::Reconnecting));
+        inner
+            .managed_pairings
+            .lock()
+            .await
+            .insert(sid_ordinary, "stale-portal-tok".to_owned());
+        inner
+            .session_binding_epochs
+            .lock()
+            .unwrap()
+            .insert(sid_ordinary, 10);
+        let req_stale_portal_auto = RequestId::new();
+        inner.automatic_pair_pending.lock().await.insert(
+            req_stale_portal_auto,
+            AutomaticPairTarget {
+                pairing_code: None,
+                session_id: sid_ordinary,
+                resume_token: Some("stale-portal-tok".to_owned()),
+                binding_epoch: Some(10),
+            },
+        );
+        let native_code = AccessCode::parse("123-789-456").unwrap();
+        let req_native_rebind = RequestId::new();
+        let (tx_nr, rx_nr) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_native_rebind,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: native_code.clone(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(61),
+                sender: tx_nr,
+            },
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_native_rebind,
+                connection: Some(test_connection(sid_ordinary, ConnectionState::Online)),
+                connection_resume_token: None,
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_nr.await.unwrap().connection.is_some());
+        assert!(
+            !inner
+                .managed_pairings
+                .lock()
+                .await
+                .contains_key(&sid_ordinary)
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_stale_portal_auto,
+                connection: None,
+                connection_resume_token: None,
+                error: Some("rejected".to_owned()),
+                error_code: Some(PairingErrorCode::Rejected),
+            }),
+        )
+        .await;
+        assert!(
+            inner
+                .core
+                .lock()
+                .await
+                .get_connection(sid_ordinary)
+                .is_some(),
+            "旧受管自动恢复遭拒绝不得抹除未收到移除通知就重绑的普通 NativeAi 连接"
+        );
+        assert_eq!(
+            inner.known_pairings.lock().await.get(&native_code),
+            Some(&sid_ordinary)
+        );
+
+        // 3. 普通 A 释放发包前若同传输已有先发在途配对 B：A 先等 B 结算并复核 epoch，B 提交后 A 作废不发包。
+        let sid_race = SessionId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(sid_race, ConnectionState::Online));
+        inner
+            .session_binding_epochs
+            .lock()
+            .unwrap()
+            .insert(sid_race, 20);
+        let expected_old = snapshot_expected_binding(&inner, sid_race).await;
+        let req_prior_b = RequestId::new();
+        let (tx_pb, rx_pb) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_prior_b,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("654-321-987").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(61),
+                sender: tx_pb,
+            },
+        );
+        let rel_inner = inner.clone();
+        let old_release_task = tokio::spawn(async move {
+            release_session_until_deadline_with_token(
+                &rel_inner,
+                sid_race,
+                Instant::now() + TokioDuration::from_secs(2),
+                expected_old,
+            )
+            .await
+        });
+        tokio::time::sleep(TokioDuration::from_millis(20)).await;
+        assert!(
+            outgoing.try_recv().is_err(),
+            "存在先发在途配对 B 时，旧 A 释放必须放锁等待 B 结算，不得抢先排在 B 之后发包"
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_prior_b,
+                connection: Some(test_connection(sid_race, ConnectionState::Online)),
+                connection_resume_token: None,
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_pb.await.unwrap().connection.is_some());
+        old_release_task.await.unwrap().unwrap();
+        assert!(
+            outgoing.try_recv().is_err(),
+            "B 提交并递增 epoch 后，旧 A 释放必须作废且 0 发包"
+        );
+        assert!(inner.core.lock().await.get_connection(sid_race).is_some());
+
+        // 4. 空快照关停卡在“读循环已移出最后一条 pending 但尚未拿到 core 提交”的屏障窗口：
+        // 关停按反序最后复查 handling_pair_results，绝不过早停 I/O，等提交入队后完整拿到真实回执。
+        let inner_bar = transport_test_inner();
+        let (tx_bar, mut outgoing_bar) = mpsc::unbounded_channel();
+        let (tcp_tx_bar, _tcp_rx_bar) = mpsc::channel(8);
+        *inner_bar.transport.lock().await = Some(ActiveTransport {
+            generation: 71,
+            sender: tx_bar,
+            tcp_sender: tcp_tx_bar,
+        });
+        set_connected(&inner_bar.connected, true);
+        let req_bar = RequestId::new();
+        let (tx_rbar, rx_rbar) = oneshot::channel();
+        inner_bar.pair_pending.lock().await.insert(
+            req_bar,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("888-777-666").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(71),
+                sender: tx_rbar,
+            },
+        );
+        let sid_bar = SessionId::new();
+        let core_barrier = inner_bar.core.lock().await;
+        let reader_inner = inner_bar.clone();
+        let reader_task = tokio::spawn(async move {
+            handle_wire_message(
+                &reader_inner,
+                WireMessage::PairResult(PairResult {
+                    request_id: req_bar,
+                    connection: Some(test_connection(sid_bar, ConnectionState::Online)),
+                    connection_resume_token: Some("barrier-tok".to_owned()),
+                    error: None,
+                    error_code: None,
+                }),
+            )
+            .await;
+        });
+        for _ in 0..50 {
+            if inner_bar.pair_pending.lock().await.is_empty()
+                && inner_bar.handling_pair_results.load(Ordering::SeqCst) == 1
+            {
+                break;
+            }
+            tokio::time::sleep(TokioDuration::from_millis(5)).await;
+        }
+        assert!(inner_bar.pair_pending.lock().await.is_empty());
+        assert_eq!(inner_bar.handling_pair_results.load(Ordering::SeqCst), 1);
+        let client_bar = RelayClient {
+            inner: inner_bar.clone(),
+        };
+        let shutdown_bar =
+            tokio::spawn(async move { client_bar.shutdown(TokioDuration::from_secs(2)).await });
+        tokio::time::sleep(TokioDuration::from_millis(25)).await;
+        assert!(
+            !*inner_bar.shutdown.borrow(),
+            "读循环已移出 pending 尚未提交时，空快照关停绝不得过早掐断传输"
+        );
+        drop(core_barrier);
+        reader_task.await.unwrap();
+        let _ = rx_rbar.await;
+        let WireMessage::ReleaseSessionRequest(release_bar) =
+            timeout(TokioDuration::from_secs(1), outgoing_bar.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("放开屏障后关停必须接住迟到受管结果并发送释放");
+        };
+        assert_eq!(release_bar.session_id, sid_bar);
+        handle_wire_message(
+            &inner_bar,
+            WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: release_bar.request_id,
+                session_id: sid_bar,
+                released: true,
+                error: None,
+            }),
+        )
+        .await;
+        assert_eq!(shutdown_bar.await.unwrap(), 1);
+        assert!(*inner_bar.shutdown.borrow());
+
+        // 5. 不同绑定不得复用无发包的 SkippedStale：旧 A 释放作废后，同 sid 的新 B 关停必须亲自发包拿回执。
+        let inner_dup = transport_test_inner();
+        let (tx_dup, mut outgoing_dup) = mpsc::unbounded_channel();
+        let (tcp_tx_dup, _tcp_rx_dup) = mpsc::channel(8);
+        *inner_dup.transport.lock().await = Some(ActiveTransport {
+            generation: 81,
+            sender: tx_dup,
+            tcp_sender: tcp_tx_dup,
+        });
+        set_connected(&inner_dup.connected, true);
+        let sid_dup = SessionId::new();
+        inner_dup
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(sid_dup, ConnectionState::Online));
+        inner_dup
+            .managed_pairings
+            .lock()
+            .await
+            .insert(sid_dup, "new-B-tok".to_owned());
+        inner_dup
+            .session_binding_epochs
+            .lock()
+            .unwrap()
+            .insert(sid_dup, 2);
+        let gate_hold = inner_dup.wire_pair_release_gate.lock().await;
+        let stale_inner = inner_dup.clone();
+        let stale_a = tokio::spawn(async move {
+            release_session_until_deadline_with_token(
+                &stale_inner,
+                sid_dup,
+                Instant::now() + TokioDuration::from_secs(2),
+                ExpectedBinding {
+                    epoch: Some(1),
+                    managed_token: Some("old-A-tok".to_owned()),
+                    force_send: false,
+                },
+            )
+            .await
+        });
+        for _ in 0..50 {
+            if inner_dup
+                .in_flight_releases
+                .lock()
+                .await
+                .contains_key(&sid_dup)
+            {
+                break;
+            }
+            tokio::time::sleep(TokioDuration::from_millis(5)).await;
+        }
+        assert!(
+            inner_dup
+                .in_flight_releases
+                .lock()
+                .await
+                .contains_key(&sid_dup)
+        );
+        let new_b_inner = inner_dup.clone();
+        let new_b_shutdown = tokio::spawn(async move {
+            release_session_until_deadline_with_token(
+                &new_b_inner,
+                sid_dup,
+                Instant::now() + TokioDuration::from_secs(2),
+                ExpectedBinding {
+                    epoch: Some(2),
+                    managed_token: Some("new-B-tok".to_owned()),
+                    force_send: true,
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(TokioDuration::from_millis(15)).await;
+        drop(gate_hold);
+        stale_a.await.unwrap().unwrap();
+        let WireMessage::ReleaseSessionRequest(release_new_b) =
+            timeout(TokioDuration::from_secs(1), outgoing_dup.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!(
+                "旧 A 作废跳过后，新 B 释放绝不得复用无发包结果，必须亲自发送 ReleaseSessionRequest"
+            );
+        };
+        assert_eq!(release_new_b.session_id, sid_dup);
+        handle_wire_message(
+            &inner_dup,
+            WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: release_new_b.request_id,
+                session_id: sid_dup,
+                released: true,
+                error: None,
+            }),
+        )
+        .await;
+        new_b_shutdown.await.unwrap().unwrap();
+        assert!(inner_dup.in_flight_releases.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn round6_final_zero_finding_boundaries() {
+        // 1. 旧恢复 AgentOffline 重试间隔（无 auto_pending）遇到被取消的新门户孤儿 B：
+        // 必须按 shadowed_epoch 保留 B，待旧 A 再次重试遭 AccessRevoked 清理后立即释放 B。
+        let inner = transport_test_inner();
+        let (tx, mut outgoing) = mpsc::unbounded_channel();
+        let (tcp_tx, _tcp_rx) = mpsc::channel(8);
+        *inner.transport.lock().await = Some(ActiveTransport {
+            generation: 91,
+            sender: tx,
+            tcp_sender: tcp_tx,
+        });
+        set_connected(&inner.connected, true);
+
+        let sid_gap = SessionId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(sid_gap, ConnectionState::Reconnecting));
+        inner
+            .managed_pairings
+            .lock()
+            .await
+            .insert(sid_gap, "old-A-gap".to_owned());
+        inner
+            .session_binding_epochs
+            .lock()
+            .unwrap()
+            .insert(sid_gap, 5);
+        // 先让旧 A 恢复返回 AgentOffline：auto_pending 随即为空，core/managed 仍保留 A。
+        let req_a_retry1 = RequestId::new();
+        inner.automatic_pair_pending.lock().await.insert(
+            req_a_retry1,
+            AutomaticPairTarget {
+                pairing_code: None,
+                session_id: sid_gap,
+                resume_token: Some("old-A-gap".to_owned()),
+                binding_epoch: Some(5),
+            },
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_a_retry1,
+                connection: None,
+                connection_resume_token: None,
+                error: Some("offline".to_owned()),
+                error_code: Some(PairingErrorCode::AgentOffline),
+            }),
+        )
+        .await;
+        assert!(inner.automatic_pair_pending.lock().await.is_empty());
+        // 下次重试前（此时无 auto_pending！），同 sid 新码 B 取消后回包：必须保留在 deferred_orphan_releases。
+        let req_b_gap = RequestId::new();
+        inner
+            .abandoned_pair_requests
+            .lock()
+            .await
+            .insert(req_b_gap, 91);
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_b_gap,
+                connection: Some(test_connection(sid_gap, ConnectionState::Online)),
+                connection_resume_token: Some("new-B-gap".to_owned()),
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(outgoing.try_recv().is_err());
+        assert!(
+            inner
+                .deferred_orphan_releases
+                .lock()
+                .unwrap()
+                .contains_key(&(sid_gap, "new-B-gap".to_owned())),
+            "AgentOffline 重试间隔无 auto_pending 时，被旧代次遮挡的新门户孤儿 B 必须持续保留"
+        );
+        // 即使在下次重试前因 Human/NativeAi 加入收到 ConnectionUpdated(Online)，
+        // 生产 send_recoverable_pairings 仍必须核验旧凭据并在终态清理后立即释放孤儿 B。
+        handle_wire_message(
+            &inner,
+            WireMessage::ConnectionUpdated(test_connection(sid_gap, ConnectionState::Online)),
+        )
+        .await;
+        assert_eq!(
+            inner
+                .core
+                .lock()
+                .await
+                .get_connection(sid_gap)
+                .expect("旧 A 仍在本地 core 中")
+                .state,
+            ConnectionState::Online
+        );
+        let recovery_sender = inner
+            .transport
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .sender
+            .clone();
+        assert!(send_recoverable_pairings(&inner, &recovery_sender).await);
+        let WireMessage::PairRequest(retry_a_req) = outgoing.try_recv().unwrap() else {
+            panic!(
+                "收到 ConnectionUpdated(Online) 后，存在同代遮挡孤儿时 send_recoverable_pairings 仍必须核验旧 A"
+            );
+        };
+        assert_eq!(retry_a_req.expected_session_id, Some(sid_gap));
+        assert_eq!(
+            retry_a_req.connection_resume_token.as_deref(),
+            Some("old-A-gap")
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: retry_a_req.request_id,
+                connection: None,
+                connection_resume_token: None,
+                error: Some("revoked".to_owned()),
+                error_code: Some(PairingErrorCode::AccessRevoked),
+            }),
+        )
+        .await;
+        let WireMessage::ReleaseSessionRequest(release_b_gap) = outgoing.try_recv().unwrap() else {
+            panic!("旧 A 终态失败清理后必须立即释放重试间隔期滞留的新门户孤儿 B");
+        };
+        assert_eq!(release_b_gap.session_id, sid_gap);
+        assert!(inner.deferred_orphan_releases.lock().unwrap().is_empty());
+        assert!(
+            inner
+                .release_pending
+                .lock()
+                .await
+                .contains_key(&release_b_gap.request_id),
+            "常态孤儿释放也必须先按 request_id 登记回执表"
+        );
+        assert!(
+            inner
+                .unacked_orphan_releases
+                .lock()
+                .unwrap()
+                .contains_key(&release_b_gap.request_id)
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: release_b_gap.request_id,
+                session_id: sid_gap,
+                released: true,
+                error: None,
+            }),
+        )
+        .await;
+        assert!(inner.release_pending.lock().await.is_empty());
+        assert!(inner.unacked_orphan_releases.lock().unwrap().is_empty());
+
+        // 2. 旧关闭首包 CloseConnection 防误伤：旧 A 快照后同 sid 换绑 B（或 B 在途），
+        // 首包必须等待在途 B 结算并按代次跳过，0 条 CloseConnection / ReleaseSessionRequest 发往线缆。
+        let sid_close1 = SessionId::new();
+        inner
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(sid_close1, ConnectionState::Online));
+        inner
+            .session_binding_epochs
+            .lock()
+            .unwrap()
+            .insert(sid_close1, 30);
+        let expected_old_a = snapshot_expected_binding(&inner, sid_close1).await;
+        let req_rebind_b = RequestId::new();
+        let (tx_rb, rx_rb) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_rebind_b,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("147-258-369").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(91),
+                sender: tx_rb,
+            },
+        );
+        let client_close1 = RelayClient {
+            inner: inner.clone(),
+        };
+        let start_close_task = tokio::spawn(async move {
+            client_close1
+                .start_close_connection_for_binding(
+                    sid_close1,
+                    &expected_old_a,
+                    Instant::now() + TokioDuration::from_secs(2),
+                )
+                .await
+        });
+        tokio::time::sleep(TokioDuration::from_millis(20)).await;
+        assert!(
+            outgoing.try_recv().is_err(),
+            "有先发在途配对 B 时，旧关闭首包 CloseConnection 必须等待 B 结算"
+        );
+        handle_wire_message(
+            &inner,
+            WireMessage::PairResult(PairResult {
+                request_id: req_rebind_b,
+                connection: Some(test_connection(sid_close1, ConnectionState::Online)),
+                connection_resume_token: None,
+                error: None,
+                error_code: None,
+            }),
+        )
+        .await;
+        assert!(rx_rb.await.unwrap().connection.is_some());
+        assert!(
+            start_close_task.await.unwrap().unwrap().is_none(),
+            "B 换绑成功后，旧 A 的 CloseConnection 首包必须作废返回 None"
+        );
+        assert!(
+            outgoing.try_recv().is_err(),
+            "首包作废后绝不得向 Relay/Agent 发送 CloseConnection 误关 B 的终端与串口"
+        );
+
+        // 3. 取消回包与关停交错：读循环已取 is_closing=false 并卡在 core，此时丢弃 rx 并启动 shutdown，
+        // 放开 core 后取消孤儿绝不裸发，必须移交关停任务登记 release_pending 并等真实回执后才停传输。
+        let inner_cancel_sd = transport_test_inner();
+        let (tx_csd, mut outgoing_csd) = mpsc::unbounded_channel();
+        let (tcp_tx_csd, _tcp_rx_csd) = mpsc::channel(8);
+        *inner_cancel_sd.transport.lock().await = Some(ActiveTransport {
+            generation: 101,
+            sender: tx_csd,
+            tcp_sender: tcp_tx_csd,
+        });
+        set_connected(&inner_cancel_sd.connected, true);
+        let req_csd = RequestId::new();
+        let (tx_rcsd, rx_rcsd) = oneshot::channel();
+        inner_cancel_sd.pair_pending.lock().await.insert(
+            req_csd,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("963-852-741").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() + TokioDuration::from_secs(20),
+                last_sent_generation: Some(101),
+                sender: tx_rcsd,
+            },
+        );
+        let sid_csd = SessionId::new();
+        let core_guard = inner_cancel_sd.core.lock().await;
+        let reader_csd = inner_cancel_sd.clone();
+        let reader_csd_task = tokio::spawn(async move {
+            handle_wire_message(
+                &reader_csd,
+                WireMessage::PairResult(PairResult {
+                    request_id: req_csd,
+                    connection: Some(test_connection(sid_csd, ConnectionState::Online)),
+                    connection_resume_token: Some("cancel-sd-tok".to_owned()),
+                    error: None,
+                    error_code: None,
+                }),
+            )
+            .await;
+        });
+        for _ in 0..50 {
+            if inner_cancel_sd.pair_pending.lock().await.is_empty()
+                && inner_cancel_sd.handling_pair_results.load(Ordering::SeqCst) == 1
+            {
+                break;
+            }
+            tokio::time::sleep(TokioDuration::from_millis(5)).await;
+        }
+        drop(rx_rcsd);
+        let client_csd = RelayClient {
+            inner: inner_cancel_sd.clone(),
+        };
+        let sd_csd_task =
+            tokio::spawn(async move { client_csd.shutdown(TokioDuration::from_secs(2)).await });
+        tokio::time::sleep(TokioDuration::from_millis(20)).await;
+        assert!(!*inner_cancel_sd.shutdown.borrow());
+        drop(core_guard);
+        reader_csd_task.await.unwrap();
+        let WireMessage::ReleaseSessionRequest(release_csd) =
+            timeout(TokioDuration::from_secs(1), outgoing_csd.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("取消孤儿遇并发关停必须发送受跟踪的释放请求");
+        };
+        assert_eq!(release_csd.session_id, sid_csd);
+        assert!(
+            inner_cancel_sd
+                .release_pending
+                .lock()
+                .await
+                .contains_key(&release_csd.request_id),
+            "取消孤儿在关停期必须登记 release_pending 并等待真实回执，绝不得裸发"
+        );
+        assert!(
+            !*inner_cancel_sd.shutdown.borrow(),
+            "收到真实 ReleaseSessionResult 前绝不得提前取消 writer 停传输"
+        );
+        handle_wire_message(
+            &inner_cancel_sd,
+            WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: release_csd.request_id,
+                session_id: sid_csd,
+                released: true,
+                error: None,
+            }),
+        )
+        .await;
+        assert_eq!(sd_csd_task.await.unwrap(), 1);
+        assert!(*inner_cancel_sd.shutdown.borrow());
+
+        // 4. PendingPairRequest 超期后，即使后台重放或首次发包执行也不得再把过期请求发往线缆。
+        let req_expired = RequestId::new();
+        let (tx_exp, _rx_exp) = oneshot::channel();
+        inner.pair_pending.lock().await.insert(
+            req_expired,
+            PendingPairRequest {
+                expected_agent_id: None,
+                pairing_code: AccessCode::parse("159-753-486").unwrap(),
+                excluded_sessions: BTreeSet::new(),
+                deadline: Instant::now() - TokioDuration::from_secs(1),
+                last_sent_generation: None,
+                sender: tx_exp,
+            },
+        );
+        let transport_sender = inner
+            .transport
+            .lock()
+            .await
+            .as_ref()
+            .unwrap()
+            .sender
+            .clone();
+        assert!(send_pending_pairings(&inner, &transport_sender, 91).await);
+        assert!(
+            outgoing.try_recv().is_err(),
+            "超过单项 deadline 的配对请求绝不得再发往线缆兑换"
+        );
+        inner.pair_pending.lock().await.remove(&req_expired);
+
+        // 5. 异代非强制显式释放不得透传旧 A 的取消/失败结果：取消旧 A 后新 B 必须亲自发包拿回执。
+        let inner_iso = transport_test_inner();
+        let (tx_iso, mut outgoing_iso) = mpsc::unbounded_channel();
+        let (tcp_tx_iso, _tcp_rx_iso) = mpsc::channel(8);
+        *inner_iso.transport.lock().await = Some(ActiveTransport {
+            generation: 111,
+            sender: tx_iso,
+            tcp_sender: tcp_tx_iso,
+        });
+        set_connected(&inner_iso.connected, true);
+        let sid_iso = SessionId::new();
+        inner_iso
+            .core
+            .lock()
+            .await
+            .upsert_connection(test_connection(sid_iso, ConnectionState::Online));
+        inner_iso
+            .session_binding_epochs
+            .lock()
+            .unwrap()
+            .insert(sid_iso, 2);
+        let gate_iso = inner_iso.wire_pair_release_gate.lock().await;
+        let old_a_iso = inner_iso.clone();
+        let task_old_a = tokio::spawn(async move {
+            release_session_until_deadline_with_token(
+                &old_a_iso,
+                sid_iso,
+                Instant::now() + TokioDuration::from_secs(2),
+                ExpectedBinding {
+                    epoch: Some(1),
+                    managed_token: None,
+                    force_send: false,
+                },
+            )
+            .await
+        });
+        for _ in 0..50 {
+            if inner_iso
+                .in_flight_releases
+                .lock()
+                .await
+                .contains_key(&sid_iso)
+            {
+                break;
+            }
+            tokio::time::sleep(TokioDuration::from_millis(5)).await;
+        }
+        let new_b_iso = inner_iso.clone();
+        let task_new_b = tokio::spawn(async move {
+            release_session_until_deadline_with_token(
+                &new_b_iso,
+                sid_iso,
+                Instant::now() + TokioDuration::from_secs(2),
+                ExpectedBinding {
+                    epoch: Some(2),
+                    managed_token: None,
+                    force_send: false,
+                },
+            )
+            .await
+        });
+        tokio::time::sleep(TokioDuration::from_millis(15)).await;
+        task_old_a.abort();
+        let _ = task_old_a.await;
+        drop(gate_iso);
+        let WireMessage::ReleaseSessionRequest(release_iso_b) =
+            timeout(TokioDuration::from_secs(1), outgoing_iso.recv())
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("旧 A 取消失败不得透传给异代新 B，新 B 必须自行发送 ReleaseSessionRequest");
+        };
+        assert_eq!(release_iso_b.session_id, sid_iso);
+        handle_wire_message(
+            &inner_iso,
+            WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: release_iso_b.request_id,
+                session_id: sid_iso,
+                released: true,
+                error: None,
+            }),
+        )
+        .await;
+        task_new_b.await.unwrap().unwrap();
+        assert!(inner_iso.in_flight_releases.lock().await.is_empty());
+    }
+
+    struct GatedSlowWriter<W> {
+        inner: W,
+        gate: Option<oneshot::Receiver<()>>,
+    }
+
+    impl<W: AsyncWrite + Unpin> AsyncWrite for GatedSlowWriter<W> {
+        fn poll_write(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buf: &[u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if let Some(gate) = self.gate.as_mut() {
+                match std::pin::Pin::new(gate).poll(cx) {
+                    std::task::Poll::Pending => return std::task::Poll::Pending,
+                    std::task::Poll::Ready(_) => self.gate = None,
+                }
+            }
+            std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+        }
+
+        fn poll_flush(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+        }
+
+        fn poll_shutdown(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<std::io::Result<()>> {
+            std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn round7_reverse_orphan_flush_shutdown_and_slow_writer_waits_for_receipt() {
+        // 反向锁顺序 + 真实慢 writer：已转入 abandoned 的成功回包先进入 flush 拿 gate 等 core，
+        // 此时启动 shutdown 卡在 gate 尚未置 closing；放开 core 后 flush 登记回执表并入队释放帧，
+        // 关停接手后必须等慢 writer 真实刷出并收到 Relay 回执后才停传输。
+        let inner = transport_test_inner();
+        let (controller_stream, mut relay_stream) = tokio::io::duplex(16 * 1024);
+        let (controller_read, controller_write) = tokio::io::split(controller_stream);
+        let (allow_write_tx, allow_write_rx) = oneshot::channel();
+        let slow_writer = GatedSlowWriter {
+            inner: controller_write,
+            gate: Some(allow_write_rx),
+        };
+        let (wire_tx, wire_rx) = mpsc::unbounded_channel();
+        let (tcp_tx, tcp_rx) = mpsc::channel(8);
+        *inner.transport.lock().await = Some(ActiveTransport {
+            generation: 121,
+            sender: wire_tx,
+            tcp_sender: tcp_tx,
+        });
+        set_connected(&inner.connected, true);
+        let io_inner = inner.clone();
+        let io_task = tokio::spawn(async move {
+            run_transport_io(io_inner, controller_read, slow_writer, wire_rx, tcp_rx).await
+        });
+
+        let req_rev = RequestId::new();
+        let sid_rev = SessionId::new();
+        inner
+            .abandoned_pair_requests
+            .lock()
+            .await
+            .insert(req_rev, 121);
+        let core_guard = inner.core.lock().await;
+        let reader_inner = inner.clone();
+        let flush_reader_task = tokio::spawn(async move {
+            handle_wire_message(
+                &reader_inner,
+                WireMessage::PairResult(PairResult {
+                    request_id: req_rev,
+                    connection: Some(test_connection(sid_rev, ConnectionState::Online)),
+                    connection_resume_token: Some("rev-orphan-tok".to_owned()),
+                    error: None,
+                    error_code: None,
+                }),
+            )
+            .await;
+        });
+        // 等待 flush 先拿到 wire_pair_release_gate 并停在 core 锁前。
+        for _ in 0..100 {
+            if inner
+                .deferred_orphan_releases
+                .lock()
+                .unwrap()
+                .contains_key(&(sid_rev, "rev-orphan-tok".to_owned()))
+                && inner.wire_pair_release_gate.try_lock().is_err()
+            {
+                break;
+            }
+            tokio::time::sleep(TokioDuration::from_millis(5)).await;
+        }
+        assert!(
+            inner.wire_pair_release_gate.try_lock().is_err(),
+            "flush 必须先持有 wire_pair_release_gate 再触发并发 shutdown"
+        );
+        let client = RelayClient {
+            inner: inner.clone(),
+        };
+        let shutdown_task =
+            tokio::spawn(async move { client.shutdown(TokioDuration::from_secs(2)).await });
+        tokio::time::sleep(TokioDuration::from_millis(20)).await;
+        assert!(
+            !inner.closing.load(Ordering::Acquire),
+            "shutdown 卡在 gate 期间尚未发布 closing"
+        );
+        // 放开 core：flush 清表并同步登记 release_pending + unacked_orphan_releases 后入队释放帧。
+        drop(core_guard);
+        flush_reader_task.await.unwrap();
+        // 慢 writer 仍然阻塞，shutdown 接手未确认孤儿后绝不得提前取消 writer 停传输。
+        tokio::time::sleep(TokioDuration::from_millis(40)).await;
+        assert!(
+            !*inner.shutdown.borrow(),
+            "慢 writer 尚未刷出并收到回执前，shutdown 绝不得提前停止传输"
+        );
+        assert!(!io_task.is_finished());
+        assert_eq!(inner.release_pending.lock().await.len(), 1);
+        // 放行慢 writer，在真实对端读取线缆上的 ReleaseSessionRequest。
+        let _ = allow_write_tx.send(());
+        let WireMessage::ReleaseSessionRequest(wire_rel) =
+            timeout(TokioDuration::from_secs(1), read_frame(&mut relay_stream))
+                .await
+                .unwrap()
+                .unwrap()
+        else {
+            panic!("慢 writer 放行后必须真实写出已登记的孤儿 ReleaseSessionRequest");
+        };
+        assert_eq!(wire_rel.session_id, sid_rev);
+        assert!(!*inner.shutdown.borrow());
+        // 对端回写 ReleaseSessionResult：关停收到真实回执后计入释放数并正常停传输。
+        write_frame(
+            &mut relay_stream,
+            &WireMessage::ReleaseSessionResult(ReleaseSessionResult {
+                request_id: wire_rel.request_id,
+                session_id: sid_rev,
+                released: true,
+                error: None,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(shutdown_task.await.unwrap(), 1);
+        assert!(*inner.shutdown.borrow());
+        assert!(io_task.await.unwrap().is_ok());
+        assert!(inner.release_pending.lock().await.is_empty());
+        assert!(inner.unacked_orphan_releases.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn round7_public_pair_returns_timeout_promptly_while_abandoned_lock_contended() {
+        // 公开 pair() 接口在 abandoned_pair_requests 锁被持续占用跨过 20 秒截止时，
+        // 必须立刻返回 Timeout 并将清理交由 PairPendingGuard 异步完成，不得尾部无界阻塞。
+        let inner = transport_test_inner();
+        let (wire_tx, mut outgoing) = mpsc::unbounded_channel();
+        let (tcp_tx, _tcp_rx) = mpsc::channel(8);
+        *inner.transport.lock().await = Some(ActiveTransport {
+            generation: 131,
+            sender: wire_tx,
+            tcp_sender: tcp_tx,
+        });
+        set_connected(&inner.connected, true);
+        let abandoned_guard = inner.abandoned_pair_requests.lock().await;
+        let client = RelayClient {
+            inner: inner.clone(),
+        };
+        let pair_task =
+            tokio::spawn(
+                async move { client.pair(AccessCode::parse("246-813-579").unwrap()).await },
+            );
+        tokio::task::yield_now().await;
+        tokio::time::advance(TokioDuration::from_secs(19)).await;
+        tokio::task::yield_now().await;
+        assert!(!pair_task.is_finished());
+        tokio::time::advance(TokioDuration::from_secs(2)).await;
+        for _ in 0..10 {
+            if pair_task.is_finished() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            pair_task.is_finished(),
+            "跨越 20 秒截止后即使 abandoned_pair_requests 锁仍被占用，pair() 也必须立即返回 Timeout"
+        );
+        assert!(matches!(
+            pair_task.await.unwrap(),
+            Err(ApplicationError::Timeout)
+        ));
+        assert!(
+            outgoing.try_recv().is_err(),
+            "超时前未能发包的过期配对请求绝不得发往线缆"
+        );
+        // 放开锁后，PairPendingGuard::drop 派生的异步清理应立即移除 pair_pending 条目。
+        drop(abandoned_guard);
+        for _ in 0..20 {
+            if inner.pair_pending.lock().await.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert!(inner.pair_pending.lock().await.is_empty());
     }
 }
 

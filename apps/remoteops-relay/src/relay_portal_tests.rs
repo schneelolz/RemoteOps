@@ -2479,4 +2479,2263 @@ mod managed_portal_tests {
         relay.cleanup_expired().await;
         assert!(!relay.state.lock().await.agents.contains_key(&id));
     }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn disconnected_managed_controller_recovers_within_grace_and_reclaims_after_grace() {
+        let mut fixture = ManagedFixture::new().await;
+        fixture.relay = fixture
+            .relay
+            .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        let issued = fixture.issue().await;
+        let first_session = issued.invitation.target.session_id;
+        let (controller, gen1, _rx1) = register_controller(&fixture.relay, ControllerKind::Ai).await;
+        let first_req = first_pair(&issued.code);
+        let first_req_id = first_req.request_id;
+        let paired = fixture
+            .relay
+            .pair_controller(controller, gen1, first_req)
+            .await;
+        assert!(paired.error.is_none());
+        let resume_token = paired.connection_resume_token.clone().unwrap();
+
+        // 1. 控制端失联但未满 90 秒宽限：状态仍 active，拒绝重发码，允许凭原 resume_token 恢复。
+        fixture
+            .relay
+            .remove_controller_before(controller, gen1, None)
+            .await;
+        time::advance(time::Duration::from_secs(89)).await;
+        fixture.relay.cleanup_expired().await;
+        assert!(
+            fixture
+                .relay
+                .portal_status(&fixture.token, &fixture.asset_id)
+                .await
+                .unwrap()["connection"]
+                .is_object()
+        );
+        assert!(matches!(
+            fixture
+                .relay
+                .portal_issue(&fixture.token, &fixture.asset_id, issue_request())
+                .await,
+            Err(PortalError::Conflict)
+        ));
+
+        let (tx2, _rx2) = test_channel();
+        let gen2 = fixture
+            .relay
+            .register_controller(
+                controller,
+                test_owner_id(),
+                ControllerKind::Ai,
+                None,
+                None,
+                tx2,
+            )
+            .await
+            .unwrap();
+        let resumed = fixture
+            .relay
+            .pair_controller(controller, gen2, resume_pair(first_session, &resume_token))
+            .await;
+        assert!(resumed.error.is_none());
+        assert!(fixture.relay.state.lock().await.portal_disconnects.is_empty());
+
+        // 2. 再次失联并超过 90 秒：自动回收、轮换 ManagedOnDemand session_id、记录审计、拒绝旧凭据与幂等重放。
+        fixture
+            .relay
+            .remove_controller_before(controller, gen2, None)
+            .await;
+        time::advance(time::Duration::from_secs(90)).await;
+        fixture.relay.cleanup_expired().await;
+
+        let status = fixture
+            .relay
+            .portal_status(&fixture.token, &fixture.asset_id)
+            .await
+            .unwrap();
+        assert!(status["connection"].is_null());
+        assert_eq!(status["invitation"]["state"], "revoked");
+        assert_ne!(
+            fixture.relay.state.lock().await.agents[&fixture.hello.agent_instance_id].session_id,
+            first_session
+        );
+        assert!(
+            fixture
+                .relay
+                .state
+                .lock()
+                .await
+                .audit_log
+                .iter()
+                .any(|entry| entry.action == "portal_connection_reclaimed")
+        );
+
+        let (tx3, _rx3) = test_channel();
+        let gen3 = fixture
+            .relay
+            .register_controller(
+                controller,
+                test_owner_id(),
+                ControllerKind::Ai,
+                None,
+                None,
+                tx3,
+            )
+            .await
+            .unwrap();
+        assert!(
+            fixture
+                .relay
+                .pair_controller(controller, gen3, resume_pair(first_session, &resume_token))
+                .await
+                .error
+                .is_some()
+        );
+        assert!(
+            fixture
+                .relay
+                .pair_controller(
+                    controller,
+                    gen3,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: first_req_id,
+                        pairing_code: Some(AccessCode::parse(&issued.code).unwrap()),
+                        permission_mode: PermissionMode::ControllerApproved,
+                    },
+                )
+                .await
+                .error
+                .is_some()
+        );
+        // OpsCenter 无需 replace_active 即可直接签发新码。
+        let reissued = fixture.issue().await;
+        assert_ne!(reissued.invitation.target.session_id, first_session);
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn batch_reclaim_closes_six_disconnected_targets_and_lazy_reclaim_is_target_scoped() {
+        let mut relay = relay(Duration::minutes(10))
+            .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        relay.portal_store = Some(Arc::new(PortalStore::in_memory(test_owner_id()).unwrap()));
+        let asset_names: Vec<String> = (1..=6).map(|idx| format!("zombie-host-{idx}")).collect();
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-six-hosts".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: asset_names.clone(),
+            })
+            .await
+            .unwrap();
+
+        let mut paired_controllers = Vec::new();
+        for name in &asset_names {
+            let asset = relay
+                .portal_create_asset(CreateAssetRequest {
+                    asset_id: name.clone(),
+                    principal_id: principal.principal.principal_id,
+                })
+                .await
+                .unwrap();
+            let mut agent_hello = hello(AgentInstanceId::new(), None);
+            agent_hello.pairing_mode = PairingMode::ManagedOnDemand;
+            agent_hello.target_context = Some(remoteops_domain::TargetContext {
+                product_id: "portal-six-test".into(),
+                name: name.clone(),
+                run_mode: remoteops_domain::AgentRunMode::WindowsService,
+                ..Default::default()
+            });
+            agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+                target_id: asset.asset.target_id,
+                token: asset.enrollment_token,
+            });
+            let (tx, _rx) = test_channel();
+            let reg = relay.register_agent(agent_hello.clone(), tx).await.unwrap();
+            assert!(relay.commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await);
+            assert!(relay.finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await.is_some());
+
+            let issued = relay
+                .portal_issue(&principal.token, name, issue_request())
+                .await
+                .unwrap();
+            let (ctl, ctl_gen, _ctl_rx) = register_controller(&relay, ControllerKind::Ai).await;
+            let paired = relay
+                .pair_controller(ctl, ctl_gen, first_pair(&issued.code))
+                .await;
+            assert!(paired.error.is_none());
+            paired_controllers.push((ctl, ctl_gen));
+        }
+
+        // 六台控制端同时断线并超过 90 秒宽限（先不调用 cleanup_expired）。
+        for (ctl, ctl_gen) in paired_controllers {
+            relay.remove_controller_before(ctl, ctl_gen, None).await;
+        }
+        time::advance(time::Duration::from_secs(90)).await;
+
+        // 1. status 单目标懒收敛仅回收 zombie-host-1，不越权触碰其余 5 台。
+        assert!(
+            relay
+                .portal_status(&principal.token, "zombie-host-1")
+                .await
+                .unwrap()["connection"]
+                .is_null()
+        );
+        assert_eq!(
+            relay
+                .portal_store
+                .as_ref()
+                .unwrap()
+                .active_connections()
+                .unwrap()
+                .len(),
+            5
+        );
+
+        // 2. issue 单目标懒收敛直接回收 zombie-host-2 并签发新码。
+        assert!(
+            relay
+                .portal_issue(&principal.token, "zombie-host-2", issue_request())
+                .await
+                .is_ok()
+        );
+        assert_eq!(
+            relay
+                .portal_store
+                .as_ref()
+                .unwrap()
+                .active_connections()
+                .unwrap()
+                .len(),
+            4
+        );
+
+        // 3. 后台 cleanup_expired 单事务批量回收剩余 4 台。
+        relay.cleanup_expired().await;
+        assert!(
+            relay
+                .portal_store
+                .as_ref()
+                .unwrap()
+                .active_connections()
+                .unwrap()
+                .is_empty()
+        );
+        for name in &asset_names {
+            if name != "zombie-host-2" {
+                assert!(
+                    relay
+                        .portal_issue(&principal.token, name, issue_request())
+                        .await
+                        .is_ok()
+                );
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agent_temporary_offline_pauses_grace_until_agent_returns_or_lease_expires() {
+        let mut fixture = ManagedFixture::new().await;
+        fixture.relay = fixture
+            .relay
+            .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        let issued = fixture.issue().await;
+        let session = issued.invitation.target.session_id;
+        let (controller, gen1, _rx1) = register_controller(&fixture.relay, ControllerKind::Ai).await;
+        let paired = fixture
+            .relay
+            .pair_controller(controller, gen1, first_pair(&issued.code))
+            .await;
+        assert!(paired.error.is_none());
+        let resume_token = paired.connection_resume_token.unwrap();
+
+        // 控制端和 Agent 同时掉线，但 Agent 租约仍有效。
+        fixture
+            .relay
+            .remove_controller_before(controller, gen1, None)
+            .await;
+        fixture
+            .relay
+            .mark_agent_disconnected(
+                fixture.hello.agent_instance_id,
+                fixture.registration.connection_generation,
+            )
+            .await;
+
+        // 推进超过 90 秒并多次对账：因 Agent 暂时离线且租约有效，不得误回收。
+        for _ in 0..3 {
+            time::advance(time::Duration::from_secs(40)).await;
+            fixture.relay.cleanup_expired().await;
+        }
+        assert!(
+            fixture
+                .relay
+                .portal_status(&fixture.token, &fixture.asset_id)
+                .await
+                .unwrap()["connection"]
+                .is_object()
+        );
+
+        // Agent 同 boot 恢复在线，存活 MCP 仍可凭原 resume_token 恢复。
+        fixture.reconnect_agent(false).await;
+        let (tx2, _rx2) = test_channel();
+        let gen2 = fixture
+            .relay
+            .register_controller(
+                controller,
+                test_owner_id(),
+                ControllerKind::Ai,
+                None,
+                None,
+                tx2,
+            )
+            .await
+            .unwrap();
+        let resumed = fixture
+            .relay
+            .pair_controller(controller, gen2, resume_pair(session, &resume_token))
+            .await;
+        assert!(resumed.error.is_none());
+
+        // 再次同时离线并令 Agent 租约彻底过期：宽限到期后必须完成回收并轮换 session_id。
+        fixture
+            .relay
+            .remove_controller_before(controller, gen2, None)
+            .await;
+        fixture
+            .relay
+            .mark_agent_disconnected(
+                fixture.hello.agent_instance_id,
+                fixture.registration.connection_generation,
+            )
+            .await;
+        {
+            let mut state = fixture.relay.state.lock().await;
+            let agent = state
+                .agents
+                .get_mut(&fixture.hello.agent_instance_id)
+                .unwrap();
+            agent.lease.expires_at = Utc::now() - Duration::minutes(1);
+        }
+        fixture.relay.cleanup_expired().await;
+        time::advance(time::Duration::from_secs(90)).await;
+        fixture.relay.cleanup_expired().await;
+        assert!(
+            fixture
+                .relay
+                .portal_status(&fixture.token, &fixture.asset_id)
+                .await
+                .unwrap()["connection"]
+                .is_null()
+        );
+        assert_ne!(
+            fixture.relay.state.lock().await.agents[&fixture.hello.agent_instance_id].session_id,
+            session,
+            "租约过期回收后 ManagedOnDemand session_id 必须已轮换"
+        );
+        assert!(
+            fixture
+                .relay
+                .portal_store
+                .as_ref()
+                .unwrap()
+                .connection_for_token(&resume_token)
+                .is_err()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn relay_restart_gives_full_grace_from_first_tick_and_reclaims_dead_mcp() {
+        let state_file = TestStateFile::new("portal-restart-grace");
+        let relay1 = Relay::new_with_state_path(
+            Duration::minutes(10),
+            15,
+            test_owner_id(),
+            HUMAN_TOKEN.into(),
+            AI_TOKEN.into(),
+            &state_file.path,
+        )
+        .unwrap()
+        .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        let principal = relay1
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-restart".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["restart-host".into()],
+            })
+            .await
+            .unwrap();
+        let asset = relay1
+            .portal_create_asset(CreateAssetRequest {
+                asset_id: "restart-host".into(),
+                principal_id: principal.principal.principal_id,
+            })
+            .await
+            .unwrap();
+        let mut agent_hello = hello(AgentInstanceId::new(), None);
+        agent_hello.pairing_mode = PairingMode::ManagedOnDemand;
+        agent_hello.target_context = Some(remoteops_domain::TargetContext {
+            product_id: "portal-restart".into(),
+            name: "重启测试主机".into(),
+            run_mode: remoteops_domain::AgentRunMode::WindowsService,
+            ..Default::default()
+        });
+        agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+            target_id: asset.asset.target_id,
+            token: asset.enrollment_token,
+        });
+        let (tx, _rx) = test_channel();
+        let reg1 = relay1.register_agent(agent_hello.clone(), tx).await.unwrap();
+        assert!(relay1.commit_agent_resume(agent_hello.agent_instance_id, reg1.connection_generation).await);
+        assert!(relay1.finalize_agent_resume(agent_hello.agent_instance_id, reg1.connection_generation).await.is_some());
+
+        let issued = relay1
+            .portal_issue(&principal.token, "restart-host", issue_request())
+            .await
+            .unwrap();
+        let session = issued.invitation.target.session_id;
+        let (ctl, gen1, _ctl_rx) = register_controller(&relay1, ControllerKind::Ai).await;
+        let paired = relay1
+            .pair_controller(ctl, gen1, first_pair(&issued.code))
+            .await;
+        assert!(paired.error.is_none());
+        let resume_token = paired.connection_resume_token.unwrap();
+        drop(relay1);
+
+        // 模拟 Relay 停机 10 分钟后重启：停机时长绝不计入重启后的 90 秒宽限期。
+        time::advance(time::Duration::from_mins(10)).await;
+        let relay2 = Relay::new_with_state_path(
+            Duration::minutes(10),
+            15,
+            test_owner_id(),
+            HUMAN_TOKEN.into(),
+            AI_TOKEN.into(),
+            &state_file.path,
+        )
+        .unwrap()
+        .with_portal_disconnect_grace(time::Duration::from_secs(90));
+
+        // Agent 先同 boot 恢复在线。
+        agent_hello.resume_token = Some(reg1.welcome.resume_token.clone());
+        let (tx2, _rx2) = test_channel();
+        let reg2 = relay2.register_agent(agent_hello.clone(), tx2).await.unwrap();
+        assert!(relay2.commit_agent_resume(agent_hello.agent_instance_id, reg2.connection_generation).await);
+        assert!(relay2.finalize_agent_resume(agent_hello.agent_instance_id, reg2.connection_generation).await.is_some());
+
+        // 首次 cleanup_expired 仅打上重启后的单调起点，不得立即关闭。
+        relay2.cleanup_expired().await;
+        assert!(
+            relay2
+                .portal_status(&principal.token, "restart-host")
+                .await
+                .unwrap()["connection"]
+                .is_object()
+        );
+        // 宽限期内（30 秒后）存活 MCP 仍可顺利恢复。
+        time::advance(time::Duration::from_secs(30)).await;
+        relay2.cleanup_expired().await;
+        let (ctl_tx2, _ctl_rx2) = test_channel();
+        let gen2 = relay2
+            .register_controller(
+                ctl,
+                test_owner_id(),
+                ControllerKind::Ai,
+                None,
+                None,
+                ctl_tx2,
+            )
+            .await
+            .unwrap();
+        assert!(
+            relay2
+                .pair_controller(ctl, gen2, resume_pair(session, &resume_token))
+                .await
+                .error
+                .is_none()
+        );
+
+        // 再次重启但 MCP 不再重连：首次对账打点后满 90 秒自动回收。
+        drop(relay2);
+        let relay3 = Relay::new_with_state_path(
+            Duration::minutes(10),
+            15,
+            test_owner_id(),
+            HUMAN_TOKEN.into(),
+            AI_TOKEN.into(),
+            &state_file.path,
+        )
+        .unwrap()
+        .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        agent_hello.resume_token = Some(reg2.welcome.resume_token.clone());
+        let (tx3, _rx3) = test_channel();
+        let reg3 = relay3.register_agent(agent_hello.clone(), tx3).await.unwrap();
+        assert!(relay3.commit_agent_resume(agent_hello.agent_instance_id, reg3.connection_generation).await);
+        assert!(relay3.finalize_agent_resume(agent_hello.agent_instance_id, reg3.connection_generation).await.is_some());
+
+        relay3.cleanup_expired().await;
+        time::advance(time::Duration::from_secs(90)).await;
+        relay3.cleanup_expired().await;
+        assert!(
+            relay3
+                .portal_status(&principal.token, "restart-host")
+                .await
+                .unwrap()["connection"]
+                .is_null()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn hybrid_reclaim_and_stale_close_preserve_native_ai_and_human_channels() {
+        let mut relay = relay(Duration::minutes(10))
+            .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        relay.portal_store = Some(Arc::new(PortalStore::in_memory(test_owner_id()).unwrap()));
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-hybrid-reclaim".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["hybrid-reclaim-1".into()],
+            })
+            .await
+            .unwrap();
+        let asset = relay
+            .portal_create_asset(CreateAssetRequest {
+                asset_id: "hybrid-reclaim-1".into(),
+                principal_id: principal.principal.principal_id,
+            })
+            .await
+            .unwrap();
+        let mut agent_hello = hello(AgentInstanceId::new(), None);
+        agent_hello.pairing_mode = PairingMode::HybridManaged;
+        agent_hello.target_context = Some(remoteops_domain::TargetContext {
+            product_id: "remoteops-hybrid".into(),
+            name: "三通道回收测试主机".into(),
+            run_mode: remoteops_domain::AgentRunMode::Interactive,
+            ..Default::default()
+        });
+        agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+            target_id: asset.asset.target_id,
+            token: asset.enrollment_token,
+        });
+        let (agent_tx, _agent_rx) = test_channel();
+        let reg = relay.register_agent(agent_hello.clone(), agent_tx).await.unwrap();
+        assert!(relay.commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await);
+        assert!(relay.finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await.is_some());
+        let session = relay.state.lock().await.agents[&agent_hello.agent_instance_id].session_id;
+        let native_code = reg.welcome.pairing_code.clone().unwrap();
+
+        // 建立通道 1（原生 AI + FullAccess）与通道 3（人工桌面）。
+        let (native_ai, native_gen, _native_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(
+                    native_ai,
+                    native_gen,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: RequestId::new(),
+                        pairing_code: Some(native_code.clone()),
+                        permission_mode: PermissionMode::ControllerApproved,
+                    },
+                )
+                .await
+                .error
+                .is_none()
+        );
+        let native_initial = control::refresh_control_state_for_slot(
+            &mut *relay.state.lock().await,
+            session,
+            BindingSlot::NativeAi,
+        )
+        .unwrap();
+        let (ctl_tx, mut ctl_rx) = test_channel();
+        relay
+            .handle_controller_control_state(
+                native_ai,
+                native_gen,
+                ControlStateRequest {
+                    request_id: RequestId::new(),
+                    session_id: session,
+                    expected: Some(native_initial),
+                    mode: Some(ControllerControlMode::FullAccess),
+                    source: Some(ControlSource::Mcp),
+                },
+                &ctl_tx,
+            )
+            .await;
+        assert!(matches!(
+            ctl_rx.try_recv().unwrap(),
+            WireMessage::ControlStateResult(r) if r.error.is_none()
+        ));
+
+        let (human, human_gen, _human_rx) =
+            register_controller(&relay, ControllerKind::Human).await;
+        assert!(
+            relay
+                .pair_controller(
+                    human,
+                    human_gen,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: RequestId::new(),
+                        pairing_code: Some(native_code),
+                        permission_mode: PermissionMode::ReadOnly,
+                    },
+                )
+                .await
+                .error
+                .is_none()
+        );
+
+        // 建立通道 2（门户 AI）后失联并超过宽限期。
+        let issued1 = relay
+            .portal_issue(&principal.token, "hybrid-reclaim-1", issue_request())
+            .await
+            .unwrap();
+        let (portal_ai, portal_gen, _portal_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(portal_ai, portal_gen, first_pair(&issued1.code))
+                .await
+                .error
+                .is_none()
+        );
+        let old_conn_id: Uuid = relay
+            .portal_status(&principal.token, "hybrid-reclaim-1")
+            .await
+            .unwrap()["connection"]["connection_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        relay.remove_controller_before(portal_ai, portal_gen, None).await;
+        // 模拟 90 秒期间通道 1（原生 AI）、通道 3（人工桌面）与 Agent 持续心跳保活，仅通道 2 失联。
+        for _ in 0..3 {
+            time::advance(time::Duration::from_secs(30)).await;
+            relay.touch_controller(native_ai, native_gen).await;
+            relay.touch_controller(human, human_gen).await;
+            relay
+                .state
+                .lock()
+                .await
+                .agents
+                .get_mut(&agent_hello.agent_instance_id)
+                .unwrap()
+                .last_seen = Utc::now();
+            relay.cleanup_expired().await;
+        }
+
+        // 通道 2 回收后，通道 1 与通道 3 均保持在线且 session_id 不轮换。
+        assert!(
+            relay
+                .portal_status(&principal.token, "hybrid-reclaim-1")
+                .await
+                .unwrap()["connection"]
+                .is_null()
+        );
+        {
+            let state = relay.state.lock().await;
+            assert_eq!(state.agents[&agent_hello.agent_instance_id].session_id, session);
+            let bindings = &state.session_bindings[&session];
+            assert!(bindings.portal_ai.is_none());
+            assert!(bindings.ai.is_some());
+            assert!(bindings.human.is_some());
+            assert_eq!(
+                bindings.ai.as_ref().unwrap().control_state.as_ref().unwrap().mode,
+                ControllerControlMode::FullAccess
+            );
+        }
+
+        // 在同一 session 上重新接入新的通道 2 连接 Z；用旧 old_conn_id 幂等关闭绝不得误杀 Z（F3 防护）。
+        let issued2 = relay
+            .portal_issue(&principal.token, "hybrid-reclaim-1", issue_request())
+            .await
+            .unwrap();
+        let (portal_z, portal_z_gen, _portal_z_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(portal_z, portal_z_gen, first_pair(&issued2.code))
+                .await
+                .error
+                .is_none()
+        );
+        let z_conn_id: Uuid = relay
+            .portal_status(&principal.token, "hybrid-reclaim-1")
+            .await
+            .unwrap()["connection"]["connection_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert_ne!(z_conn_id, old_conn_id);
+
+        let stale_closed = relay
+            .portal_close(&principal.token, old_conn_id, None)
+            .await
+            .unwrap();
+        assert_eq!(stale_closed.state, "closed");
+        {
+            let state = relay.state.lock().await;
+            let bindings = &state.session_bindings[&session];
+            assert_eq!(bindings.managed_connection_id, Some(z_conn_id));
+            assert_eq!(
+                bindings.portal_ai.as_ref().map(|b| b.controller_id),
+                Some(portal_z)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn unrebound_ai_controller_release_closes_only_its_own_portal_connection() {
+        let fixture = ManagedFixture::new().await;
+        let issued = fixture.issue().await;
+        let session = issued.invitation.target.session_id;
+        let (owner_ctl, gen1, _rx1) = register_controller(&fixture.relay, ControllerKind::Ai).await;
+        let paired = fixture
+            .relay
+            .pair_controller(owner_ctl, gen1, first_pair(&issued.code))
+            .await;
+        assert!(paired.error.is_none());
+
+        // 控制端 A 断线（门户连接仍 active 但未绑定 slot）。
+        fixture
+            .relay
+            .remove_controller_before(owner_ctl, gen1, None)
+            .await;
+
+        // 冒充的另一控制端 B 发起 ReleaseSessionRequest 不得关闭 A 的门户连接，且返回 released=false。
+        let (other_ctl, other_gen, _other_rx) =
+            register_controller(&fixture.relay, ControllerKind::Ai).await;
+        let forged = fixture
+            .relay
+            .release_controller_session(
+                other_ctl,
+                other_gen,
+                ReleaseSessionRequest {
+                    request_id: RequestId::new(),
+                    session_id: session,
+                },
+            )
+            .await;
+        assert!(!forged.released);
+        assert!(
+            fixture
+                .relay
+                .portal_status(&fixture.token, &fixture.asset_id)
+                .await
+                .unwrap()["connection"]
+                .is_object()
+        );
+
+        // 原控制端 A 换代重连后尚未恢复绑定就主动退出释放，应准确按归属关闭门户连接并返回 released=true。
+        let (tx2, _rx2) = test_channel();
+        let gen2 = fixture
+            .relay
+            .register_controller(
+                owner_ctl,
+                test_owner_id(),
+                ControllerKind::Ai,
+                None,
+                None,
+                tx2,
+            )
+            .await
+            .unwrap();
+        let released = fixture
+            .relay
+            .release_controller_session(
+                owner_ctl,
+                gen2,
+                ReleaseSessionRequest {
+                    request_id: RequestId::new(),
+                    session_id: session,
+                },
+            )
+            .await;
+        assert!(released.released);
+        assert!(released.error.is_none());
+        assert!(
+            fixture
+                .relay
+                .portal_status(&fixture.token, &fixture.asset_id)
+                .await
+                .unwrap()["connection"]
+                .is_null()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_portal_sqlite_error_backs_off_and_recovers() {
+        let files = TestStateFile::new("portal-reconcile-backoff");
+        std::fs::create_dir_all(&files.root).unwrap();
+        let portal_db = files.root.join("portal.sqlite");
+        let portal_store = Arc::new(PortalStore::open(&portal_db, test_owner_id()).unwrap());
+        let mut relay = relay(Duration::minutes(10))
+            .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        relay.portal_store = Some(portal_store);
+
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-backoff".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["backoff-host".into()],
+            })
+            .await
+            .unwrap();
+        let asset = relay
+            .portal_create_asset(CreateAssetRequest {
+                asset_id: "backoff-host".into(),
+                principal_id: principal.principal.principal_id,
+            })
+            .await
+            .unwrap();
+        let mut agent_hello = hello(AgentInstanceId::new(), None);
+        agent_hello.pairing_mode = PairingMode::ManagedOnDemand;
+        agent_hello.target_context = Some(remoteops_domain::TargetContext {
+            product_id: "portal-backoff".into(),
+            name: "退避测试主机".into(),
+            run_mode: remoteops_domain::AgentRunMode::WindowsService,
+            ..Default::default()
+        });
+        agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+            target_id: asset.asset.target_id,
+            token: asset.enrollment_token,
+        });
+        let (tx, _rx) = test_channel();
+        let reg = relay.register_agent(agent_hello.clone(), tx).await.unwrap();
+        assert!(relay.commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await);
+        assert!(relay.finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await.is_some());
+
+        let issued = relay
+            .portal_issue(&principal.token, "backoff-host", issue_request())
+            .await
+            .unwrap();
+        let (ctl, ctl_gen, _ctl_rx) = register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(ctl, ctl_gen, first_pair(&issued.code))
+                .await
+                .error
+                .is_none()
+        );
+        relay.remove_controller_before(ctl, ctl_gen, None).await;
+        time::advance(time::Duration::from_secs(90)).await;
+
+        let raw_conn = rusqlite::Connection::open(&portal_db).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER reject_reconcile BEFORE UPDATE ON portal_connections \
+                 BEGIN SELECT RAISE(ABORT, 'injected_reconcile_fault'); END;",
+            )
+            .unwrap();
+
+        relay.cleanup_expired().await;
+        assert!(relay.state.lock().await.portal_reconcile_backoff.is_some());
+
+        // 故障恢复后等待退避窗口到期，下一次对账完成关闭并清除退避状态。
+        raw_conn
+            .execute_batch("DROP TRIGGER reject_reconcile;")
+            .unwrap();
+        time::advance(time::Duration::from_secs(2)).await;
+        relay.cleanup_expired().await;
+        assert!(relay.state.lock().await.portal_reconcile_backoff.is_none());
+        assert!(
+            relay
+                .portal_status(&principal.token, "backoff-host")
+                .await
+                .unwrap()["connection"]
+                .is_null()
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn hybrid_native_ai_and_human_release_are_not_blocked_by_portal_channel() {
+        let mut relay = relay(Duration::minutes(10));
+        relay.portal_store = Some(Arc::new(PortalStore::in_memory(test_owner_id()).unwrap()));
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-hybrid-release".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["hybrid-rel-1".into()],
+            })
+            .await
+            .unwrap();
+        let asset = relay
+            .portal_create_asset(CreateAssetRequest {
+                asset_id: "hybrid-rel-1".into(),
+                principal_id: principal.principal.principal_id,
+            })
+            .await
+            .unwrap();
+        let mut agent_hello = hello(AgentInstanceId::new(), None);
+        agent_hello.pairing_mode = PairingMode::HybridManaged;
+        agent_hello.target_context = Some(remoteops_domain::TargetContext {
+            product_id: "remoteops-hybrid".into(),
+            name: "三通道释放测试主机".into(),
+            run_mode: remoteops_domain::AgentRunMode::Interactive,
+            ..Default::default()
+        });
+        agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+            target_id: asset.asset.target_id,
+            token: asset.enrollment_token,
+        });
+        let (agent_tx, _agent_rx) = test_channel();
+        let reg = relay.register_agent(agent_hello.clone(), agent_tx).await.unwrap();
+        assert!(relay.commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await);
+        assert!(relay.finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await.is_some());
+        let session = relay.state.lock().await.agents[&agent_hello.agent_instance_id].session_id;
+        let native_code = reg.welcome.pairing_code.clone().unwrap();
+
+        // 通道 1（原生 AI）、通道 2（门户 AI）、通道 3（人工桌面）同时在线。
+        let (native_ai, native_gen, _native_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(
+                    native_ai,
+                    native_gen,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: RequestId::new(),
+                        pairing_code: Some(native_code.clone()),
+                        permission_mode: PermissionMode::ControllerApproved,
+                    },
+                )
+                .await
+                .error
+                .is_none()
+        );
+        let issued = relay
+            .portal_issue(&principal.token, "hybrid-rel-1", issue_request())
+            .await
+            .unwrap();
+        let (portal_ai, portal_gen, _portal_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(portal_ai, portal_gen, first_pair(&issued.code))
+                .await
+                .error
+                .is_none()
+        );
+        let (human, human_gen, _human_rx) =
+            register_controller(&relay, ControllerKind::Human).await;
+        assert!(
+            relay
+                .pair_controller(
+                    human,
+                    human_gen,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: RequestId::new(),
+                        pairing_code: Some(native_code),
+                        permission_mode: PermissionMode::ReadOnly,
+                    },
+                )
+                .await
+                .error
+                .is_none()
+        );
+
+        // 通道 1（原生 AI）主动释放：绝不得被通道 2 门户连接拦成 OwnedByOther！
+        let native_rel = relay
+            .release_controller_session(
+                native_ai,
+                native_gen,
+                ReleaseSessionRequest {
+                    request_id: RequestId::new(),
+                    session_id: session,
+                },
+            )
+            .await;
+        assert!(native_rel.released && native_rel.error.is_none());
+        {
+            let state = relay.state.lock().await;
+            let bindings = &state.session_bindings[&session];
+            assert!(bindings.ai.is_none(), "原生 AI 槽位必须已解绑");
+            assert!(bindings.portal_ai.is_some(), "通道 2 门户槽位不得受影响");
+            assert!(bindings.human.is_some(), "通道 3 人工槽位不得受影响");
+        }
+        assert!(
+            relay
+                .portal_status(&principal.token, "hybrid-rel-1")
+                .await
+                .unwrap()["connection"]
+                .is_object()
+        );
+
+        // 通道 3（人工桌面）主动释放，通道 2 依然不受影响。
+        let human_rel = relay
+            .release_controller_session(
+                human,
+                human_gen,
+                ReleaseSessionRequest {
+                    request_id: RequestId::new(),
+                    session_id: session,
+                },
+            )
+            .await;
+        assert!(human_rel.released && human_rel.error.is_none());
+        assert!(relay.state.lock().await.session_bindings[&session].human.is_none());
+        assert!(relay.state.lock().await.session_bindings[&session].portal_ai.is_some());
+
+        // 通道 2（门户 AI）主动释放：关闭门户授权并彻底清空绑定。
+        let portal_rel = relay
+            .release_controller_session(
+                portal_ai,
+                portal_gen,
+                ReleaseSessionRequest {
+                    request_id: RequestId::new(),
+                    session_id: session,
+                },
+            )
+            .await;
+        assert!(portal_rel.released && portal_rel.error.is_none());
+        assert!(!relay.state.lock().await.session_bindings.contains_key(&session));
+        assert!(
+            relay
+                .portal_status(&principal.token, "hybrid-rel-1")
+                .await
+                .unwrap()["connection"]
+                .is_null()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn repeated_short_agent_flaps_accumulate_online_disconnect_time_and_reclaim() {
+        let mut fixture = ManagedFixture::new().await;
+        fixture.relay = fixture
+            .relay
+            .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        let issued = fixture.issue().await;
+        let (controller, gen1, _rx1) = register_controller(&fixture.relay, ControllerKind::Ai).await;
+        assert!(
+            fixture
+                .relay
+                .pair_controller(controller, gen1, first_pair(&issued.code))
+                .await
+                .error
+                .is_none()
+        );
+
+        // 控制端永久失联，但 Agent 每在线 40 秒就同 boot 短断 30 秒，累计在线时长必须累加而非归零。
+        fixture
+            .relay
+            .remove_controller_before(controller, gen1, None)
+            .await;
+
+        // 第 1 段在线：累计 40s（< 90s）。
+        time::advance(time::Duration::from_secs(40)).await;
+        fixture.relay.cleanup_expired().await;
+        assert!(
+            fixture
+                .relay
+                .portal_status(&fixture.token, &fixture.asset_id)
+                .await
+                .unwrap()["connection"]
+                .is_object()
+        );
+
+        // 第 1 段离线：暂停 30s，不涨计时也不归零。
+        fixture
+            .relay
+            .mark_agent_disconnected(
+                fixture.hello.agent_instance_id,
+                fixture.registration.connection_generation,
+            )
+            .await;
+        fixture.relay.cleanup_expired().await;
+        time::advance(time::Duration::from_secs(30)).await;
+        fixture.relay.cleanup_expired().await;
+
+        // 第 2 段在线：再累计 40s（总计 80s < 90s，仍未回收）。
+        fixture.reconnect_agent(false).await;
+        time::advance(time::Duration::from_secs(40)).await;
+        fixture.relay.cleanup_expired().await;
+        assert!(
+            fixture
+                .relay
+                .portal_status(&fixture.token, &fixture.asset_id)
+                .await
+                .unwrap()["connection"]
+                .is_object()
+        );
+
+        // 第 2 段离线：再暂停 30s。
+        fixture
+            .relay
+            .mark_agent_disconnected(
+                fixture.hello.agent_instance_id,
+                fixture.registration.connection_generation,
+            )
+            .await;
+        fixture.relay.cleanup_expired().await;
+        time::advance(time::Duration::from_secs(30)).await;
+        fixture.relay.cleanup_expired().await;
+
+        // 第 3 段在线：再过 15s（累计 95s >= 90s），即便每次单段在线不足 90s 也必须被彻底回收。
+        fixture.reconnect_agent(false).await;
+        time::advance(time::Duration::from_secs(15)).await;
+        fixture.relay.cleanup_expired().await;
+        assert!(
+            fixture
+                .relay
+                .portal_status(&fixture.token, &fixture.asset_id)
+                .await
+                .unwrap()["connection"]
+                .is_null()
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn transient_recovery_storage_error_is_retryable_and_terminal_failure_detaches_slot() {
+        let files = TestStateFile::new("portal-transient-recovery");
+        std::fs::create_dir_all(&files.root).unwrap();
+        let portal_db = files.root.join("portal.sqlite");
+        let portal_store = Arc::new(PortalStore::open(&portal_db, test_owner_id()).unwrap());
+        let mut relay = relay(Duration::minutes(10));
+        relay.portal_store = Some(portal_store);
+
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-transient-recovery".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["transient-host".into()],
+            })
+            .await
+            .unwrap();
+        let asset = relay
+            .portal_create_asset(CreateAssetRequest {
+                asset_id: "transient-host".into(),
+                principal_id: principal.principal.principal_id,
+            })
+            .await
+            .unwrap();
+        let mut agent_hello = hello(AgentInstanceId::new(), None);
+        agent_hello.pairing_mode = PairingMode::ManagedOnDemand;
+        agent_hello.target_context = Some(remoteops_domain::TargetContext {
+            product_id: "portal-transient".into(),
+            name: "瞬态故障恢复主机".into(),
+            run_mode: remoteops_domain::AgentRunMode::WindowsService,
+            ..Default::default()
+        });
+        agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+            target_id: asset.asset.target_id,
+            token: asset.enrollment_token,
+        });
+        let (agent_tx, _agent_rx) = test_channel();
+        let reg = relay
+            .register_agent(agent_hello.clone(), agent_tx)
+            .await
+            .unwrap();
+        assert!(
+            relay
+                .commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+        );
+        assert!(
+            relay
+                .finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+                .is_some()
+        );
+
+        let issued = relay
+            .portal_issue(&principal.token, "transient-host", issue_request())
+            .await
+            .unwrap();
+        let session = issued.invitation.target.session_id;
+        let (ctl, ctl_gen, _rx) = register_controller(&relay, ControllerKind::Ai).await;
+        let paired = relay
+            .pair_controller(ctl, ctl_gen, first_pair(&issued.code))
+            .await;
+        assert!(paired.error.is_none());
+        let resume_token = paired.connection_resume_token.unwrap();
+
+        // 1. 模拟自动恢复遇到真实 SQLite 读取故障（PortalError::Storage）：返回 AgentOffline（可重试），不误拆活槽；故障恢复后成功恢复。
+        let raw_conn = rusqlite::Connection::open(&portal_db).unwrap();
+        raw_conn
+            .execute_batch("ALTER TABLE portal_connections RENAME TO portal_connections_bak;")
+            .unwrap();
+        let retryable = relay
+            .pair_controller(ctl, ctl_gen, resume_pair(session, &resume_token))
+            .await;
+        assert_eq!(retryable.error_code, Some(PairingErrorCode::AgentOffline));
+        assert!(relay.state.lock().await.session_bindings.contains_key(&session));
+        raw_conn
+            .execute_batch("ALTER TABLE portal_connections_bak RENAME TO portal_connections;")
+            .unwrap();
+        let recovered = relay
+            .pair_controller(ctl, ctl_gen, resume_pair(session, &resume_token))
+            .await;
+        assert!(recovered.error.is_none(), "存储恢复后自动恢复应能顺利成功");
+
+        // 2. 模拟伪造/过期恢复凭据命中仍存活的有效受管连接：Relay 绝不得误拆活跃连接槽位。
+        let forged = relay
+            .pair_controller(ctl, ctl_gen, resume_pair(session, "ropr1.invalid.token"))
+            .await;
+        assert_ne!(forged.error_code, Some(PairingErrorCode::AgentOffline));
+        assert!(
+            relay
+                .state
+                .lock()
+                .await
+                .session_bindings
+                .get(&session)
+                .and_then(|b| b.portal_ai.as_ref())
+                .is_some(),
+            "无效或旧版恢复凭据不得误拆仍存活的有效受管槽位"
+        );
+
+        // 3. 当门户库中的该连接确实被终态关闭/撤销时，自动恢复返回终态拒绝并精确摘除该 PortalAi 槽位。
+        let active_conn_id: Uuid = relay
+            .portal_status(&principal.token, "transient-host")
+            .await
+            .unwrap()["connection"]["connection_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        relay
+            .portal_store
+            .as_ref()
+            .unwrap()
+            .close_connection_by_id(active_conn_id)
+            .unwrap();
+        let terminal = relay
+            .pair_controller(ctl, ctl_gen, resume_pair(session, &resume_token))
+            .await;
+        assert_ne!(terminal.error_code, Some(PairingErrorCode::AgentOffline));
+        assert!(
+            !relay
+                .state
+                .lock()
+                .await
+                .session_bindings
+                .contains_key(&session),
+            "已确认终态失效的受管连接恢复失败后，Relay 必须摘除该 PortalAi 槽位"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn reconcile_partial_batch_failure_finalizes_already_committed_revocations() {
+        let files = TestStateFile::new("portal-partial-batch-finalize");
+        std::fs::create_dir_all(&files.root).unwrap();
+        let portal_db = files.root.join("portal.sqlite");
+        let portal_store = Arc::new(PortalStore::open(&portal_db, test_owner_id()).unwrap());
+        let mut relay = relay(Duration::minutes(10));
+        relay.portal_store = Some(portal_store);
+
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-partial-batch".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["host-legacy-p".into(), "host-install-p".into()],
+            })
+            .await
+            .unwrap();
+
+        let mut sessions = Vec::new();
+        for name in ["host-legacy-p", "host-install-p"] {
+            let asset = relay
+                .portal_create_asset(CreateAssetRequest {
+                    asset_id: name.into(),
+                    principal_id: principal.principal.principal_id,
+                })
+                .await
+                .unwrap();
+            let mut agent_hello = hello(AgentInstanceId::new(), None);
+            agent_hello.pairing_mode = PairingMode::ManagedOnDemand;
+            agent_hello.target_context = Some(remoteops_domain::TargetContext {
+                product_id: "portal-partial".into(),
+                name: name.into(),
+                run_mode: remoteops_domain::AgentRunMode::WindowsService,
+                ..Default::default()
+            });
+            agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+                target_id: asset.asset.target_id,
+                token: asset.enrollment_token,
+            });
+            let (tx, _rx) = test_channel();
+            let reg = relay.register_agent(agent_hello.clone(), tx).await.unwrap();
+            assert!(relay.commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await);
+            assert!(relay.finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation).await.is_some());
+            sessions.push((name, agent_hello.agent_instance_id));
+        }
+
+        // 配对第一台（legacy, installation_id=None）与第二台（installed）。
+        let inv1 = relay
+            .portal_issue(&principal.token, "host-legacy-p", issue_request())
+            .await
+            .unwrap();
+        let old_session_1 = inv1.invitation.target.session_id;
+        let (ctl1, gen1, _rx1) = register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(ctl1, gen1, first_pair(&inv1.code))
+                .await
+                .error
+                .is_none()
+        );
+
+        let inv2 = relay
+            .portal_issue(&principal.token, "host-install-p", issue_request())
+            .await
+            .unwrap();
+        let install_2 = Uuid::new_v4();
+        let (ctl2, gen2, _rx2) = register_controller(&relay, ControllerKind::Ai).await;
+        relay
+            .state
+            .lock()
+            .await
+            .controllers
+            .get_mut(&ctl2)
+            .unwrap()
+            .installation_id = Some(install_2);
+        assert!(
+            relay
+                .pair_controller(ctl2, gen2, first_pair(&inv2.code))
+                .await
+                .error
+                .is_none()
+        );
+        let conn2_id: Uuid = relay
+            .portal_status(&principal.token, "host-install-p")
+            .await
+            .unwrap()["connection"]["connection_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // 仅让第二台连接的 UPDATE 报错，同时两项待补偿都在队列里。
+        let raw_conn = rusqlite::Connection::open(&portal_db).unwrap();
+        raw_conn
+            .execute_batch(&format!(
+                "CREATE TRIGGER fail_second_pending BEFORE UPDATE ON portal_connections \
+                 WHEN NEW.id = '{conn2_id}' BEGIN SELECT RAISE(ABORT, 'second_stage_fail'); END;"
+            ))
+            .unwrap();
+        {
+            let mut state = relay.state.lock().await;
+            state.portal_revoke_legacy_pending = true;
+            state.portal_revoked_installations.insert(install_2);
+        }
+
+        // 执行一次对账：阶段 1（legacy）已提交关闭，阶段 2（install_2）报错；
+        // 阶段 1 必须已经完成运行态清理、session 轮换与审计，不得因阶段 2 提前返回而丢失收尾！
+        relay.cleanup_expired().await;
+        {
+            let state = relay.state.lock().await;
+            assert!(!state.portal_revoke_legacy_pending);
+            assert!(state.portal_revoked_installations.contains(&install_2));
+            assert_ne!(
+                state.agents[&sessions[0].1].session_id, old_session_1,
+                "已提交的阶段 1 必须立即轮换 session_id"
+            );
+            assert!(!state.session_bindings.contains_key(&old_session_1));
+            assert!(
+                state
+                    .audit_log
+                    .iter()
+                    .any(|e| e.action == "portal_connection_reclaimed")
+            );
+        }
+        raw_conn
+            .execute_batch("DROP TRIGGER fail_second_pending;")
+            .unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn orphan_portal_release_detaches_slot_and_schedules_force_close_on_sqlite_write_fault() {
+        let files = TestStateFile::new("portal-orphan-release-fault");
+        std::fs::create_dir_all(&files.root).unwrap();
+        let portal_db = files.root.join("portal.sqlite");
+        let portal_store = Arc::new(PortalStore::open(&portal_db, test_owner_id()).unwrap());
+        let mut relay = relay(Duration::minutes(10))
+            .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        relay.portal_store = Some(portal_store);
+
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-orphan-fault".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["orphan-fault-host".into()],
+            })
+            .await
+            .unwrap();
+        let asset = relay
+            .portal_create_asset(CreateAssetRequest {
+                asset_id: "orphan-fault-host".into(),
+                principal_id: principal.principal.principal_id,
+            })
+            .await
+            .unwrap();
+        let mut agent_hello = hello(AgentInstanceId::new(), None);
+        agent_hello.pairing_mode = PairingMode::ManagedOnDemand;
+        agent_hello.target_context = Some(remoteops_domain::TargetContext {
+            product_id: "portal-orphan-fault".into(),
+            name: "孤儿释放故障主机".into(),
+            run_mode: remoteops_domain::AgentRunMode::WindowsService,
+            ..Default::default()
+        });
+        agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+            target_id: asset.asset.target_id,
+            token: asset.enrollment_token,
+        });
+        let (agent_tx, _agent_rx) = test_channel();
+        let reg = relay
+            .register_agent(agent_hello.clone(), agent_tx)
+            .await
+            .unwrap();
+        assert!(
+            relay
+                .commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+        );
+        assert!(
+            relay
+                .finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+                .is_some()
+        );
+
+        let issued = relay
+            .portal_issue(&principal.token, "orphan-fault-host", issue_request())
+            .await
+            .unwrap();
+        let session = issued.invitation.target.session_id;
+        let (ctl, ctl_gen, _rx) = register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(ctl, ctl_gen, first_pair(&issued.code))
+                .await
+                .error
+                .is_none()
+        );
+        let conn_id: Uuid = relay
+            .portal_status(&principal.token, "orphan-fault-host")
+            .await
+            .unwrap()["connection"]["connection_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        // 注入门户库 UPDATE 写故障：控制端发起孤儿释放时虽返回 released=false，
+        // Relay 必须立即摘槽并加入 0 秒强制回收队列，防止控制端持续心跳把连接永久判活。
+        let raw_conn = rusqlite::Connection::open(&portal_db).unwrap();
+        raw_conn
+            .execute_batch(
+                "CREATE TRIGGER fail_orphan_release BEFORE UPDATE ON portal_connections \
+                 BEGIN SELECT RAISE(ABORT, 'orphan_sqlite_write_fail'); END;",
+            )
+            .unwrap();
+        let rel = relay
+            .release_controller_session(
+                ctl,
+                ctl_gen,
+                ReleaseSessionRequest {
+                    request_id: RequestId::new(),
+                    session_id: session,
+                },
+            )
+            .await;
+        assert!(!rel.released);
+        {
+            let state = relay.state.lock().await;
+            assert!(
+                !state.session_bindings.contains_key(&session),
+                "门户写失败时仍必须立即摘除 PortalAi 槽位，避免心跳持续判活"
+            );
+            assert!(
+                state.portal_force_close.contains(&conn_id),
+                "必须登记 0 秒强制关闭补偿集合"
+            );
+        }
+
+        // 控制端保持在线并继续发送心跳，同时恢复门户库；不推进 90 秒宽限也应被下轮对账立即关闭。
+        relay.touch_controller(ctl, ctl_gen).await;
+        raw_conn
+            .execute_batch("DROP TRIGGER fail_orphan_release;")
+            .unwrap();
+        relay.cleanup_expired().await;
+        assert!(
+            relay
+                .portal_status(&principal.token, "orphan-fault-host")
+                .await
+                .unwrap()["connection"]
+                .is_null(),
+            "门户库恢复后即便控制端一直在线发心跳也必须立即强制收敛关闭"
+        );
+        assert!(
+            !relay.state.lock().await.portal_force_close.contains(&conn_id)
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn terminal_portal_recovery_failure_preserves_human_takeover_and_native_ai_and_cleans_portal_resources() {
+        let files = TestStateFile::new("portal-hybrid-recovery-cleanup");
+        std::fs::create_dir_all(&files.root).unwrap();
+        let portal_store = Arc::new(
+            PortalStore::open(files.root.join("portal.sqlite"), test_owner_id()).unwrap(),
+        );
+        let mut relay = relay(Duration::minutes(10));
+        relay.portal_store = Some(portal_store);
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-hybrid-recovery-cleanup".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["hybrid-rec-1".into()],
+            })
+            .await
+            .unwrap();
+        let asset = relay
+            .portal_create_asset(CreateAssetRequest {
+                asset_id: "hybrid-rec-1".into(),
+                principal_id: principal.principal.principal_id,
+            })
+            .await
+            .unwrap();
+        let mut agent_hello = hello(AgentInstanceId::new(), None);
+        agent_hello.pairing_mode = PairingMode::HybridManaged;
+        agent_hello.target_context = Some(remoteops_domain::TargetContext {
+            product_id: "remoteops-hybrid".into(),
+            name: "三通道终态恢复清理主机".into(),
+            run_mode: remoteops_domain::AgentRunMode::Interactive,
+            ..Default::default()
+        });
+        agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+            target_id: asset.asset.target_id,
+            token: asset.enrollment_token,
+        });
+        let (agent_tx, _agent_rx) = test_channel();
+        let reg = relay
+            .register_agent(agent_hello.clone(), agent_tx)
+            .await
+            .unwrap();
+        assert!(
+            relay
+                .commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+        );
+        assert!(
+            relay
+                .finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+                .is_some()
+        );
+        let session = relay.state.lock().await.agents[&agent_hello.agent_instance_id].session_id;
+        let native_code = reg.welcome.pairing_code.clone().unwrap();
+
+        // 三通道共存：NativeAi + PortalAi + Human（开启人工接管）。
+        let (native_ai, native_gen, _native_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(
+                    native_ai,
+                    native_gen,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: RequestId::new(),
+                        pairing_code: Some(native_code.clone()),
+                        permission_mode: PermissionMode::ControllerApproved,
+                    },
+                )
+                .await
+                .error
+                .is_none()
+        );
+        let issued = relay
+            .portal_issue(&principal.token, "hybrid-rec-1", issue_request())
+            .await
+            .unwrap();
+        let (portal_ai, portal_gen, _portal_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        let paired_portal = relay
+            .pair_controller(portal_ai, portal_gen, first_pair(&issued.code))
+            .await;
+        assert!(paired_portal.error.is_none());
+        let portal_resume = paired_portal.connection_resume_token.unwrap();
+        let (human, human_gen, _human_rx) =
+            register_controller(&relay, ControllerKind::Human).await;
+        assert!(
+            relay
+                .pair_controller(
+                    human,
+                    human_gen,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: RequestId::new(),
+                        pairing_code: Some(native_code),
+                        permission_mode: PermissionMode::ReadOnly,
+                    },
+                )
+                .await
+                .error
+                .is_none()
+        );
+
+        let portal_binding_token = {
+            let mut state = relay.state.lock().await;
+            state
+                .session_bindings
+                .get_mut(&session)
+                .unwrap()
+                .human_takeover = true;
+            state.session_bindings[&session]
+                .portal_ai
+                .as_ref()
+                .unwrap()
+                .binding_token
+                .clone()
+        };
+        let portal_req_id = RequestId::new();
+        let native_req_id = RequestId::new();
+        {
+            let mut state = relay.state.lock().await;
+            let native_token = state.session_bindings[&session]
+                .ai
+                .as_ref()
+                .unwrap()
+                .binding_token
+                .clone();
+            state.in_flight.insert(
+                portal_req_id,
+                InFlightRequest {
+                    context_query: None,
+                    binding_token: portal_binding_token,
+                    agent_id: agent_hello.agent_instance_id,
+                    session_id: session,
+                    controller_id: portal_ai,
+                    owner_id: test_owner_id(),
+                    controller_generation: portal_gen,
+                    controller_kind: ControllerKind::Ai,
+                    source: EventSource::Ai,
+                    approval: ApprovalState::NotRequired,
+                    previous_takeover: None,
+                    control_state: None,
+                },
+            );
+            state.in_flight.insert(
+                native_req_id,
+                InFlightRequest {
+                    context_query: None,
+                    binding_token: native_token,
+                    agent_id: agent_hello.agent_instance_id,
+                    session_id: session,
+                    controller_id: native_ai,
+                    owner_id: test_owner_id(),
+                    controller_generation: native_gen,
+                    controller_kind: ControllerKind::Ai,
+                    source: EventSource::Ai,
+                    approval: ApprovalState::NotRequired,
+                    previous_takeover: None,
+                    control_state: None,
+                },
+            );
+        }
+
+        // 1. Human 或 NativeAi 用无效受管凭据触发恢复失败，绝不得破坏任何槽位与 human_takeover。
+        let human_bad = relay
+            .pair_controller(human, human_gen, resume_pair(session, "ropr1.invalid.human"))
+            .await;
+        assert!(human_bad.error.is_some());
+        let native_bad = relay
+            .pair_controller(
+                native_ai,
+                native_gen,
+                resume_pair(session, "ropr1.invalid.native"),
+            )
+            .await;
+        assert!(native_bad.error.is_some());
+        {
+            let state = relay.state.lock().await;
+            let bindings = &state.session_bindings[&session];
+            assert!(bindings.human.is_some() && bindings.human_takeover);
+            assert!(bindings.ai.is_some());
+            assert!(bindings.portal_ai.is_some());
+            assert!(state.in_flight.contains_key(&portal_req_id));
+            assert!(state.in_flight.contains_key(&native_req_id));
+        }
+
+        // 2. 门户连接在库中终态关闭后，原 portal_ai 自动恢复失败：
+        // 必须精确摘除 PortalAi 槽位并清理其绑定级在途请求，同时完整保留 NativeAi 与 Human(takeover=true)。
+        let conn_id: Uuid = relay
+            .portal_status(&principal.token, "hybrid-rec-1")
+            .await
+            .unwrap()["connection"]["connection_id"]
+            .as_str()
+            .unwrap()
+            .parse()
+            .unwrap();
+        relay
+            .portal_store
+            .as_ref()
+            .unwrap()
+            .close_connection_by_id(conn_id)
+            .unwrap();
+        let portal_terminal = relay
+            .pair_controller(portal_ai, portal_gen, resume_pair(session, &portal_resume))
+            .await;
+        assert!(portal_terminal.error.is_some());
+        {
+            let state = relay.state.lock().await;
+            let bindings = &state.session_bindings[&session];
+            assert!(bindings.portal_ai.is_none(), "PortalAi 槽位必须已精确摘除");
+            assert!(bindings.ai.is_some(), "NativeAi 槽位不得受影响");
+            assert!(
+                bindings.human.is_some() && bindings.human_takeover,
+                "Human 槽位与人工接管标志必须完整保留"
+            );
+            assert!(
+                !state.in_flight.contains_key(&portal_req_id),
+                "旧 PortalAi 绑定的在途请求必须被清理"
+            );
+            assert!(
+                state.in_flight.contains_key(&native_req_id),
+                "NativeAi 的在途请求不得被误删"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn agent_disconnect_immediately_pauses_grace_even_without_offline_reconcile_scans() {
+        let mut fixture = ManagedFixture::new().await;
+        fixture.relay = fixture
+            .relay
+            .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        let issued = fixture.issue().await;
+        let session = issued.invitation.target.session_id;
+        let (controller, gen1, _rx1) = register_controller(&fixture.relay, ControllerKind::Ai).await;
+        let paired = fixture
+            .relay
+            .pair_controller(controller, gen1, first_pair(&issued.code))
+            .await;
+        assert!(paired.error.is_none());
+        let resume_token = paired.connection_resume_token.unwrap();
+
+        // 控制端先断线，推进 85s（在线已累计 85s < 90s）。
+        fixture
+            .relay
+            .remove_controller_before(controller, gen1, None)
+            .await;
+        time::advance(time::Duration::from_secs(85)).await;
+
+        // Agent 在有效租约内离线 10s；离线期间不执行任何 cleanup_expired()（模拟退避期未扫到）。
+        fixture
+            .relay
+            .mark_agent_disconnected(
+                fixture.hello.agent_instance_id,
+                fixture.registration.connection_generation,
+            )
+            .await;
+        time::advance(time::Duration::from_secs(10)).await;
+
+        // Agent 恢复上线（总墙钟已过 95s > 90s，但在线累计仅 85s < 90s）：
+        // 由于断线瞬间已零查库暂停，同一 MCP 控制端重新连回 Relay 并恢复必须成功！
+        fixture.reconnect_agent(false).await;
+        let (tx2, _rx2) = test_channel();
+        let gen2 = fixture
+            .relay
+            .register_controller(
+                controller,
+                test_owner_id(),
+                ControllerKind::Ai,
+                None,
+                None,
+                tx2,
+            )
+            .await
+            .unwrap();
+        let resumed = fixture
+            .relay
+            .pair_controller(controller, gen2, resume_pair(session, &resume_token))
+            .await;
+        assert!(
+            resumed.error.is_none(),
+            "断线瞬间已暂停计时，离线期间无扫描也不得将 10s 离线时长误计入 90s 宽限：{:?}",
+            resumed.error
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[allow(clippy::too_many_lines)]
+    async fn managed_recovery_under_pairing_rate_limit_returns_retryable_and_recovers_after_window()
+    {
+        let fixture = ManagedFixture::new().await;
+        let issued = fixture.issue().await;
+        let session = issued.invitation.target.session_id;
+        let (controller, gen1, _rx1) =
+            register_controller(&fixture.relay, ControllerKind::Ai).await;
+        let paired = fixture
+            .relay
+            .pair_controller(controller, gen1, first_pair(&issued.code))
+            .await;
+        assert!(paired.error.is_none());
+        let resume_token = paired.connection_resume_token.unwrap();
+
+        // 连续提交错误控制码打满该控制端的共享限流窗口（60 次/分钟）。
+        let bad_code = AccessCode::parse("999-888-777").unwrap();
+        for _ in 0..65 {
+            let err = fixture
+                .relay
+                .pair_controller(
+                    controller,
+                    gen1,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: RequestId::new(),
+                        pairing_code: Some(bad_code.clone()),
+                        permission_mode: PermissionMode::ControllerApproved,
+                    },
+                )
+                .await;
+            assert!(err.error.is_some());
+        }
+
+        // 限流期间普通新配对仍被 Rejected 门禁拒绝。
+        let normal_limited = fixture
+            .relay
+            .pair_controller(
+                controller,
+                gen1,
+                PairRequest {
+                    expected_agent_id: None,
+                    expected_session_id: None,
+                    connection_resume_token: None,
+                    request_id: RequestId::new(),
+                    pairing_code: Some(bad_code),
+                    permission_mode: PermissionMode::ControllerApproved,
+                },
+            )
+            .await;
+        assert_eq!(normal_limited.error_code, Some(PairingErrorCode::Rejected));
+
+        // 受管自动恢复命中共享限流时返回可重试错误码（AgentOffline），保留限流拒绝且不摘槽、不迫使客户端删凭据。
+        let limited_resume = fixture
+            .relay
+            .pair_controller(controller, gen1, resume_pair(session, &resume_token))
+            .await;
+        assert_eq!(
+            limited_resume.error_code,
+            Some(PairingErrorCode::AgentOffline),
+            "受管自动恢复遇共享限流必须返回可重试码，防止客户端误删凭据而 Relay 活槽长期占坑"
+        );
+        assert!(
+            fixture
+                .relay
+                .state
+                .lock()
+                .await
+                .session_bindings
+                .get(&session)
+                .and_then(|bindings| bindings.portal_ai.as_ref())
+                .is_some()
+        );
+
+        // 限流窗口（1 分钟）结束后，同槽受管恢复顺利成功。
+        time::advance(time::Duration::from_secs(61)).await;
+        let recovered = fixture
+            .relay
+            .pair_controller(controller, gen1, resume_pair(session, &resume_token))
+            .await;
+        assert!(
+            recovered.error.is_none(),
+            "限流窗口过后同槽受管自动恢复必须成功：{:?}",
+            recovered.error
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_boot_preemptive_agent_reconnect_pauses_grace_before_stale_disconnect() {
+        let mut fixture = ManagedFixture::new().await;
+        fixture.relay = fixture
+            .relay
+            .with_portal_disconnect_grace(time::Duration::from_secs(90));
+        let issued = fixture.issue().await;
+        let session = issued.invitation.target.session_id;
+        let (controller, gen1, _rx1) =
+            register_controller(&fixture.relay, ControllerKind::Ai).await;
+        let paired = fixture
+            .relay
+            .pair_controller(controller, gen1, first_pair(&issued.code))
+            .await;
+        assert!(paired.error.is_none());
+        let resume_token = paired.connection_resume_token.unwrap();
+
+        // 控制端失联并推进 85s（在线已累计 85s < 90s）。
+        fixture
+            .relay
+            .remove_controller_before(controller, gen1, None)
+            .await;
+        time::advance(time::Duration::from_secs(85)).await;
+
+        // 同 boot 的 Agent 在旧传输尚未报断前抢先发起新连接注册（ready=false，新代次 gen2）。
+        let old_agent_gen = fixture.registration.connection_generation;
+        let mut reconnect_hello = fixture.hello.clone();
+        reconnect_hello.resume_token = Some(fixture.registration.welcome.resume_token.clone());
+        let (new_agent_tx, _new_agent_rx) = test_channel();
+        let new_reg = fixture
+            .relay
+            .register_agent(reconnect_hello, new_agent_tx)
+            .await
+            .unwrap();
+        assert_ne!(new_reg.connection_generation, old_agent_gen);
+
+        // 2 秒后旧传输才上报断线（因代次不符被跳过），再过 8 秒（总握手 10 秒，墙钟 95s > 90s）才完成恢复。
+        time::advance(time::Duration::from_secs(2)).await;
+        fixture
+            .relay
+            .mark_agent_disconnected(fixture.hello.agent_instance_id, old_agent_gen)
+            .await;
+        time::advance(time::Duration::from_secs(8)).await;
+        assert!(
+            fixture
+                .relay
+                .commit_agent_resume(fixture.hello.agent_instance_id, new_reg.connection_generation)
+                .await
+        );
+        assert!(
+            fixture
+                .relay
+                .finalize_agent_resume(
+                    fixture.hello.agent_instance_id,
+                    new_reg.connection_generation,
+                )
+                .await
+                .is_some()
+        );
+
+        // 同一 MCP 重连并恢复：抢先注册已即时暂停计时，总在线仍为 85s < 90s，必须恢复成功！
+        let (tx2, _rx2) = test_channel();
+        let gen2 = fixture
+            .relay
+            .register_controller(
+                controller,
+                test_owner_id(),
+                ControllerKind::Ai,
+                None,
+                None,
+                tx2,
+            )
+            .await
+            .unwrap();
+        let resumed = fixture
+            .relay
+            .pair_controller(controller, gen2, resume_pair(session, &resume_token))
+            .await;
+        assert!(
+            resumed.error.is_none(),
+            "同 boot 抢先重连必须在 register_agent 即时暂停宽限，避免握手期误计超期：{:?}",
+            resumed.error
+        );
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn hybrid_multi_channel_close_connection_isolates_portal_ai_from_human_desktop_and_native_ai()
+    {
+        use remoteops_protocol::desktop::{Action, DesktopEvent};
+
+        let files = TestStateFile::new("portal-hybrid-close-isolation");
+        std::fs::create_dir_all(&files.root).unwrap();
+        let turn_config = files.root.join("turn.json");
+        std::fs::write(
+            &turn_config,
+            serde_json::to_vec(&serde_json::json!({
+                "address": "192.0.2.1",
+                "port": 7443,
+                "secret": "ab".repeat(32)
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let turn_issuer = crate::turn::Issuer::load(&turn_config).unwrap();
+        let portal_store = Arc::new(
+            PortalStore::open(files.root.join("portal.sqlite"), test_owner_id()).unwrap(),
+        );
+        let mut relay = relay(Duration::minutes(10)).with_turn(Some(turn_issuer));
+        relay.portal_store = Some(portal_store);
+
+        let principal = relay
+            .portal_create_principal(CreatePrincipalRequest {
+                name: "opscenter-hybrid-close".into(),
+                owner_id: test_owner_id(),
+                allowed_assets: vec!["hybrid-close-1".into()],
+            })
+            .await
+            .unwrap();
+        let asset = relay
+            .portal_create_asset(CreateAssetRequest {
+                asset_id: "hybrid-close-1".into(),
+                principal_id: principal.principal.principal_id,
+            })
+            .await
+            .unwrap();
+        let mut agent_hello = hello(AgentInstanceId::new(), None);
+        agent_hello.pairing_mode = PairingMode::HybridManaged;
+        agent_hello.target_context = Some(remoteops_domain::TargetContext {
+            product_id: "remoteops-hybrid".into(),
+            name: "多通道关闭隔离主机".into(),
+            run_mode: remoteops_domain::AgentRunMode::Interactive,
+            ..Default::default()
+        });
+        agent_hello.managed_enrollment = Some(ManagedAgentEnrollment {
+            target_id: asset.asset.target_id,
+            token: asset.enrollment_token,
+        });
+        let (agent_tx, mut agent_rx) = test_channel();
+        let reg = relay
+            .register_agent(agent_hello.clone(), agent_tx)
+            .await
+            .unwrap();
+        assert!(
+            relay
+                .commit_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+        );
+        assert!(
+            relay
+                .finalize_agent_resume(agent_hello.agent_instance_id, reg.connection_generation)
+                .await
+                .is_some()
+        );
+        let session = relay.state.lock().await.agents[&agent_hello.agent_instance_id].session_id;
+        let native_code = reg.welcome.pairing_code.clone().unwrap();
+
+        // 通道 1（NativeAi）、通道 2（PortalAi）、通道 3（Human）三槽共存。
+        let (native_ai, native_gen, _native_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(
+                    native_ai,
+                    native_gen,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: RequestId::new(),
+                        pairing_code: Some(native_code.clone()),
+                        permission_mode: PermissionMode::ControllerApproved,
+                    },
+                )
+                .await
+                .error
+                .is_none()
+        );
+        let issued = relay
+            .portal_issue(&principal.token, "hybrid-close-1", issue_request())
+            .await
+            .unwrap();
+        let (portal_ai, portal_gen, mut portal_rx) =
+            register_controller(&relay, ControllerKind::Ai).await;
+        assert!(
+            relay
+                .pair_controller(portal_ai, portal_gen, first_pair(&issued.code))
+                .await
+                .error
+                .is_none()
+        );
+        let (human, human_gen, _human_rx) =
+            register_controller(&relay, ControllerKind::Human).await;
+        assert!(
+            relay
+                .pair_controller(
+                    human,
+                    human_gen,
+                    PairRequest {
+                        expected_agent_id: None,
+                        expected_session_id: None,
+                        connection_resume_token: None,
+                        request_id: RequestId::new(),
+                        pairing_code: Some(native_code),
+                        permission_mode: PermissionMode::ReadOnly,
+                    },
+                )
+                .await
+                .error
+                .is_none()
+        );
+        // 清空配对期间发给 Agent 的同步消息，真实打开 Human 桌面流并记录 PortalAi 专属绑定令牌。
+        {
+            relay
+                .state
+                .lock()
+                .await
+                .agents
+                .get_mut(&agent_hello.agent_instance_id)
+                .unwrap()
+                .hello
+                .environment
+                .tools
+                .push(remoteops_domain::ToolProfile {
+                    name: "remoteops-desktop-v1".into(),
+                    available: true,
+                    version: None,
+                });
+        }
+        let human_sender = controller_sender(&relay, human).await;
+        let portal_sender = controller_sender(&relay, portal_ai).await;
+        let native_sender = controller_sender(&relay, native_ai).await;
+        let desktop_stream_id = RequestId::new();
+        relay
+            .desktop_controller(
+                human,
+                human_gen,
+                DesktopEvent {
+                    close_reason: None,
+                    session,
+                    stream: desktop_stream_id,
+                    action: Action::Open,
+                },
+                &human_sender,
+            )
+            .await;
+        assert!(
+            relay.state.lock().await.desktops.contains_key(&session),
+            "测试前置条件：Human 桌面流应真实打开"
+        );
+        while agent_rx.try_recv().is_ok() {}
+        while portal_rx.try_recv().is_ok() {}
+        let portal_binding_token = relay.state.lock().await.session_bindings[&session]
+            .portal_ai
+            .as_ref()
+            .unwrap()
+            .binding_token
+            .clone();
+
+        // PortalAi 调用 close_connection 第一步（RemoteOperation::CloseConnection）：
+        // 多通道共存时绝不得关闭 Human 桌面或向 Agent 转发整会话 CloseConnection。
+        let close_req_id = RequestId::new();
+        relay
+            .forward_controller_request(
+                portal_ai,
+                portal_gen,
+                RemoteRequest {
+                    request_id: close_req_id,
+                    session_id: session,
+                    source: EventSource::Ai,
+                    operation: RemoteOperation::CloseConnection,
+                    approval_id: None,
+                    control_proof: None,
+                    payload_base64: None,
+                },
+                &portal_sender,
+            )
+            .await;
+        let close_reply = portal_rx
+            .try_recv()
+            .expect("多通道下 Relay 应直接回传 CloseConnection 确认");
+        assert!(matches!(
+            close_reply,
+            WireMessage::RemoteResponse(ref resp)
+                if resp.request_id == close_req_id && resp.exit_code == Some(0) && resp.error_code.is_none()
+        ));
+        assert!(
+            agent_rx.try_recv().is_err(),
+            "多通道下绝不得向 Agent 转发整会话 CloseConnection 误伤其他通道终端/串口/工具"
+        );
+        assert!(
+            relay.state.lock().await.desktops.contains_key(&session),
+            "PortalAi 关闭连接绝不得关掉 Human 的活跃桌面流"
+        );
+
+        // PortalAi 紧接着发送 ReleaseSessionRequest：仅向 Agent 投递 PortalAi 绑定令牌撤销，
+        // 完整保留 Human 桌面与 NativeAi 正常下发请求的能力。
+        let rel = relay
+            .release_controller_session(
+                portal_ai,
+                portal_gen,
+                ReleaseSessionRequest {
+                    request_id: RequestId::new(),
+                    session_id: session,
+                },
+            )
+            .await;
+        assert!(rel.released && rel.error.is_none());
+        let mut saw_portal_revoke = false;
+        while let Ok(msg) = agent_rx.try_recv() {
+            if let WireMessage::ControllerBindingRevoked {
+                session_id,
+                binding_token,
+            } = msg
+            {
+                assert_eq!(session_id, session);
+                assert_eq!(binding_token, portal_binding_token);
+                saw_portal_revoke = true;
+            }
+        }
+        assert!(
+            saw_portal_revoke,
+            "释放 PortalAi 后应向 Agent 投递按绑定令牌撤销"
+        );
+        assert!(
+            relay.state.lock().await.desktops.contains_key(&session),
+            "释放 PortalAi 后 Human 桌面仍必须存活"
+        );
+        // 验证通道 1（NativeAi）仍可正常向 Agent 下发只读诊断请求。
+        let native_req_id = RequestId::new();
+        relay
+            .forward_controller_request(
+                native_ai,
+                native_gen,
+                RemoteRequest {
+                    request_id: native_req_id,
+                    session_id: session,
+                    source: EventSource::Ai,
+                    operation: RemoteOperation::GetTargetContext,
+                    approval_id: None,
+                    control_proof: None,
+                    payload_base64: None,
+                },
+                &native_sender,
+            )
+            .await;
+        let mut forwarded_native = false;
+        while let Ok(msg) = agent_rx.try_recv() {
+            if matches!(
+                msg,
+                WireMessage::AuthorizedRemoteRequest(req) if req.request.request_id == native_req_id
+            ) {
+                forwarded_native = true;
+            }
+        }
+        assert!(
+            forwarded_native && relay.state.lock().await.in_flight.contains_key(&native_req_id),
+            "PortalAi 关闭后 NativeAi 通道仍必须可正常下发请求"
+        );
+    }
 }
