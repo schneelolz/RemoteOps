@@ -16,6 +16,7 @@ members = [
     "crates/remoteops-device",
     "crates/remoteops-resources",
     "crates/remoteops-tool-center",
+    "crates/remoteops-tool-runtime",
     "crates/remoteops-application",
     "crates/remoteops-ai",
     "crates/remoteops-i18n",

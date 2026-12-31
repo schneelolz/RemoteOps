@@ -4801,6 +4801,7 @@ dependencies = [
  "remoteops-i18n",
  "remoteops-protocol",
  "remoteops-tool-center",
+ "remoteops-tool-runtime",
  "reqwest",
  "rmcp",
  "rustls",
@@ -5179,6 +5180,21 @@ dependencies = [
  "url",
  "uuid",
  "zip",
+]
+
+[[package]]
+name = "remoteops-tool-runtime"
+version = "0.2.0-preview.5"
+dependencies = [
+ "async-trait",
+ "remoteops-application",
+ "remoteops-domain",
+ "remoteops-protocol",
+ "schemars",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.20",
+ "tokio",
 ]
 
 [[package]]

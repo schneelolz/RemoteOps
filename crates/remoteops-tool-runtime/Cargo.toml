@@ -1,0 +1,27 @@
+[package]
+name = "remoteops-tool-runtime"
+version.workspace = true
+publish = false
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+rust-version.workspace = true
+description = "RemoteOps 协议无关的高层诊断工具运行时与输出契约"
+
+[features]
+default = []
+json-schema = ["dep:schemars"]
+
+[dependencies]
+async-trait.workspace = true
+remoteops-application = { path = "../remoteops-application" }
+remoteops-domain = { path = "../remoteops-domain" }
+remoteops-protocol = { path = "../remoteops-protocol" }
+schemars = { version = "1.0", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true

@@ -26,15 +26,21 @@ use remoteops_application::{
 };
 use remoteops_audit::sha256_bytes;
 use remoteops_domain::{
-    AccessCode, ApprovalId, Capability, ControllerInstanceId, ControllerOwnerId, EventPayload,
-    EventSource, FileTransferId, PermissionMode, PowerAction, RemoteOperation, RequestId,
-    SerialDataBits, SerialExpectRule, SerialFlowControl, SerialLineEnding, SerialParity,
-    SerialSettings, SerialStopBits, SerialTerminalProfile, ServiceAction, SessionId, ShellId,
-    ShellKind, VisualTarget,
+    AccessCode, ApprovalId, ControllerInstanceId, ControllerOwnerId, EventPayload, EventSource,
+    FileTransferId, PermissionMode, PowerAction, RemoteOperation, RequestId, SerialDataBits,
+    SerialExpectRule, SerialFlowControl, SerialLineEnding, SerialParity, SerialSettings,
+    SerialStopBits, SerialTerminalProfile, ServiceAction, SessionId, ShellId, ShellKind,
+    VisualTarget,
 };
 use remoteops_protocol::{
     ControlBasis, ControlProof, ControlSource, ControlStateRequest, ControllerControlMode,
     CredentialEncryptionContext, PROTOCOL_VERSION, SessionControlState, seal_credential,
+};
+use remoteops_tool_runtime::{
+    ActionOutput, ConnectionOutput, ConnectionsOutput, ControlModeOutput, RunReadonlyCommandInput,
+    RuntimeContext, ShellOption as McpShell, TargetInput, TestPortInput as PortInput, ToolRuntime,
+    action_output, connection_output, control_output, error_action_output, is_visual_probe_pending,
+    supports_target_context, unsynced_control_mode_output,
 };
 use rmcp::{
     Json, RoleServer, ServerHandler, ServiceExt,
@@ -822,70 +828,6 @@ struct SetControlModeInput {
     mode: McpControlMode,
 }
 
-#[derive(Debug, Serialize, JsonSchema)]
-struct ControlModeOutput {
-    session_id: String,
-    mode: String,
-    idle_timeout_seconds: Option<u64>,
-    message: String,
-    source: Option<String>,
-    revision: Option<u64>,
-    sync_status: String,
-    expires_at: Option<String>,
-}
-
-/// 两端采用同一份 Relay 确认快照，不把未知状态解释为逐项确认。
-fn control_output(state: &SessionControlState) -> ControlModeOutput {
-    let mode = match state.mode {
-        ControllerControlMode::StepByStep | ControllerControlMode::Expired => "step_by_step",
-        ControllerControlMode::FullAccess => "full_access",
-        ControllerControlMode::ReadOnly => "readonly",
-        ControllerControlMode::ExternalApproval => "external_approval",
-    };
-    let source = state.source.map(|source| {
-        match source {
-            ControlSource::Mcp => "mcp",
-            ControlSource::Local => "local",
-            ControlSource::LocalDefault => "local_default",
-        }
-        .to_owned()
-    });
-    ControlModeOutput {
-        session_id: state.session_id.to_string(),
-        mode: mode.into(),
-        idle_timeout_seconds: (state.mode == ControllerControlMode::FullAccess
-            && state.source == Some(ControlSource::Mcp))
-        .then_some(3600),
-        message: if state.initialization_pending {
-            "现场正在核对默认权限，当前状态尚未完成初始化"
-        } else {
-            match state.mode {
-                ControllerControlMode::FullAccess => match state.source {
-                    Some(ControlSource::Mcp) => "完全控制已确认；成功操作续期，空闲一小时失效",
-                    Some(ControlSource::LocalDefault) => {
-                        "现场默认完全控制已确认；本连接无需 RemoteOps 逐项审批"
-                    }
-                    _ => "现场完全控制已确认；本连接无需 RemoteOps 逐项审批",
-                },
-                ControllerControlMode::ReadOnly => "当前连接仅允许只读操作",
-                ControllerControlMode::ExternalApproval => "当前连接强制要求独立人工审批",
-                ControllerControlMode::Expired => "完全控制已过期，当前逐项确认",
-                ControllerControlMode::StepByStep => "当前逐项确认；修改操作需确认",
-            }
-        }
-        .into(),
-        source,
-        revision: Some(state.revision),
-        sync_status: if state.initialization_pending {
-            "initializing"
-        } else {
-            "synced"
-        }
-        .into(),
-        expires_at: state.expires_at.map(|at| at.to_rfc3339()),
-    }
-}
-
 /// 成功请求续期可改变到期时间，但不能改变授权身份或版本。
 fn control_snapshot_matches(current: &SessionControlState, expected: &SessionControlState) -> bool {
     current.session_id == expected.session_id
@@ -918,12 +860,6 @@ struct TestPromptOutput {
 struct ShellHandle {
     session_id: SessionId,
     shell: ShellKind,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct TargetInput {
-    /// `list_connections` 返回的不可变 `session_id`。
-    session_id: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1020,20 +956,6 @@ struct PairConnectionInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct RunReadonlyCommandInput {
-    /// `list_connections` 返回的不可变 `session_id`。
-    session_id: String,
-    /// 用于本次命令的一次性 Shell。
-    shell: McpShell,
-    /// 白名单中的单条只读查询，最长 4096 字节。不得包含换行、分号、管道、
-    /// 重定向或命令连接符。PowerShell 参数只接受字面量，不支持变量展开、
-    /// 子表达式或脚本块；环境变量可单独查询，例如 `$env:LOCALAPPDATA`。
-    /// 先读取环境变量，再将返回的实际路径作为字面量用于下一次查询；
-    /// 多个目录分别调用，筛选和格式化在控制端完成。
-    command: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 struct RunCommandInput {
     /// `list_connections` 返回的不可变 `session_id`。
     session_id: String,
@@ -1050,26 +972,6 @@ struct RunCommandInput {
     approval_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum McpShell {
-    Cmd,
-    WindowsPowerShell,
-    PowerShell,
-    System,
-}
-
-impl From<McpShell> for ShellKind {
-    fn from(value: McpShell) -> Self {
-        match value {
-            McpShell::Cmd => Self::Cmd,
-            McpShell::WindowsPowerShell => Self::WindowsPowerShell,
-            McpShell::PowerShell => Self::PowerShell,
-            McpShell::System => Self::System,
-        }
-    }
-}
-
 #[derive(Debug, Deserialize, JsonSchema)]
 struct OpenShellInput {
     /// `list_connections` 返回的不可变 `session_id`。
@@ -1084,16 +986,6 @@ struct CloseShellInput {
     session_id: String,
     /// `open_shell` 返回的持久 Shell 标识。
     shell_id: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
-struct PortInput {
-    /// `list_connections` 返回的不可变 `session_id`。
-    session_id: String,
-    /// 从 Agent 所在网络访问的目标主机。
-    host: String,
-    /// TCP 端口。
-    port: u16,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1727,75 +1619,11 @@ impl From<SerialFlowControlInput> for SerialFlowControl {
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
-struct ConnectionOutput {
-    display_name: String,
-    alias: Option<String>,
-    session_id: String,
-    agent_instance_id: String,
-    hostname: String,
-    mac_address: Option<String>,
-    operating_system: String,
-    #[schemars(schema_with = "tool_center_output::any_json_schema")]
-    environment: serde_json::Value,
-    state: String,
-    role: String,
-    permission_mode: String,
-    control_mode: String,
-    control_source: Option<String>,
-    control_revision: Option<u64>,
-    control_sync_status: String,
-    /// 最近一次核对后的权限状态说明，含现场默认授权来源。
-    control_message: Option<String>,
-    /// MCP 本地（控制端）的实际文件交换目录，供 `local_path` 使用；不是 Agent 远端目录。
-    transfer_root: String,
-    /// MCP 本机交换根目录，与旧 `transfer_root` 等值。
-    local_transfer_root: String,
-    /// 由当前 Agent 实时确认的绝对交换目录；旧组件缺失时为空。
-    agent_transfer_root: Option<String>,
-    /// Agent 目录事实状态：reported、stale 或 unknown。
-    agent_transfer_root_status: String,
-    /// 确实支持 SSH 主机密钥管理命令的远端 Agent 程序；不猜测旧组件入口。
-    ssh_trust_cli: Option<String>,
-    capabilities: Vec<String>,
-    /// 图形能力状态：`ready`（交互桌面就绪）、`initializing`（后台探针初始化中，可稍候重试 `observe_window`）或 `unavailable`（无交互桌面或被策略禁用）。
-    visual_status: String,
-    /// 当前目标专用上下文；旧组件缺少字段时明确显示未知。
-    #[schemars(schema_with = "tool_center_output::any_json_schema")]
-    target_context: serde_json::Value,
-    /// 上下文是否已报告或实时刷新失败。
-    target_context_status: String,
-    /// 指引仅为辅助资料，不能覆盖用户授权、硬权限或公共安全要求。
-    guidance_is_advisory: bool,
-    /// 若本机 MCP 版本落后于 Relay 公告的最新版本，给出主动升级提示。
-    mcp_update_notice: Option<String>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
-struct ConnectionsOutput {
-    connections: Vec<ConnectionOutput>,
-    /// 若本机 MCP 版本落后于 Relay 公告的最新版本，给出主动升级提示。
-    mcp_update_notice: Option<String>,
-}
-
-#[derive(Debug, Serialize, JsonSchema)]
 struct ShellOutput {
     session_id: String,
     shell_id: String,
     shell: String,
     message: String,
-}
-
-#[derive(Clone, Debug, Serialize, JsonSchema)]
-struct ActionOutput {
-    status: String,
-    session_id: String,
-    request_id: Option<String>,
-    exit_code: Option<i32>,
-    summary: String,
-    approval_id: Option<String>,
-    sha256: Option<String>,
-    #[schemars(schema_with = "tool_center_output::any_json_schema")]
-    details: Option<serde_json::Value>,
 }
 
 /// `observe_window` 专用结果包装：保留 `ActionOutput` 结构化 JSON 与单文本块契约，
@@ -2123,6 +1951,23 @@ impl RemoteOpsMcp {
         self.relay.ensure_connected().await
     }
 
+    async fn tool_runtime(&self) -> Result<ToolRuntime<RelayClient>, String> {
+        let client = self.require_client().await?;
+        Ok(ToolRuntime::new(
+            client,
+            RuntimeContext::new(self.transfer_root.as_path())
+                .with_update_notice(self.mcp_update_notice()),
+        ))
+    }
+
+    async fn runtime_for_target(
+        &self,
+        session_id: &str,
+    ) -> Result<ToolRuntime<RelayClient>, String> {
+        let _ = parse_session_id(session_id)?;
+        self.tool_runtime().await
+    }
+
     async fn control_mode_reporter(&self) {
         let mut ticker = tokio::time::interval(Duration::from_secs(15));
         loop {
@@ -2169,13 +2014,13 @@ impl RemoteOpsMcp {
         &self,
         Parameters(input): Parameters<TargetInput>,
     ) -> Result<Json<ActionOutput>, String> {
-        self.execute_simple(
-            input.session_id,
-            RemoteOperation::DescribeHostCapabilities,
-            None,
-            None,
-        )
-        .await
+        let output = self
+            .runtime_for_target(&input.session_id)
+            .await?
+            .describe_host_capabilities(input)
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(Json(output))
     }
 
     #[tool(
@@ -2591,30 +2436,15 @@ impl RemoteOpsMcp {
             .require_client()
             .await
             .map_err(ApplicationError::Transport)?;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        loop {
-            let state = client.query_control_state(session_id).await?;
-            if state.initialization_pending && tokio::time::Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-                continue;
-            }
-            return Ok(state);
-        }
+        ToolRuntime::new(client, RuntimeContext::new(self.transfer_root.as_path()))
+            .query_settled_control_state(session_id)
+            .await
     }
 
     async fn control_mode_output(&self, session_id: SessionId) -> ControlModeOutput {
         match self.query_settled_control_state(session_id).await {
             Ok(state) => control_output(&state),
-            Err(error) => ControlModeOutput {
-                session_id: session_id.to_string(),
-                mode: "unsynced".into(),
-                idle_timeout_seconds: None,
-                message: format!("控制模式未同步：{error}"),
-                source: None,
-                revision: None,
-                sync_status: "failed".into(),
-                expires_at: None,
-            },
+            Err(error) => unsynced_control_mode_output(session_id, &error),
         }
     }
     async fn elicit_confirmation(
@@ -2861,29 +2691,14 @@ impl RemoteOpsMcp {
         )
     )]
     async fn list_connections(&self) -> Result<Json<ConnectionsOutput>, String> {
-        let client = self.require_client().await?;
-        let mcp_update_notice = self.mcp_update_notice();
-        let mut connections = Vec::new();
-        for connection in client.list_connections().await {
-            let mut output = connection_output(connection);
-            output.transfer_root = self.transfer_root.display().to_string();
-            output.local_transfer_root.clone_from(&output.transfer_root);
-            let session_id =
-                parse_session_id(&output.session_id).expect("Relay 返回的 session_id 必须有效");
-            let state = self.control_mode_output(session_id).await;
-            output.control_mode = state.mode;
-            output.control_source = state.source;
-            output.control_revision = state.revision;
-            output.control_sync_status = state.sync_status;
-            output.control_message = Some(state.message);
-            output.mcp_update_notice.clone_from(&mcp_update_notice);
-            connections.push(output);
-        }
+        let output = self
+            .tool_runtime()
+            .await?
+            .list_connections()
+            .await
+            .map_err(|error| error.to_string())?;
         self.report_current_control_modes().await;
-        Ok(Json(ConnectionsOutput {
-            connections,
-            mcp_update_notice,
-        }))
+        Ok(Json(output))
     }
 
     /// 在 MCP 运行期间配对一个新 Agent。
@@ -3091,47 +2906,12 @@ impl RemoteOpsMcp {
         &self,
         Parameters(input): Parameters<TargetInput>,
     ) -> Result<Json<ConnectionOutput>, String> {
-        let session_id = parse_session_id(&input.session_id)?;
-        let client = self.require_client().await?;
-        let mut connection = client
-            .list_connections()
+        let output = self
+            .runtime_for_target(&input.session_id)
+            .await?
+            .get_target_info(input)
             .await
-            .into_iter()
-            .find(|connection| connection.session_id == session_id)
-            .ok_or_else(|| "未找到 session_id".to_owned())?;
-        // 运行事实通过专用只读操作刷新；信息查询不会创建或探测图形 Provider。
-        let mut stale = false;
-        if supports_target_context(&connection)
-            && connection.state == remoteops_domain::ConnectionState::Online
-        {
-            if let Ok(context) = client.refresh_target_context(session_id).await {
-                connection.target_context = Some(context);
-            } else {
-                stale = true;
-                if let Some(context) = connection.target_context.as_mut() {
-                    context.facts.interactive_desktop =
-                        remoteops_domain::CapabilityAvailability::Unknown;
-                    context.transfer_root = None;
-                    context.ssh_trust_cli = None;
-                    context.last_desktop_close = None;
-                }
-            }
-        }
-        let mut output = connection_output(connection);
-        if stale {
-            "stale".clone_into(&mut output.target_context_status);
-            output.agent_transfer_root = None;
-            output.ssh_trust_cli = None;
-            "stale".clone_into(&mut output.agent_transfer_root_status);
-            "unavailable".clone_into(&mut output.visual_status);
-        }
-        output.transfer_root = self.transfer_root.display().to_string();
-        output.local_transfer_root.clone_from(&output.transfer_root);
-        let state = self.control_mode_output(session_id).await;
-        output.control_mode = state.mode;
-        output.control_source = state.source;
-        output.control_revision = state.revision;
-        output.control_sync_status = state.sync_status;
+            .map_err(|error| error.to_string())?;
         Ok(Json(output))
     }
 
@@ -3250,25 +3030,13 @@ impl RemoteOpsMcp {
         &self,
         Parameters(input): Parameters<RunReadonlyCommandInput>,
     ) -> Result<Json<ActionOutput>, String> {
-        let session_id = parse_session_id(&input.session_id)?;
-        let shell = self
-            .resolve_shell(session_id, None, Some(input.shell))
-            .await?;
-        let operation = command_operation(shell, input.command, true, None);
-        let result = self
-            .require_client()
+        let output = self
+            .runtime_for_target(&input.session_id)
             .await?
-            .execute(
-                &session_id.to_string(),
-                EventSource::Ai,
-                operation,
-                None,
-                None,
-                None,
-            )
+            .run_readonly_command(input)
             .await
-            .map_err(application_error)?;
-        Ok(Json(action_output(session_id, result)))
+            .map_err(|error| error.to_string())?;
+        Ok(Json(output))
     }
 
     /// 执行一条由 Agent 当前权限模式约束的非只读命令。
@@ -3586,24 +3354,13 @@ impl RemoteOpsMcp {
         &self,
         Parameters(input): Parameters<PortInput>,
     ) -> Result<Json<ActionOutput>, String> {
-        let session_id = parse_session_id(&input.session_id)?;
-        let result = self
-            .require_client()
+        let output = self
+            .runtime_for_target(&input.session_id)
             .await?
-            .execute(
-                &session_id.to_string(),
-                EventSource::Ai,
-                RemoteOperation::TestPort {
-                    host: input.host,
-                    port: input.port,
-                },
-                None,
-                None,
-                None,
-            )
+            .test_port(input)
             .await
-            .map_err(application_error)?;
-        Ok(Json(action_output(session_id, result)))
+            .map_err(|error| error.to_string())?;
+        Ok(Json(output))
     }
 
     /// 创建绑定当前 MCP 生命周期的本地回环 TCP 转发。
@@ -6083,9 +5840,7 @@ fn parse_pair_spec(value: &str) -> Result<PairSpec, String> {
 }
 
 fn parse_session_id(value: &str) -> Result<SessionId, String> {
-    value
-        .parse::<SessionId>()
-        .map_err(|error| error.to_string())
+    remoteops_tool_runtime::parse_session_id(value).map_err(|error| error.to_string())
 }
 
 fn parse_visual_target(value: &str) -> Result<VisualTarget, String> {
@@ -6505,21 +6260,10 @@ async fn ensure_shell_capability(
     session_id: SessionId,
     shell: ShellKind,
 ) -> Result<(), String> {
-    let connection = client
-        .list_connections()
+    ToolRuntime::new(client, RuntimeContext::default())
+        .ensure_shell_capability(session_id, shell)
         .await
-        .into_iter()
-        .find(|connection| connection.session_id == session_id)
-        .ok_or_else(|| "未找到 session_id".to_owned())?;
-    let capability = match shell {
-        ShellKind::Cmd | ShellKind::System => Capability::Cmd,
-        ShellKind::WindowsPowerShell => Capability::WindowsPowerShell,
-        ShellKind::PowerShell => Capability::PowerShell,
-    };
-    if !connection.capabilities.contains(capability) {
-        return Err(format!("目标不支持 {shell:?}"));
-    }
-    Ok(())
+        .map_err(|error| error.to_string())
 }
 
 /// 只接受 Provider 明确确认的 UIA 可用状态，错误对象不代表成功。
@@ -6627,36 +6371,6 @@ fn build_desktop_capabilities_details(mut observation: serde_json::Value) -> ser
     })
 }
 
-fn is_visual_probe_pending(context: Option<&remoteops_domain::TargetContext>) -> bool {
-    context.and_then(remoteops_domain::TargetContext::visual_disabled_reason)
-        == Some("visual_probe_pending")
-}
-
-fn compute_visual_status(
-    reported: bool,
-    context: Option<&remoteops_domain::TargetContext>,
-) -> &'static str {
-    if !reported {
-        return "unavailable";
-    }
-    if context.is_some_and(remoteops_domain::TargetContext::visual_allowed) {
-        "ready"
-    } else if is_visual_probe_pending(context) {
-        "initializing"
-    } else {
-        "unavailable"
-    }
-}
-
-/// 只有新协议且显式报告可识别上下文的目标才支持新查询操作。
-fn supports_target_context(connection: &remoteops_domain::ConnectionDescriptor) -> bool {
-    connection.environment.protocol_version >= 18
-        && connection
-            .target_context
-            .as_ref()
-            .is_some_and(|context| context.validate().is_ok())
-}
-
 /// 仅本次成功刷新的事实可触发只读探测；缓存和未知状态不授予恢复机会。
 fn desktop_probe_context(context: Option<&remoteops_domain::TargetContext>) -> Result<(), &str> {
     let Some(context) = context else {
@@ -6668,93 +6382,6 @@ fn desktop_probe_context(context: Option<&remoteops_domain::TargetContext>) -> R
     Err(context
         .visual_disabled_reason()
         .unwrap_or("host_context_unknown"))
-}
-
-fn connection_output(connection: remoteops_domain::ConnectionDescriptor) -> ConnectionOutput {
-    let reported = supports_target_context(&connection);
-    let visual_allowed = reported
-        && connection
-            .target_context
-            .as_ref()
-            .is_some_and(remoteops_domain::TargetContext::visual_allowed);
-    let mut target_context = if reported {
-        serde_json::to_value(&connection.target_context).unwrap_or(serde_json::Value::Null)
-    } else {
-        serde_json::json!({"schema_version":null,"product_id":"unknown","name":"unknown","version":"unknown",
-            "run_mode":"unknown","facts":{"interactive_desktop":"unknown","source":"unknown","process_session_id":null,"observed_at":null},
-            "capabilities":[],"guidance":[]})
-    };
-    for field in ["product_id", "name", "version"] {
-        if target_context
-            .get(field)
-            .and_then(serde_json::Value::as_str)
-            .is_none_or(str::is_empty)
-        {
-            target_context[field] = "unknown".into();
-        }
-    }
-    let live_context = connection.target_context.as_ref().filter(|context| {
-        reported
-            && context.validate().is_ok()
-            && connection.state == remoteops_domain::ConnectionState::Online
-    });
-    let agent_transfer_root = live_context.and_then(|context| context.transfer_root.clone());
-    let ssh_trust_cli = live_context.and_then(|context| context.ssh_trust_cli.clone());
-    if live_context.is_none()
-        && let Some(fields) = target_context.as_object_mut()
-    {
-        fields.remove("transfer_root");
-        fields.remove("ssh_trust_cli");
-    }
-    let root_status = if agent_transfer_root.is_some() {
-        "reported"
-    } else if reported
-        && connection
-            .target_context
-            .as_ref()
-            .is_some_and(|context| context.transfer_root.is_some())
-    {
-        "stale"
-    } else {
-        "unknown"
-    };
-    ConnectionOutput {
-        display_name: connection.display_name(),
-        alias: connection.alias,
-        session_id: connection.session_id.to_string(),
-        agent_instance_id: connection.agent_instance_id.to_string(),
-        hostname: connection.hostname,
-        mac_address: connection.mac_address,
-        operating_system: connection.operating_system,
-        environment: serde_json::to_value(connection.environment)
-            .unwrap_or_else(|_| serde_json::json!({})),
-        state: format!("{:?}", connection.state).to_lowercase(),
-        role: format!("{:?}", connection.role).to_lowercase(),
-        permission_mode: format!("{:?}", connection.permission_mode).to_lowercase(),
-        control_mode: "unsynced".to_owned(),
-        control_source: None,
-        control_revision: None,
-        control_sync_status: "pending".into(),
-        control_message: None,
-        transfer_root: String::new(),
-        local_transfer_root: String::new(),
-        agent_transfer_root,
-        agent_transfer_root_status: root_status.into(),
-        ssh_trust_cli,
-        target_context,
-        target_context_status: if reported { "reported" } else { "unknown" }.to_owned(),
-        guidance_is_advisory: true,
-        mcp_update_notice: None,
-        visual_status: compute_visual_status(reported, connection.target_context.as_ref())
-            .to_owned(),
-        capabilities: connection
-            .capabilities
-            .iter()
-            .filter(|capability| **capability != Capability::Visual)
-            .map(|capability| format!("{capability:?}").to_lowercase())
-            .chain(visual_allowed.then(|| "visual".to_owned()))
-            .collect(),
-    }
 }
 
 /// 保留兼容组件的任意详情，不因新增结构化字段而丢弃原始回执。
@@ -6996,31 +6623,6 @@ fn visual_unavailable_output(session_id: SessionId, reason: &str) -> ActionOutpu
     }
 }
 
-fn action_output(session_id: SessionId, result: OperationResult) -> ActionOutput {
-    let status = match result.response.error_code.as_deref() {
-        None => "completed",
-        Some("result_unknown") => "unknown",
-        Some(_) => "failed",
-    };
-    let details = result.response.details.or_else(|| {
-        result
-            .response
-            .error_code
-            .as_ref()
-            .map(|code| serde_json::json!({"code":code}))
-    });
-    ActionOutput {
-        status: status.to_owned(),
-        session_id: session_id.to_string(),
-        request_id: Some(result.response.request_id.to_string()),
-        exit_code: result.response.exit_code,
-        summary: result.response.summary,
-        approval_id: None,
-        sha256: result.response.sha256,
-        details,
-    }
-}
-
 /// 保留 Agent 已确认的启动前失败；仅未知结果禁止据此回退。
 fn resource_response_output(
     session_id: SessionId,
@@ -7078,49 +6680,6 @@ fn resource_transport_output(
     }
     output.details = Some(details.into());
     output
-}
-
-fn error_action_output(session_id: SessionId, error: ApplicationError) -> ActionOutput {
-    match error {
-        ApplicationError::ApprovalRequired {
-            approval_id,
-            reason,
-        } => ActionOutput {
-            status: "approval_required".to_owned(),
-            session_id: session_id.to_string(),
-            request_id: None,
-            exit_code: None,
-            summary: reason,
-            approval_id: Some(approval_id.to_string()),
-            sha256: None,
-            details: None,
-        },
-        ApplicationError::OperationTimedOut { request_id } => ActionOutput {
-            status: "unknown".to_owned(),
-            session_id: session_id.to_string(),
-            request_id: Some(request_id.to_string()),
-            exit_code: None,
-            summary: ApplicationError::OperationTimedOut { request_id }.to_string(),
-            approval_id: None,
-            sha256: None,
-            details: Some(serde_json::json!({
-                "code": "remote_operation_timeout",
-                "execution_state": "unknown",
-                "cancellation_confirmed": false,
-                "safe_to_retry": false,
-            })),
-        },
-        other => ActionOutput {
-            status: "failed".to_owned(),
-            session_id: session_id.to_string(),
-            request_id: None,
-            exit_code: None,
-            summary: other.to_string(),
-            approval_id: None,
-            sha256: None,
-            details: None,
-        },
-    }
 }
 
 #[allow(clippy::needless_pass_by_value)]
