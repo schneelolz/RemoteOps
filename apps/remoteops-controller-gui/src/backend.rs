@@ -2132,9 +2132,8 @@ async fn handle_live_command(
                 let serial_context = truncate_chars(serial_context, 16_000);
                 let shared_history = history
                     .iter()
-                    .map(|turn| SharedConversationTurn {
-                        user: turn.user.clone(),
-                        assistant: turn.assistant.clone(),
+                    .map(|turn| {
+                        SharedConversationTurn::text(turn.user.clone(), turn.assistant.clone())
                     })
                     .collect::<Vec<_>>();
                 let mut executor = RemoteSerialTools {
@@ -2159,6 +2158,7 @@ async fn handle_live_command(
                             instructions: shared_serial_ai_instructions(active_language),
                             history: &shared_history,
                             prompt: &prompt,
+                            images: &[],
                             tools: &tools,
                             max_tool_rounds: 8,
                         },
