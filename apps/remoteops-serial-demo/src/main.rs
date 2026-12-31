@@ -874,6 +874,7 @@ async fn main() -> Result<()> {
                             instructions: AI_INSTRUCTIONS,
                             history: &history,
                             prompt: value,
+                            images: &[],
                             tools: &tools,
                             max_tool_rounds: 8,
                         },
@@ -1018,10 +1019,10 @@ fn serial_tools() -> Vec<ToolDefinition> {
 }
 
 fn record_history(history: &mut Vec<ConversationTurn>, user: String, assistant: String) {
-    history.push(ConversationTurn {
-        user: truncate_chars(user, 6_000),
-        assistant: truncate_chars(assistant, 12_000),
-    });
+    history.push(ConversationTurn::text(
+        truncate_chars(user, 6_000),
+        truncate_chars(assistant, 12_000),
+    ));
     while history.len() > MAX_HISTORY_TURNS || history_chars(history) > MAX_HISTORY_CHARS {
         history.remove(0);
     }
