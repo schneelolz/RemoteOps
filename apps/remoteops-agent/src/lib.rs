@@ -3621,7 +3621,7 @@ async fn execute_request(
             }
             // 图形观察与输入响应体包含整屏截图或 UIA 树，已在 RemoteResponse.details 完整返回；
             // 不再重复序列化转义写入 OutputChunk，避免双倍大帧流量冲击连接。
-            if !request.operation.is_visual()
+            if should_emit_details_output_chunk(&request.operation)
                 && let Some(details) = &response.details
             {
                 send_response_event(
@@ -3668,6 +3668,10 @@ async fn execute_request(
         }
     }
     final_terminal
+}
+
+fn should_emit_details_output_chunk(operation: &RemoteOperation) -> bool {
+    !operation.is_visual()
 }
 
 fn cancelled_operation_response(
@@ -11300,8 +11304,32 @@ mod resource_response_tests {
         }
     }
 
+    #[test]
+    fn visual_operations_omit_details_output_chunk_across_all_platforms() {
+        for visual_op in runtime::visual_operations() {
+            assert!(
+                !should_emit_details_output_chunk(&visual_op),
+                "图形操作不得将巨型 details 重复塞入 OutputChunk：{visual_op:?}"
+            );
+        }
+        assert!(should_emit_details_output_chunk(
+            &RemoteOperation::GetTargetContext
+        ));
+        assert!(should_emit_details_output_chunk(
+            &RemoteOperation::TestPort {
+                host: "127.0.0.1".to_owned(),
+                port: 80,
+            }
+        ));
+    }
+
     #[tokio::test]
     async fn visual_observe_omits_duplicate_output_chunk_while_preserving_response_details() {
+        // RuntimeBoundary::snapshot() 实时核验宿主机交互桌面事实，无头 Linux/Session 0 Runner 上
+        // 不允许放行图形请求；仅在有真实交互桌面的宿主上执行完整 execute_request 端到端验证。
+        if remoteops_native_host::collect().interactive_desktop != Some(true) {
+            return;
+        }
         let dir = tempfile::tempdir().unwrap();
         let device = SystemDevice::with_transfer_root(dir.path()).unwrap();
         let (sender, mut receiver) = mpsc::unbounded_channel();
@@ -11332,23 +11360,14 @@ mod resource_response_tests {
             used_credential_envelopes: Arc::new(Mutex::new(BTreeSet::new())),
             visual_provider,
         };
-        assert!(
-            RemoteOperation::VisualObserve {
-                include_screenshot: true,
-                include_ui_tree: true,
-                display_id: None,
-            }
-            .is_visual()
-        );
-        // 使用 VisualWaitFor 避免在无头 Linux/Session 0 CI 中触发 native_facts() 覆写虚拟桌面事实；
-        // 其与 VisualObserve 共享同一 is_visual() 响应分发路径。
         let request = RemoteRequest {
             request_id: RequestId::new(),
             session_id: SessionId::new(),
             source: remoteops_domain::EventSource::Ai,
-            operation: RemoteOperation::VisualWaitFor {
-                condition: r#"{"kind":"window","title":"Desktop"}"#.to_owned(),
-                timeout_millis: 1_000,
+            operation: RemoteOperation::VisualObserve {
+                include_screenshot: true,
+                include_ui_tree: true,
+                display_id: None,
             },
             approval_id: None,
             payload_base64: None,
@@ -11380,9 +11399,8 @@ mod resource_response_tests {
                     saw_response_details = resp
                         .details
                         .as_ref()
-                        .and_then(|d| d.get("provider_instance_id"))
-                        .and_then(serde_json::Value::as_str)
-                        == Some("ready-mock");
+                        .and_then(|d| d.get("screenshot_base64"))
+                        .is_some();
                 }
                 _ => {}
             }
