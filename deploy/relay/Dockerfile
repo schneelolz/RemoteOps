@@ -11,6 +11,7 @@ COPY build ./build
 COPY crates ./crates
 COPY apps ./apps
 COPY tests ./tests
+COPY autopilot ./autopilot
 
 RUN cargo build --release --locked -p remoteops-relay
 

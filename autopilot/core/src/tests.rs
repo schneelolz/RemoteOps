@@ -114,6 +114,28 @@ fn ids_trim_and_reject_empty_or_control_chars() {
     assert!(SessionGeneration::new(u64::MAX).next().is_err());
 }
 
+#[test]
+fn ids_serde_deserialization_validates_empty_whitespace_and_control_chars() {
+    let trimmed: TicketId =
+        serde_json::from_str(r#""  tkt-json-01  ""#).expect("valid json id should trim");
+    assert_eq!(trimmed.as_str(), "tkt-json-01");
+    assert_eq!(
+        serde_json::to_string(&trimmed).expect("serialize id"),
+        r#""tkt-json-01""#
+    );
+
+    for invalid_json in [r#""""#, r#""   ""#, r#""tkt\n001""#, r#""tkt\u00001""#] {
+        assert!(
+            serde_json::from_str::<TicketId>(invalid_json).is_err(),
+            "JSON 反序列化必须拒绝非法 ID：{invalid_json}"
+        );
+        assert!(
+            serde_json::from_str::<ActionId>(invalid_json).is_err(),
+            "JSON 反序列化必须拒绝非法 ActionId：{invalid_json}"
+        );
+    }
+}
+
 // ============================================================================
 // 2. 脱敏控制码 RemoteAccessCode 与重试生命周期测试
 // ============================================================================
@@ -238,6 +260,30 @@ fn ephemeral_access_code_supports_retry_before_explicit_disposal_or_expiry() {
         })
     );
     assert_eq!(expiring.state(), AccessCodeLifecycle::Expired);
+    assert!(!expiring.has_secret_in_memory());
+
+    // 重试次数耗尽时立即擦除底层明文并将状态置为 Exhausted，后续调用直接返回 Unavailable。
+    let code3 = RemoteAccessCode::parse("987654321").expect("valid code");
+    let mut exhausting = EphemeralAccessCode::new(code3, expires_at, 2);
+    assert!(exhausting.borrow_for_attempt(now).is_ok());
+    assert!(
+        exhausting
+            .borrow_for_attempt(now + Duration::seconds(1))
+            .is_ok()
+    );
+    assert!(exhausting.has_secret_in_memory());
+    assert_eq!(
+        exhausting.borrow_for_attempt(now + Duration::seconds(2)),
+        Err(AccessCodeLifecycleError::RetryBudgetExhausted { max_attempts: 2 })
+    );
+    assert_eq!(exhausting.state(), AccessCodeLifecycle::Exhausted);
+    assert!(!exhausting.has_secret_in_memory());
+    assert_eq!(
+        exhausting.borrow_for_attempt(now + Duration::seconds(3)),
+        Err(AccessCodeLifecycleError::Unavailable {
+            state: AccessCodeLifecycle::Exhausted,
+        })
+    );
 }
 
 // ============================================================================

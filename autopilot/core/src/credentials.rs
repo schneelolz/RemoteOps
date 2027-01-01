@@ -126,6 +126,8 @@ pub enum AccessCodeLifecycle {
     Consumed,
     /// 已超过有效期并自动擦除凭据。
     Expired,
+    /// 配对重试次数已耗尽并自动擦除凭据。
+    Exhausted,
     /// 已被调用方主动放弃并显式擦除凭据。
     Disposed,
 }
@@ -209,6 +211,7 @@ impl EphemeralAccessCode {
     /// 借用凭据以执行一次配对尝试。
     ///
     /// 若凭据已过期，会立即擦除底层明文并将状态置为 [`AccessCodeLifecycle::Expired`]；
+    /// 若重试次数已耗尽，会立即擦除底层明文并将状态置为 [`AccessCodeLifecycle::Exhausted`]；
     /// 若仍在有效期内且尚有重试额度，则递增尝试计数并返回不可变引用，
     /// 以便适配器在遇到瞬时网络错误时继续重试，直至配对成功或主动销毁。
     ///
@@ -233,6 +236,8 @@ impl EphemeralAccessCode {
         }
 
         if self.attempts >= self.max_attempts {
+            self.wipe_inner();
+            self.state = AccessCodeLifecycle::Exhausted;
             return Err(AccessCodeLifecycleError::RetryBudgetExhausted {
                 max_attempts: self.max_attempts,
             });
@@ -263,6 +268,11 @@ impl EphemeralAccessCode {
         if let Some(code) = self.code.take() {
             code.dispose();
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn has_secret_in_memory(&self) -> bool {
+        self.code.is_some()
     }
 }
 
