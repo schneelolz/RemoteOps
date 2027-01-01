@@ -12,9 +12,9 @@ pub mod types;
 
 pub use types::{
     CreateTicketRequest, DEFAULT_SHORT_WAIT_THRESHOLD_MS, EmergencyStopOutcome, EngineError,
-    RunUntilPausedOutcome, StepOutcome, TOOL_CONTEXT_BOOTSTRAP, TOOL_CONTEXT_READ,
-    TOOL_CONTEXT_SEARCH, TOOL_FINISH_TICKET, TOOL_RECONCILE_UNKNOWN_ACTION, TOOL_REMOTE_ACTION,
-    TOOL_REQUEST_CONTEXT_SELECTION, TOOL_REQUEST_USER_INFO, WaitTimeoutOutcome,
+    RestartRecoveryOutcome, RunUntilPausedOutcome, StepOutcome, TOOL_CONTEXT_BOOTSTRAP,
+    TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH, TOOL_FINISH_TICKET, TOOL_RECONCILE_UNKNOWN_ACTION,
+    TOOL_REMOTE_ACTION, TOOL_REQUEST_CONTEXT_SELECTION, TOOL_REQUEST_USER_INFO, WaitTimeoutOutcome,
     builtin_tool_definitions, compute_action_fingerprint,
 };
 
@@ -374,6 +374,46 @@ impl AutopilotEngine {
         }
 
         Ok(updated)
+    }
+
+    /// 进程重启后的单工单启动恢复入口。
+    ///
+    /// 依次执行：
+    /// 1. 沿用崩溃恢复逻辑将遗留 `Executing` 写操作原子收敛为 `Unknown`（只读动作收敛为 `Cancelled`），绝不自动重放；
+    /// 2. 检查持久化的 `remote_session.status`：若为 `Active`、`Releasing` 或 `Pairing`，
+    ///    绝不盲信进程重启后内存中的远端绑定仍存活，尝试最佳努力 `remote.release` 后仅在明确返回
+    ///    `ControlConfirmation::Confirmed` 时收敛为 `None`，否则诚实收敛为 `Uncertain`，并保留
+    ///    `checkpoint.target_device_id` 防后续换码续跑连错机器。
+    ///
+    /// 对已无遗留执行中动作且远端会话处于 `None`/`Uncertain` 的工单完全幂等（不产生多余写入）。
+    ///
+    /// # Errors
+    ///
+    /// 当工单不存在、状态迁移非法或存储层提交失败时返回 [`EngineError`]。
+    pub async fn recover_after_restart(
+        &self,
+        ticket_id: &TicketId,
+    ) -> Result<RestartRecoveryOutcome, EngineError> {
+        let mut loaded = self.load_ticket_state(ticket_id).await?;
+
+        let recovered_unknown_action_ids = match self
+            .recover_lingering_executing_actions(&mut loaded)
+            .await?
+        {
+            Some(StepOutcome::RecoveredUnknownActions { action_ids, .. }) => action_ids,
+            _ => Vec::new(),
+        };
+
+        let remote_session_recovered = self
+            .recover_remote_session_after_restart(&mut loaded)
+            .await?;
+
+        Ok(RestartRecoveryOutcome {
+            recovered_unknown_action_ids,
+            remote_session_recovered,
+            remote_session_status: loaded.ticket.remote_session.status,
+            revision: loaded.ticket.revision,
+        })
     }
 
     /// 确定性单步推进指定工单。

@@ -309,6 +309,19 @@ pub struct EmergencyStopOutcome {
     pub notification_error: Option<NotificationError>,
 }
 
+/// 进程重启后的单工单恢复结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartRecoveryOutcome {
+    /// 本次恢复将遗留 `Executing` 写操作安全收敛为 `Unknown` 的动作 ID 列表。
+    pub recovered_unknown_action_ids: Vec<ActionId>,
+    /// 本次恢复是否更新了持久化远端会话状态（例如 `Active`/`Releasing`/`Pairing` 收敛）。
+    pub remote_session_recovered: bool,
+    /// 恢复完成后远端会话的当前状态。
+    pub remote_session_status: RemoteSessionStatus,
+    /// 恢复完成后工单的最新乐观锁版本号。
+    pub revision: Revision,
+}
+
 /// 核心编排引擎错误。
 #[derive(Debug, Error)]
 pub enum EngineError {

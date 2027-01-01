@@ -6,13 +6,14 @@ use common::{
     MockRemoteExecutor,
 };
 use remoteops_autopilot_core::{
-    AccessCodeLifecycle, ActionFingerprint, ActionKind, ActionRecord, ActionStatus, ApprovalId,
-    ApprovalRecord, ApprovalSource, ApprovalValidationError, AttachmentRef, AutopilotEngine,
-    CircuitBreakerLimits, Clock, CloseOutcome, ContextScope, ContextSourceId, ControlConfirmation,
-    CostEstimate, CreateTicketRequest, DEFAULT_SHORT_WAIT_THRESHOLD_MS, DeviceId, EngineError,
-    EphemeralAccessCode, HumanResolutionConfirmation, IdempotencyKey, ModelCallOutcome,
-    ModelDataScope, ModelError, ModelProfileId, NotificationError, PermissionLevel, PolicyRuleSet,
-    ReasoningEffort, ReleaseOutcome, RemoteAccessCode, RemoteError, RemoteInteractionState,
+    AccessCodeLifecycle, ActionFingerprint, ActionId, ActionKind, ActionRecord, ActionStatus,
+    ApprovalId, ApprovalRecord, ApprovalSource, ApprovalValidationError, AttachmentRef,
+    AutopilotEngine, CircuitBreakerLimits, Clock, CloseOutcome, ContextScope, ContextSourceId,
+    ControlConfirmation, CostEstimate, CreateTicketRequest, DEFAULT_SHORT_WAIT_THRESHOLD_MS,
+    DeviceId, EngineError, EphemeralAccessCode, HumanResolutionConfirmation, IdempotencyKey,
+    ModelCallOutcome, ModelDataScope, ModelError, ModelProfileId, NotificationError,
+    PermissionLevel, PolicyRuleSet, ReasoningEffort, ReleaseOutcome, RemoteAccessCode,
+    RemoteChannelKind, RemoteError, RemoteInteractionState, RemoteSessionRecord,
     RemoteSessionStatus, SessionGeneration, SessionId, StepOutcome, StoreError,
     TOOL_CONTEXT_BOOTSTRAP, TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH, TOOL_FINISH_TICKET,
     TOOL_REMOTE_ACTION, TOOL_REQUEST_CONTEXT_SELECTION, TOOL_REQUEST_USER_INFO, TicketId,
@@ -2036,4 +2037,244 @@ async fn scenario_16_approved_action_blocked_by_unreconciled_unknown_write_witho
         saved_appr.consumed_at.is_none(),
         "被门禁拦截的已批准动作绝不可消费其审批记录"
     );
+}
+
+// ============================================================================
+// 剧本 17：进程重启恢复（Running+Executing+Active / Waiting+Active / Pairing / Already None 幂等）
+// ============================================================================
+
+#[tokio::test]
+async fn scenario_17_recover_after_restart_running_executing_and_active_session_uncertain() {
+    let h = TestHarness::new();
+    let model = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    h.engine
+        .register_model(model as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+
+    let ticket = h
+        .engine
+        .create_ticket(base_ticket_request("m1", PermissionLevel::FullAccess))
+        .await
+        .expect("create");
+
+    // 模拟崩溃前状态：Running + 遗留 Executing 写动作 + Active 远端会话。
+    let mut crashed_write = make_crashed_write("act-restart-exec-1", h.clock.now());
+    crashed_write.status = ActionStatus::Executing;
+    h.store
+        .inject_crashed_executing_action(&ticket.ticket_id, &crashed_write);
+
+    let mut active_session = RemoteSessionRecord::disconnected();
+    active_session.begin_pairing().expect("pairing");
+    active_session
+        .mark_active(
+            SessionId::new("sess-lost-after-restart").expect("sess"),
+            SessionGeneration::new(7),
+            DeviceId::new("dev-pos-17").expect("dev"),
+            RemoteChannelKind::NativeAi,
+            h.clock.now(),
+        )
+        .expect("active");
+    h.store
+        .inject_remote_session(&ticket.ticket_id, active_session);
+
+    // 模拟重启后远端执行器已丢失内存绑定，release 返回 SessionReplaced。
+    h.remote.set_release_error(RemoteError::SessionReplaced);
+
+    let outcome = h
+        .engine
+        .recover_after_restart(&ticket.ticket_id)
+        .await
+        .expect("recover_after_restart");
+
+    assert_eq!(
+        outcome.recovered_unknown_action_ids,
+        vec![ActionId::new("act-restart-exec-1").expect("aid")]
+    );
+    assert!(outcome.remote_session_recovered);
+    assert_eq!(
+        outcome.remote_session_status,
+        RemoteSessionStatus::Uncertain
+    );
+
+    let updated = h
+        .store
+        .load_ticket(&ticket.ticket_id)
+        .await
+        .expect("load")
+        .expect("exists");
+    assert_eq!(updated.status, TicketStatus::Running);
+    assert_eq!(
+        updated.remote_session.status,
+        RemoteSessionStatus::Uncertain
+    );
+    assert!(matches!(
+        updated.remote_session.release_outcome,
+        Some(ReleaseOutcome::Uncertain { ref reason })
+            if reason.contains("worker_restart_lost_in_memory_binding")
+    ));
+
+    let cp = h
+        .store
+        .load_checkpoint(&ticket.ticket_id)
+        .await
+        .expect("cp")
+        .expect("exists");
+    assert!(cp.has_unreconciled_unknown_write());
+    assert_eq!(
+        cp.target_device_id.as_ref().map(DeviceId::as_str),
+        Some("dev-pos-17"),
+        "重启恢复必须保留 target_device_id 防后续换码续跑连错机器"
+    );
+
+    // 再次调用应完全幂等，不产生额外 revision 递增。
+    let rev_before = updated.revision;
+    let second = h
+        .engine
+        .recover_after_restart(&ticket.ticket_id)
+        .await
+        .expect("idempotent second call");
+    assert_eq!(second.recovered_unknown_action_ids, Vec::<ActionId>::new());
+    assert!(!second.remote_session_recovered);
+    assert_eq!(second.revision, rev_before);
+}
+
+#[tokio::test]
+async fn scenario_18_recover_after_restart_waiting_active_confirmed() {
+    let h = TestHarness::new();
+    let model = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    model.push_tool_call(
+        tool_call(
+            "ask-18",
+            TOOL_REQUEST_USER_INFO,
+            json!({ "prompt": "等待补充截图" }),
+        ),
+        5_000,
+        0,
+    );
+    h.engine
+        .register_model(model as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+
+    // Waiting + Active：当远端 release 明确返回 Confirmed 时，才收敛为 None 并清空 session_id，保留 target_device_id。
+    let t1 = h
+        .engine
+        .create_ticket(base_ticket_request("m1", PermissionLevel::ReadOnly))
+        .await
+        .expect("create t1");
+    let step1 = h.engine.step(&t1.ticket_id).await.expect("step to waiting");
+    assert!(matches!(
+        step1,
+        StepOutcome::Waiting {
+            reason: WaitingReason::NeedInfo,
+            ..
+        }
+    ));
+
+    let mut active_session = RemoteSessionRecord::disconnected();
+    active_session.begin_pairing().expect("pairing");
+    active_session
+        .mark_active(
+            SessionId::new("sess-confirmable").expect("sess"),
+            SessionGeneration::new(3),
+            DeviceId::new("dev-waiting-18").expect("dev"),
+            RemoteChannelKind::NativeAi,
+            h.clock.now(),
+        )
+        .expect("active");
+    h.store.inject_remote_session(&t1.ticket_id, active_session);
+
+    let r1 = h
+        .engine
+        .recover_after_restart(&t1.ticket_id)
+        .await
+        .expect("recover t1");
+    assert_eq!(r1.recovered_unknown_action_ids, Vec::<ActionId>::new());
+    assert!(r1.remote_session_recovered);
+    assert_eq!(r1.remote_session_status, RemoteSessionStatus::None);
+
+    let loaded_t1 = h
+        .store
+        .load_ticket(&t1.ticket_id)
+        .await
+        .expect("load t1")
+        .expect("exists");
+    assert_eq!(
+        loaded_t1.status,
+        TicketStatus::Waiting(WaitingReason::NeedInfo)
+    );
+    assert_eq!(loaded_t1.remote_session.status, RemoteSessionStatus::None);
+    assert_eq!(
+        loaded_t1.remote_session.release_outcome,
+        Some(ReleaseOutcome::Confirmed)
+    );
+    let cp1 = h
+        .store
+        .load_checkpoint(&t1.ticket_id)
+        .await
+        .expect("cp1")
+        .expect("exists");
+    assert!(cp1.session_id.is_none());
+    assert!(cp1.session_generation.is_none());
+    assert_eq!(
+        cp1.target_device_id.as_ref().map(DeviceId::as_str),
+        Some("dev-waiting-18")
+    );
+}
+
+#[tokio::test]
+async fn scenario_19_recover_after_restart_pairing_reset_and_already_none_idempotent() {
+    let h = TestHarness::new();
+    let model = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    h.engine
+        .register_model(model as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+
+    // 1. 遗留 Pairing（尚未拿到 session_id）：安全重置回 None。
+    let t2 = h
+        .engine
+        .create_ticket(base_ticket_request("m1", PermissionLevel::ReadOnly))
+        .await
+        .expect("create t2");
+    let mut pairing_session = RemoteSessionRecord::disconnected();
+    pairing_session.begin_pairing().expect("pairing");
+    h.store
+        .inject_remote_session(&t2.ticket_id, pairing_session);
+    let r2 = h
+        .engine
+        .recover_after_restart(&t2.ticket_id)
+        .await
+        .expect("recover t2");
+    assert!(r2.remote_session_recovered);
+    assert_eq!(r2.remote_session_status, RemoteSessionStatus::None);
+
+    // 2. Already None：完全幂等，零写入、零释放调用。
+    let t3 = h
+        .engine
+        .create_ticket(base_ticket_request("m1", PermissionLevel::ReadOnly))
+        .await
+        .expect("create t3");
+    let rev3 = t3.revision;
+    let release_calls_before = h.remote.release_call_count();
+    let r3 = h
+        .engine
+        .recover_after_restart(&t3.ticket_id)
+        .await
+        .expect("recover t3");
+    assert_eq!(r3.recovered_unknown_action_ids, Vec::<ActionId>::new());
+    assert!(!r3.remote_session_recovered);
+    assert_eq!(r3.remote_session_status, RemoteSessionStatus::None);
+    assert_eq!(r3.revision, rev3);
+    assert_eq!(h.remote.release_call_count(), release_calls_before);
 }

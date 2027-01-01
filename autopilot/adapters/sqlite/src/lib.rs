@@ -26,8 +26,8 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use remoteops_autopilot_core::{
     ActionRecord, ApprovalId, ApprovalRecord, Checkpoint, CommitStepRequest, CommitStepResult,
-    EventSeq, IdempotencyKey, RemoteSessionRecord, StoreError, TicketEvent, TicketId, TicketRecord,
-    TicketStore,
+    EventSeq, IdempotencyKey, RemoteSessionRecord, StoreError, TicketCatalog, TicketEvent,
+    TicketId, TicketListPage, TicketListQuery, TicketRecord, TicketStore,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -188,5 +188,12 @@ impl TicketStore for SqliteTicketStore {
         idempotency_key: &IdempotencyKey,
     ) -> Result<Option<CommitStepResult>, StoreError> {
         self.with_conn(|conn| store::lookup_commit_tx(conn, ticket_id, idempotency_key))
+    }
+}
+
+#[async_trait]
+impl TicketCatalog for SqliteTicketStore {
+    async fn list_tickets(&self, query: TicketListQuery) -> Result<TicketListPage, StoreError> {
+        self.with_conn(|conn| store::list_tickets_tx(conn, &query))
     }
 }

@@ -12,7 +12,8 @@ use chrono::{DateTime, Utc};
 use remoteops_autopilot_core::{
     ActionRecord, ApprovalId, ApprovalRecord, Checkpoint, CommitStepRequest, CommitStepResult,
     EventSeq, IdempotencyKey, RemoteSessionRecord, RemoteSessionStatus, Revision,
-    SessionGeneration, StoreError, TicketEvent, TicketId, TicketRecord, TicketStatus,
+    SessionGeneration, StoreError, TicketEvent, TicketId, TicketListPage, TicketListQuery,
+    TicketRecord, TicketStatus, TicketStatusFilter,
 };
 use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 
@@ -222,6 +223,255 @@ pub(crate) fn load_ticket_tx(
         created_at: decode_timestamp(&created_at_raw, "tickets.created_at")?,
         updated_at: decode_timestamp(&updated_at_raw, "tickets.updated_at")?,
     }))
+}
+
+type RawTicketSummaryRow = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    i64,
+    String,
+    String,
+    Option<RawRemoteSessionColumns>,
+);
+
+fn parse_ticket_summary_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawTicketSummaryRow> {
+    let rs_row_id: Option<i64> = row.get(8)?;
+    let remote_raw = if rs_row_id.is_some() {
+        Some(RawRemoteSessionColumns {
+            session_id: row.get(9)?,
+            generation: row.get(10)?,
+            target_device_id: row.get(11)?,
+            channel_kind_json: row.get(12)?,
+            status: row.get(13)?,
+            connected_at: row.get(14)?,
+            released_at: row.get(15)?,
+            release_outcome_json: row.get(16)?,
+        })
+    } else {
+        None
+    };
+
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+        row.get(6)?,
+        row.get(7)?,
+        remote_raw,
+    ))
+}
+
+fn decode_ticket_summary_row(
+    raw: RawTicketSummaryRow,
+) -> Result<(TicketRecord, String), StoreError> {
+    let (
+        ticket_id_raw,
+        run_id_raw,
+        status_json,
+        human_conf_raw,
+        revision_raw,
+        last_seq_raw,
+        created_at_raw,
+        updated_at_raw,
+        remote_raw,
+    ) = raw;
+
+    let status: TicketStatus =
+        serde_json::from_str(&status_json).map_err(SqliteStoreError::from)?;
+    let remote_session = match remote_raw {
+        Some(cols) => decode_remote_session(cols)?,
+        None => RemoteSessionRecord::disconnected(),
+    };
+    let ticket = TicketRecord {
+        ticket_id: decode_ticket_id(&ticket_id_raw)?,
+        active_run_id: decode_run_id(&run_id_raw)?,
+        status,
+        human_confirmation: decode_human_confirmation(&human_conf_raw)?,
+        revision: decode_revision(revision_raw, "tickets.revision")?,
+        last_event_seq: decode_event_seq(last_seq_raw, "tickets.last_event_seq")?,
+        remote_session,
+        created_at: decode_timestamp(&created_at_raw, "tickets.created_at")?,
+        updated_at: decode_timestamp(&updated_at_raw, "tickets.updated_at")?,
+    };
+    Ok((ticket, updated_at_raw))
+}
+
+fn encode_ticket_cursor(updated_at_raw: &str, ticket_id: &TicketId) -> String {
+    format!("{updated_at_raw}|{}", ticket_id.as_str())
+}
+
+fn decode_ticket_cursor(raw: &str) -> Result<(String, String), StoreError> {
+    let Some((ts_part, id_part)) = raw.split_once('|') else {
+        return Err(StoreError::InvalidState(
+            "无效的工单分页游标格式（缺少时间戳与工单 ID 分隔符）".to_owned(),
+        ));
+    };
+    let parsed_ts = decode_timestamp(ts_part, "cursor.updated_at")
+        .map_err(|err| StoreError::InvalidState(format!("无效的工单分页游标时间戳：{err}")))?;
+    let parsed_id = TicketId::new(id_part)
+        .map_err(|err| StoreError::InvalidState(format!("无效的工单分页游标工单 ID：{err}")))?;
+    Ok((encode_timestamp(parsed_ts), parsed_id.as_str().to_owned()))
+}
+
+/// 按 `(updated_at DESC, ticket_id DESC)` 稳定游标分页列出工单主记录（绝不加载事件流、快照或附件）。
+pub(crate) fn list_tickets_tx(
+    conn: &Connection,
+    query: &TicketListQuery,
+) -> Result<TicketListPage, StoreError> {
+    let limit = query.normalized_limit();
+    let mut scan_cursor = match query.cursor.as_deref() {
+        Some(raw) => Some(decode_ticket_cursor(raw)?),
+        None => None,
+    };
+    let require_active_remote =
+        matches!(query.status_filter, TicketStatusFilter::ActiveRemoteSession);
+    let batch_size = if matches!(
+        query.status_filter,
+        TicketStatusFilter::All | TicketStatusFilter::ActiveRemoteSession
+    ) {
+        limit + 1
+    } else {
+        (limit + 1).max(64)
+    };
+    let batch_limit_i64 = i64::try_from(batch_size).unwrap_or(i64::MAX);
+
+    let mut matched: Vec<(TicketRecord, String)> = Vec::with_capacity(limit + 1);
+
+    loop {
+        let batch = fetch_ticket_catalog_batch(
+            conn,
+            scan_cursor.as_ref(),
+            require_active_remote,
+            batch_limit_i64,
+        )?;
+        let fetched_len = batch.len();
+        if fetched_len == 0 {
+            break;
+        }
+
+        for (ticket, updated_at_raw) in batch {
+            scan_cursor = Some((updated_at_raw.clone(), ticket.ticket_id.as_str().to_owned()));
+            if query.status_filter.matches(&ticket) {
+                matched.push((ticket, updated_at_raw));
+                if matched.len() > limit {
+                    break;
+                }
+            }
+        }
+
+        if matched.len() > limit || fetched_len < batch_size {
+            break;
+        }
+    }
+
+    let has_more = matched.len() > limit;
+    if has_more {
+        matched.truncate(limit);
+    }
+    let next_cursor = if has_more {
+        matched
+            .last()
+            .map(|(ticket, updated_raw)| encode_ticket_cursor(updated_raw, &ticket.ticket_id))
+    } else {
+        None
+    };
+
+    Ok(TicketListPage {
+        items: matched.into_iter().map(|(ticket, _)| ticket).collect(),
+        has_more,
+        next_cursor,
+    })
+}
+
+fn fetch_ticket_catalog_batch(
+    conn: &Connection,
+    cursor: Option<&(String, String)>,
+    require_active_remote: bool,
+    limit_i64: i64,
+) -> Result<Vec<(TicketRecord, String)>, StoreError> {
+    let sql = match (cursor.is_some(), require_active_remote) {
+        (false, false) => {
+            "SELECT
+                t.ticket_id, t.active_run_id, t.status_json, t.human_confirmation,
+                t.revision, t.last_event_seq, t.created_at, t.updated_at,
+                rs.id, rs.session_id, rs.generation, rs.target_device_id,
+                rs.channel_kind_json, rs.status, rs.connected_at, rs.released_at,
+                rs.release_outcome_json
+             FROM tickets t
+             LEFT JOIN remote_sessions rs
+                ON rs.ticket_id = t.ticket_id AND rs.is_current = 1
+             ORDER BY t.updated_at DESC, t.ticket_id DESC
+             LIMIT ?1"
+        }
+        (false, true) => {
+            "SELECT
+                t.ticket_id, t.active_run_id, t.status_json, t.human_confirmation,
+                t.revision, t.last_event_seq, t.created_at, t.updated_at,
+                rs.id, rs.session_id, rs.generation, rs.target_device_id,
+                rs.channel_kind_json, rs.status, rs.connected_at, rs.released_at,
+                rs.release_outcome_json
+             FROM tickets t
+             INNER JOIN remote_sessions rs
+                ON rs.ticket_id = t.ticket_id AND rs.is_current = 1 AND rs.status = 'active'
+             ORDER BY t.updated_at DESC, t.ticket_id DESC
+             LIMIT ?1"
+        }
+        (true, false) => {
+            "SELECT
+                t.ticket_id, t.active_run_id, t.status_json, t.human_confirmation,
+                t.revision, t.last_event_seq, t.created_at, t.updated_at,
+                rs.id, rs.session_id, rs.generation, rs.target_device_id,
+                rs.channel_kind_json, rs.status, rs.connected_at, rs.released_at,
+                rs.release_outcome_json
+             FROM tickets t
+             LEFT JOIN remote_sessions rs
+                ON rs.ticket_id = t.ticket_id AND rs.is_current = 1
+             WHERE (t.updated_at < ?1 OR (t.updated_at = ?1 AND t.ticket_id < ?2))
+             ORDER BY t.updated_at DESC, t.ticket_id DESC
+             LIMIT ?3"
+        }
+        (true, true) => {
+            "SELECT
+                t.ticket_id, t.active_run_id, t.status_json, t.human_confirmation,
+                t.revision, t.last_event_seq, t.created_at, t.updated_at,
+                rs.id, rs.session_id, rs.generation, rs.target_device_id,
+                rs.channel_kind_json, rs.status, rs.connected_at, rs.released_at,
+                rs.release_outcome_json
+             FROM tickets t
+             INNER JOIN remote_sessions rs
+                ON rs.ticket_id = t.ticket_id AND rs.is_current = 1 AND rs.status = 'active'
+             WHERE (t.updated_at < ?1 OR (t.updated_at = ?1 AND t.ticket_id < ?2))
+             ORDER BY t.updated_at DESC, t.ticket_id DESC
+             LIMIT ?3"
+        }
+    };
+
+    let mut stmt = conn.prepare(sql).map_err(SqliteStoreError::from)?;
+    let raw_rows: Vec<RawTicketSummaryRow> = if let Some((cursor_ts, cursor_id)) = cursor {
+        stmt.query_map(
+            params![cursor_ts, cursor_id, limit_i64],
+            parse_ticket_summary_row,
+        )
+        .map_err(SqliteStoreError::from)?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(SqliteStoreError::from)?
+    } else {
+        stmt.query_map(params![limit_i64], parse_ticket_summary_row)
+            .map_err(SqliteStoreError::from)?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(SqliteStoreError::from)?
+    };
+
+    raw_rows
+        .into_iter()
+        .map(decode_ticket_summary_row)
+        .collect()
 }
 
 /// 读取工单最新 `Checkpoint`。

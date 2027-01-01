@@ -119,6 +119,125 @@ impl AutopilotEngine {
         }))
     }
 
+    pub(super) async fn recover_remote_session_after_restart(
+        &self,
+        loaded: &mut LoadedTicketState,
+    ) -> Result<bool, EngineError> {
+        let current_status = loaded.ticket.remote_session.status;
+        if !matches!(
+            current_status,
+            RemoteSessionStatus::Active
+                | RemoteSessionStatus::Releasing
+                | RemoteSessionStatus::Pairing
+        ) {
+            return Ok(false);
+        }
+
+        let now = self.clock.now();
+        let mut updated_session = loaded.ticket.remote_session.clone();
+        let recovery_reason = match current_status {
+            RemoteSessionStatus::Active | RemoteSessionStatus::Releasing => {
+                self.recover_active_or_releasing_session(
+                    &mut updated_session,
+                    &mut loaded.checkpoint,
+                    current_status,
+                    now,
+                )
+                .await?
+            }
+            RemoteSessionStatus::Pairing => {
+                recover_interrupted_pairing(&mut updated_session, &mut loaded.checkpoint, now)?
+            }
+            RemoteSessionStatus::None | RemoteSessionStatus::Uncertain => return Ok(false),
+        };
+
+        // 无论收敛为 None 还是 Uncertain，均保留 checkpoint.target_device_id，防止后续换码续跑连错机器。
+        let mut seq = loaded.ticket.last_event_seq;
+        let event = next_event(
+            &loaded.ticket.ticket_id,
+            &loaded.ticket.active_run_id,
+            &mut seq,
+            EVENT_REMOTE_SESSION_CHANGED,
+            &json!({
+                "from_status": current_status,
+                "status": updated_session.status,
+                "session_id": updated_session.session_id,
+                "generation": updated_session.generation,
+                "target_device_id": updated_session.target_device_id,
+                "release_outcome": updated_session.release_outcome,
+                "reason": recovery_reason,
+            }),
+            now,
+        )?;
+
+        let _ = self
+            .commit_step_simple(
+                loaded,
+                None,
+                Some(updated_session),
+                vec![event],
+                Vec::new(),
+                Vec::new(),
+                seq,
+                now,
+            )
+            .await?;
+
+        Ok(true)
+    }
+
+    async fn recover_active_or_releasing_session(
+        &self,
+        updated_session: &mut crate::state::RemoteSessionRecord,
+        checkpoint: &mut crate::checkpoint::Checkpoint,
+        current_status: RemoteSessionStatus,
+        now: DateTime<Utc>,
+    ) -> Result<String, EngineError> {
+        let Some(session_id) = updated_session.session_id.clone() else {
+            let detail = "worker_restart_lost_in_memory_binding: missing_session_id".to_owned();
+            updated_session.transition_status(RemoteSessionStatus::Uncertain)?;
+            updated_session.released_at = Some(now);
+            updated_session.release_outcome = Some(ReleaseOutcome::Uncertain {
+                reason: detail.clone(),
+            });
+            return Ok(detail);
+        };
+
+        let generation = updated_session.generation;
+        if current_status == RemoteSessionStatus::Active {
+            updated_session.begin_release()?;
+        }
+
+        match self.remote.release(&session_id, generation).await {
+            Ok(ControlConfirmation::Confirmed { confirmed_at, .. }) => {
+                updated_session.finish_release(ReleaseOutcome::Confirmed, confirmed_at)?;
+                checkpoint.session_id = None;
+                checkpoint.session_generation = None;
+                Ok("worker_restart_released_confirmed".to_owned())
+            }
+            Ok(ControlConfirmation::Uncertain { reason }) => {
+                let detail = format!("worker_restart_lost_in_memory_binding: {reason}");
+                updated_session.finish_release(
+                    ReleaseOutcome::Uncertain {
+                        reason: detail.clone(),
+                    },
+                    now,
+                )?;
+                Ok(detail)
+            }
+            Err(err) => {
+                let detail = format!("worker_restart_lost_in_memory_binding: {err}");
+                updated_session.finish_release(
+                    ReleaseOutcome::Uncertain {
+                        reason: detail.clone(),
+                    },
+                    now,
+                )?;
+                Ok(detail)
+            }
+        }
+    }
+
     pub(super) async fn handle_remote_action_tool(
         &self,
         loaded: &mut LoadedTicketState,
@@ -1573,6 +1692,30 @@ impl AutopilotEngine {
         }
 
         Ok((Some(stop_res), Some(rel_res), true))
+    }
+}
+
+fn recover_interrupted_pairing(
+    updated_session: &mut crate::state::RemoteSessionRecord,
+    checkpoint: &mut crate::checkpoint::Checkpoint,
+    now: DateTime<Utc>,
+) -> Result<String, EngineError> {
+    if updated_session.session_id.is_none() {
+        updated_session.transition_status(RemoteSessionStatus::None)?;
+        updated_session.released_at = Some(now);
+        updated_session.release_outcome = None;
+        checkpoint.session_id = None;
+        checkpoint.session_generation = None;
+        Ok("worker_restart_reset_interrupted_pairing".to_owned())
+    } else {
+        let detail =
+            "worker_restart_lost_in_memory_binding: interrupted_pairing_with_session".to_owned();
+        updated_session.transition_status(RemoteSessionStatus::Uncertain)?;
+        updated_session.released_at = Some(now);
+        updated_session.release_outcome = Some(ReleaseOutcome::Uncertain {
+            reason: detail.clone(),
+        });
+        Ok(detail)
     }
 }
 

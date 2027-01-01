@@ -164,6 +164,7 @@ sudo ./status-remoteops-agent.sh --pairing
 RemoteOps/
 ├── crates/         # 共享核心库：领域模型、协议、会话、策略、审计、工具中心、SSH/串口、AI 接入
 ├── apps/           # 各端应用：Agent GUI/CLI/Service、RemoteOps.Desktop、RemoteOpsBridge、Controller GUI/CLI、MCP Server、Relay
+├── autopilot/      # Autopilot 核心引擎与 SQLite 持久化（MIT OR Apache-2.0）、RemoteOps 适配器、无头 Worker 与 HTTP/SSE 服务端（AGPL-3.0-only）
 ├── relay-admin/    # 独立 Vue 管理控制台源码
 ├── deploy/         # Docker Compose、Relay 配置模板、Linux systemd 安装脚本与 Skill 源码
 ├── scripts/        # 构建、签名、打包与全链路验收脚本
@@ -218,3 +219,5 @@ bash scripts/Build-MacosDesktop.sh
 ## 许可证
 
 RemoteOps 基于 [AGPL-3.0-only](LICENSE) 开源。项目保持自托管与供应商中立；接入第三方 AI 或视觉服务时，请单独核对对应许可条款。
+
+Autopilot 核心与持久化目录 [`autopilot/core`](autopilot/core/README.md) 与 [`autopilot/adapters/sqlite`](autopilot/adapters/sqlite/README.md) 独立采用 `MIT OR Apache-2.0` 双许可并保持零 AGPL 依赖边界；绑定 RemoteOps 的 [`autopilot/adapters/remoteops`](autopilot/adapters/remoteops/README.md)、[`autopilot/worker`](autopilot/worker/README.md) 与 [`autopilot/server`](autopilot/server/README.md) 继承根目录 `AGPL-3.0-only` 许可证。

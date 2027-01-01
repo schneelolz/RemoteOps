@@ -160,6 +160,7 @@ List remote connections, inspect IPv4/gateway/DNS, and check available Tool Cent
 RemoteOps/
 ├── crates/         # Shared libraries: domain, protocol, session, policy, audit, resources, SSH/serial, AI bridge
 ├── apps/           # Binaries: Agent GUI/CLI/Service, RemoteOps.Desktop, RemoteOpsBridge, Controller GUI/CLI, MCP Server, Relay
+├── autopilot/      # Autopilot core & SQLite store (MIT OR Apache-2.0), RemoteOps adapters, headless worker & HTTP/SSE server (AGPL-3.0-only)
 ├── relay-admin/    # Standalone bilingual Vue management console
 ├── deploy/         # Docker Compose, Relay templates, Linux systemd installers, and Skill source
 ├── scripts/        # Build, signing, packaging, and E2E acceptance scripts
@@ -215,4 +216,4 @@ bash scripts/Build-MacosDesktop.sh
 
 RemoteOps is licensed under [AGPL-3.0-only](LICENSE). It remains self-hosted and vendor-neutral; verify the license terms of any third-party AI or visual provider separately.
 
-The standalone Autopilot crates under [`autopilot/core`](autopilot/core/README.md) and [`autopilot/adapters/sqlite`](autopilot/adapters/sqlite/README.md) are dual-licensed under `MIT OR Apache-2.0` and maintain a strict zero-AGPL dependency boundary.
+The standalone Autopilot crates under [`autopilot/core`](autopilot/core/README.md) and [`autopilot/adapters/sqlite`](autopilot/adapters/sqlite/README.md) are dual-licensed under `MIT OR Apache-2.0` and maintain a strict zero-AGPL dependency boundary. The RemoteOps-bound Autopilot crates ([`autopilot/adapters/remoteops`](autopilot/adapters/remoteops/README.md), [`autopilot/worker`](autopilot/worker/README.md), and [`autopilot/server`](autopilot/server/README.md)) inherit the root `AGPL-3.0-only` license.

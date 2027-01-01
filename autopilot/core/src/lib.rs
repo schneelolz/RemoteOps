@@ -42,10 +42,11 @@ pub use credentials::{
 };
 pub use engine::{
     AutopilotEngine, CreateTicketRequest, DEFAULT_SHORT_WAIT_THRESHOLD_MS, EmergencyStopOutcome,
-    EngineError, RunUntilPausedOutcome, StepOutcome, TOOL_CONTEXT_BOOTSTRAP, TOOL_CONTEXT_READ,
-    TOOL_CONTEXT_SEARCH, TOOL_FINISH_TICKET, TOOL_RECONCILE_UNKNOWN_ACTION, TOOL_REMOTE_ACTION,
-    TOOL_REQUEST_CONTEXT_SELECTION, TOOL_REQUEST_USER_INFO, WaitTimeoutOutcome,
-    builtin_tool_definitions, compute_action_fingerprint,
+    EngineError, RestartRecoveryOutcome, RunUntilPausedOutcome, StepOutcome,
+    TOOL_CONTEXT_BOOTSTRAP, TOOL_CONTEXT_READ, TOOL_CONTEXT_SEARCH, TOOL_FINISH_TICKET,
+    TOOL_RECONCILE_UNKNOWN_ACTION, TOOL_REMOTE_ACTION, TOOL_REQUEST_CONTEXT_SELECTION,
+    TOOL_REQUEST_USER_INFO, WaitTimeoutOutcome, builtin_tool_definitions,
+    compute_action_fingerprint,
 };
 pub use ids::{
     ActionId, ApprovalId, ContextSourceId, DeviceId, EventSeq, IdError, IdempotencyKey,
@@ -58,12 +59,14 @@ pub use policy::{
 pub use ports::{
     ActionExecutionContext, AttachmentRef, CommitStepRequest, CommitStepResult, ContextBootstrap,
     ContextError, ContextProvider, ContextScope, ContextSourceDescriptor, ControlConfirmation,
-    CostEstimate, MessageRole, ModelCallOutcome, ModelCapabilities, ModelDataScope, ModelError,
-    ModelMessage, ModelProvider, ModelRequest, ModelResponse, ModelUsage, NotificationError,
-    NotificationEvent, NotificationSeverity, Notifier, PairResult, ReadChunk, ReasoningEffort,
-    RemoteActionRequest, RemoteActionResult, RemoteCapabilities, RemoteError, RemoteExecutor,
-    RemoteInteractionState, SearchHit, SearchPage, StoreError, TicketEvent, TicketRecord,
-    TicketStore, ToolCallRequest, ToolCallResponse, ToolDefinition,
+    CostEstimate, DEFAULT_TICKET_LIST_LIMIT, MAX_TICKET_LIST_LIMIT, MessageRole, ModelCallOutcome,
+    ModelCapabilities, ModelDataScope, ModelError, ModelMessage, ModelProvider, ModelRequest,
+    ModelResponse, ModelUsage, NotificationError, NotificationEvent, NotificationSeverity,
+    Notifier, PairResult, ReadChunk, ReasoningEffort, RemoteActionRequest, RemoteActionResult,
+    RemoteCapabilities, RemoteError, RemoteExecutor, RemoteInteractionState, SearchHit, SearchPage,
+    StoreError, TicketCatalog, TicketEvent, TicketListPage, TicketListQuery, TicketRecord,
+    TicketStateGroup, TicketStatusFilter, TicketStore, ToolCallRequest, ToolCallResponse,
+    ToolDefinition,
 };
 pub use state::{
     CloseOutcome, HumanResolutionConfirmation, ReleaseOutcome, RemoteChannelKind,
