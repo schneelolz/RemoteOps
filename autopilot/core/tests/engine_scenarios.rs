@@ -394,6 +394,33 @@ async fn scenario_02_vision_precheck_blocks_non_vision_and_switch_model_recovers
 // 剧本 3：按需连机 + 瞬时网络抖动重试 + 凭据擦除 + 独立人工确认
 // ============================================================================
 
+async fn assert_closed_and_released(h: &TestHarness, ticket_id: &TicketId, expected_device: &str) {
+    assert_eq!(
+        h.remote.release_call_count(),
+        1,
+        "结案时必须自动释放活跃远端会话"
+    );
+    let ticket = h
+        .store
+        .load_ticket(ticket_id)
+        .await
+        .expect("load")
+        .expect("exists");
+    assert_eq!(ticket.remote_session.status, RemoteSessionStatus::None);
+    let cp = h
+        .store
+        .load_checkpoint(ticket_id)
+        .await
+        .expect("cp")
+        .expect("exists");
+    assert!(cp.session_id.is_none());
+    assert!(cp.session_generation.is_none());
+    assert_eq!(
+        cp.target_device_id,
+        Some(DeviceId::new(expected_device).expect("id"))
+    );
+}
+
 #[tokio::test]
 async fn scenario_03_on_demand_pairing_transport_retry_and_independent_human_confirmation() {
     let h = TestHarness::new();
@@ -406,22 +433,17 @@ async fn scenario_03_on_demand_pairing_transport_retry_and_independent_human_con
     h.engine
         .register_model(Arc::clone(&model) as Arc<dyn remoteops_autopilot_core::ModelProvider>);
 
-    // 首次 pair 遇瞬时 Transport 抖动失败，第二次重试成功。
     h.remote.bind_code_to_device("A9K7M2P4Q", "dev-prod-01");
     h.remote.push_pair_result(Err(RemoteError::Transport(
         "relay transient EOF".to_owned(),
     )));
-
     model.push_tool_call(
-        tool_call(
+        remote_call(
             "c1",
-            TOOL_REMOTE_ACTION,
-            json!({
-                "kind": "read_only",
-                "tool_name": "check_service",
-                "arguments": { "service": "orders-api" },
-                "summary": "只读检查订单服务状态"
-            }),
+            "read_only",
+            "check_service",
+            &json!({ "service": "orders-api" }),
+            "只读检查订单服务状态",
         ),
         10_000,
         0,
@@ -439,7 +461,6 @@ async fn scenario_03_on_demand_pairing_transport_retry_and_independent_human_con
     let mut req = base_ticket_request("diag-model", PermissionLevel::ReadOnly);
     req.access_code = Some(h.make_ephemeral_code("A9K7M2P4Q", 300, 3));
     let ticket = h.engine.create_ticket(req).await.expect("create");
-
     let run = h
         .engine
         .run_until_paused(&ticket.ticket_id, 10)
@@ -460,11 +481,11 @@ async fn scenario_03_on_demand_pairing_transport_retry_and_independent_human_con
     assert_eq!(h.remote.execute_call_count(), 1);
     assert_eq!(
         h.engine.access_code_lifecycle(&ticket.ticket_id),
-        Some(AccessCodeLifecycle::Consumed),
-        "配对成功后立即擦除凭据并保持 Consumed 态"
+        Some(AccessCodeLifecycle::Consumed)
     );
 
-    // AI 结案后人工确认仍保持 Pending，互不覆盖。
+    // AI 结案后人工确认仍保持 Pending，互不覆盖；同时活跃远端会话须自动释放并收敛至 None。
+    assert_closed_and_released(&h, &ticket.ticket_id, "dev-prod-01").await;
     let after_close = h
         .store
         .load_ticket(&ticket.ticket_id)
@@ -1676,5 +1697,343 @@ async fn scenario_13_pair_conflicts_cancelled_before_dispatch_and_precheck_hard_
         model.generate_call_count(),
         calls_before,
         "费用预估超硬上限时严禁发出 model.generate 请求"
+    );
+}
+
+// ============================================================================
+// 剧本 14：连机后触发费用硬上限时自动释放远端会话（Confirmed 与 Uncertain 双分支）
+// ============================================================================
+
+async fn run_connected_hard_cap_case(
+    release_confirmation: ControlConfirmation,
+) -> (TestHarness, TicketId) {
+    let h = TestHarness::new();
+    let model = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    model.set_estimated_cost(10_000);
+    model.push_tool_call(
+        remote_call(
+            "c1",
+            "read_only",
+            "check_service",
+            &json!({}),
+            "连机检查触发费用硬上限",
+        ),
+        50_000,
+        0,
+    );
+    h.engine
+        .register_model(model as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+    h.remote.bind_code_to_device("CODE-CAP", "dev-cap-01");
+    h.remote.set_stop_and_release_confirmations(
+        ControlConfirmation::Confirmed {
+            confirmed_at: h.clock.now(),
+            detail: None,
+        },
+        release_confirmation,
+    );
+
+    let mut req = base_ticket_request("m1", PermissionLevel::ReadOnly);
+    req.access_code = Some(h.make_ephemeral_code("CODE-CAP", 300, 2));
+    req.circuit_breaker_limits = CircuitBreakerLimits::new(10, 60_000, 50_000);
+    let ticket = h.engine.create_ticket(req).await.expect("create");
+
+    let step = h.engine.step(&ticket.ticket_id).await.expect("hard stop");
+    assert!(matches!(
+        step,
+        StepOutcome::Closed {
+            outcome: CloseOutcome::Aborted,
+            ..
+        }
+    ));
+    (h, ticket.ticket_id)
+}
+
+#[tokio::test]
+async fn scenario_14_hard_cost_cap_releases_active_remote_session_confirmed_and_uncertain() {
+    // 分支 A：释放确认成功 -> 会话收敛为 None，清理 session_id/generation 并保留 target_device_id。
+    let (h1, tid1) = run_connected_hard_cap_case(ControlConfirmation::Confirmed {
+        confirmed_at: ManualClock::fixed().now(),
+        detail: Some("released on cap".to_owned()),
+    })
+    .await;
+    assert_eq!(h1.remote.release_call_count(), 1);
+    let t1 = h1
+        .store
+        .load_ticket(&tid1)
+        .await
+        .expect("t1")
+        .expect("exists");
+    let cp1 = h1
+        .store
+        .load_checkpoint(&tid1)
+        .await
+        .expect("cp1")
+        .expect("exists");
+    assert_eq!(t1.status, TicketStatus::Closed(CloseOutcome::Aborted));
+    assert_eq!(t1.remote_session.status, RemoteSessionStatus::None);
+    assert!(cp1.session_id.is_none());
+    assert!(cp1.session_generation.is_none());
+    assert_eq!(
+        cp1.target_device_id,
+        Some(DeviceId::new("dev-cap-01").expect("id"))
+    );
+
+    // 分支 B：释放结果 Uncertain -> 工单仍结案 Aborted，会话收敛为 Uncertain 供外层后续清理。
+    let (h2, tid2) = run_connected_hard_cap_case(ControlConfirmation::Uncertain {
+        reason: "release timeout".to_owned(),
+    })
+    .await;
+    assert_eq!(h2.remote.release_call_count(), 1);
+    let t2 = h2
+        .store
+        .load_ticket(&tid2)
+        .await
+        .expect("t2")
+        .expect("exists");
+    assert_eq!(t2.status, TicketStatus::Closed(CloseOutcome::Aborted));
+    assert_eq!(t2.remote_session.status, RemoteSessionStatus::Uncertain);
+    assert!(t2.remote_session.session_id.is_some());
+}
+
+// ============================================================================
+// 剧本 15：背景隔离校验（不选背景与候选模式下均放行全局/白名单背景，拒绝未授权项目背景）
+// ============================================================================
+
+fn register_isolation_contexts(
+    h: &TestHarness,
+) -> (ContextSourceId, ContextSourceId, ContextSourceId) {
+    let global_id = ContextSourceId::new("ctx-global").expect("id");
+    let cand_id = ContextSourceId::new("ctx-cand").expect("id");
+    let secret_id = ContextSourceId::new("ctx-secret-proj").expect("id");
+    h.engine.register_context_provider(
+        global_id.clone(),
+        Arc::new(MockContextProvider::new(
+            "ctx-global",
+            "全局强制背景",
+            ContextScope::Global,
+            None,
+            "全局规范",
+            vec![("g.md", "全局文档")],
+        )),
+    );
+    h.engine.register_context_provider(
+        cand_id.clone(),
+        Arc::new(MockContextProvider::new(
+            "ctx-cand",
+            "候选项目背景",
+            ContextScope::Project,
+            None,
+            "候选摘要",
+            vec![("c.md", "候选文档")],
+        )),
+    );
+    h.engine.register_context_provider(
+        secret_id.clone(),
+        Arc::new(MockContextProvider::new(
+            "ctx-secret-proj",
+            "未授权项目背景",
+            ContextScope::Project,
+            None,
+            "机密项目",
+            vec![("s.md", "机密文档")],
+        )),
+    );
+    (global_id, cand_id, secret_id)
+}
+
+#[tokio::test]
+async fn scenario_15_context_isolation_blocks_unselected_project_contexts() {
+    let h = TestHarness::new();
+    let model = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    h.engine
+        .register_model(Arc::clone(&model) as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+    let (global_id, cand_id, secret_id) = register_isolation_contexts(&h);
+
+    // 场景 A：工单不选任何项目背景（selected_context_sources 为空），允许读全局背景，拒绝读未授权项目背景。
+    model.push_tool_call(
+        tool_call(
+            "a1",
+            TOOL_CONTEXT_BOOTSTRAP,
+            json!({ "source_id": "ctx-global" }),
+        ),
+        1_000,
+        0,
+    );
+    model.push_tool_call(
+        tool_call(
+            "a2",
+            TOOL_CONTEXT_BOOTSTRAP,
+            json!({ "source_id": "ctx-secret-proj" }),
+        ),
+        1_000,
+        0,
+    );
+    let ticket_a = h
+        .engine
+        .create_ticket(base_ticket_request("m1", PermissionLevel::ReadOnly))
+        .await
+        .expect("create A");
+    let _ = h.engine.step(&ticket_a.ticket_id).await.expect("global ok");
+    let _ = h
+        .engine
+        .step(&ticket_a.ticket_id)
+        .await
+        .expect("secret denied");
+    let cp_a = h
+        .store
+        .load_checkpoint(&ticket_a.ticket_id)
+        .await
+        .expect("cp A")
+        .expect("exists");
+    assert!(cp_a.context_refs.iter().any(|c| c.source_id == global_id));
+    assert!(!cp_a.context_refs.iter().any(|c| c.source_id == secret_id));
+
+    // 场景 B：候选识别模式下允许读全局与候选白名单背景，仍拒绝未在候选名单内的其他项目背景。
+    model.push_tool_call(
+        tool_call(
+            "b1",
+            TOOL_CONTEXT_BOOTSTRAP,
+            json!({ "source_id": "ctx-global" }),
+        ),
+        1_000,
+        0,
+    );
+    model.push_tool_call(
+        tool_call(
+            "b2",
+            TOOL_CONTEXT_BOOTSTRAP,
+            json!({ "source_id": "ctx-cand" }),
+        ),
+        1_000,
+        0,
+    );
+    model.push_tool_call(
+        tool_call(
+            "b3",
+            TOOL_CONTEXT_READ,
+            json!({ "source_id": "ctx-secret-proj", "doc_ref": "s.md" }),
+        ),
+        1_000,
+        0,
+    );
+    let mut req_b = base_ticket_request("m1", PermissionLevel::ReadOnly);
+    req_b.candidate_identification_mode = true;
+    req_b.candidate_context_sources = vec![cand_id.clone()];
+    let ticket_b = h.engine.create_ticket(req_b).await.expect("create B");
+    for _ in 0..3 {
+        let _ = h.engine.step(&ticket_b.ticket_id).await.expect("step B");
+    }
+    let cp_b = h
+        .store
+        .load_checkpoint(&ticket_b.ticket_id)
+        .await
+        .expect("cp B")
+        .expect("exists");
+    assert!(cp_b.context_refs.iter().any(|c| c.source_id == global_id));
+    assert!(cp_b.context_refs.iter().any(|c| c.source_id == cand_id));
+    assert!(!cp_b.context_refs.iter().any(|c| c.source_id == secret_id));
+}
+
+// ============================================================================
+// 剧本 16：存在未核对 Unknown 写操作时，已 Approved 动作执行前仍被拦截且不消费审批
+// ============================================================================
+
+#[tokio::test]
+async fn scenario_16_approved_action_blocked_by_unreconciled_unknown_write_without_consuming_approval()
+ {
+    let h = TestHarness::new();
+    let model = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    model.push_tool_call(
+        remote_call(
+            "w1",
+            "write_background",
+            "restart_service",
+            &json!({ "service": "pay" }),
+            "待审批写操作",
+        ),
+        5_000,
+        0,
+    );
+    h.engine
+        .register_model(model as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+    h.remote.bind_code_to_device("CODE-16", "dev-16");
+
+    let mut req = base_ticket_request("m1", PermissionLevel::ExternalApproval);
+    req.access_code = Some(h.make_ephemeral_code("CODE-16", 300, 2));
+    let ticket = h.engine.create_ticket(req).await.expect("create");
+
+    // 1. 动作进入待审批态并提交合法一次性审批，此时审批尚未消费。
+    let wait = h
+        .engine
+        .step(&ticket.ticket_id)
+        .await
+        .expect("need approval");
+    assert!(matches!(
+        wait,
+        StepOutcome::Waiting {
+            reason: WaitingReason::NeedApproval,
+            ..
+        }
+    ));
+    let pending_act = h.store.snapshot_actions(&ticket.ticket_id)[0].clone();
+    let sess_id = pending_act.session_id.clone().expect("sess");
+    let sess_gen = pending_act.session_generation.expect("gen");
+    let approval = build_approval(
+        "appr-16",
+        &pending_act,
+        &sess_id,
+        sess_gen,
+        &pending_act.fingerprint,
+        h.clock.now(),
+    );
+    let appr_id = approval.approval_id.clone();
+    h.engine
+        .submit_approval(&ticket.ticket_id, approval)
+        .await
+        .expect("submit approval");
+
+    // 2. 在该已批准动作执行前，注入一条处于 Unknown 的未核对写动作。
+    let mut unknown_write = make_crashed_write("act-unknown-prior", h.clock.now());
+    unknown_write.status = ActionStatus::Unknown;
+    h.store
+        .inject_crashed_executing_action(&ticket.ticket_id, &unknown_write);
+
+    // 3. 推进 step：策略复核命中 RequireReadonlyReconciliation，必须拦截执行且不得消费审批。
+    let blocked = h
+        .engine
+        .step(&ticket.ticket_id)
+        .await
+        .expect("blocked by unknown");
+    assert!(matches!(
+        blocked,
+        StepOutcome::Progressed { ref summary, .. } if summary.contains("未消费审批")
+    ));
+    assert_eq!(
+        h.remote.execute_call_count(),
+        0,
+        "存在未核对 Unknown 写动作时绝不可执行已批准写操作"
+    );
+    let saved_appr = h
+        .store
+        .snapshot_approval(&appr_id)
+        .expect("approval exists");
+    assert!(
+        saved_appr.consumed_at.is_none(),
+        "被门禁拦截的已批准动作绝不可消费其审批记录"
     );
 }

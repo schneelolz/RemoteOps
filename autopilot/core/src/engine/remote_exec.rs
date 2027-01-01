@@ -17,7 +17,8 @@ use crate::engine::{
 };
 use crate::ids::{ActionId, DeviceId, IdempotencyKey, SessionGeneration, SessionId};
 use crate::policy::{
-    ActionPolicyInput, EffectivePolicy, PolicyDecision, evaluate_action_permission,
+    ActionPolicyInput, EffectivePolicy, PolicyDecision, PolicyDenyReason,
+    evaluate_action_permission,
 };
 use crate::ports::{
     ActionExecutionContext, ControlConfirmation, NotificationEvent, NotificationSeverity,
@@ -363,7 +364,7 @@ impl AutopilotEngine {
     ) -> Result<ApprovalGateResult, EngineError> {
         if action.status == ActionStatus::Approved {
             return self
-                .validate_and_consume_approved(loaded, action, planned, session, now)
+                .validate_and_consume_approved(loaded, policy, action, planned, session, now)
                 .await;
         }
 
@@ -435,6 +436,7 @@ impl AutopilotEngine {
     async fn validate_and_consume_approved(
         &self,
         loaded: &mut LoadedTicketState,
+        policy: &EffectivePolicy,
         action: &mut ActionRecord,
         planned: &PlannedActionPayload,
         session: &ActiveSessionHandle,
@@ -464,47 +466,121 @@ impl AutopilotEngine {
             action_fingerprint: actual_fingerprint,
             now,
         };
+        let policy_input = ActionPolicyInput {
+            action_kind: action.kind,
+            command_name: &action.tool_name,
+            requires_external_data_egress: planned.requires_external_data_egress,
+            has_unreconciled_unknown_write: loaded.checkpoint.has_unreconciled_unknown_write(),
+        };
 
-        match approval.consume(&validation_ctx) {
-            Ok(consumed) => Ok(ApprovalGateResult::Proceed(Some(consumed))),
-            Err(err) => {
-                action.transition_status(ActionStatus::Cancelled, now)?;
-                remove_pending_snapshot(&mut loaded.checkpoint, &action.action_id);
-                let mut seq = loaded.ticket.last_event_seq;
-                let event = next_event(
-                    &loaded.ticket.ticket_id,
-                    &loaded.ticket.active_run_id,
-                    &mut seq,
-                    EVENT_TOOL_RESULT,
-                    &ToolResultPayload {
-                        response: ToolCallResponse {
-                            call_id: planned.call_id.clone(),
-                            name: TOOL_REMOTE_ACTION.to_owned(),
-                            output: json!({
-                                "status": "approval_invalid",
-                                "reason": err.to_string(),
-                            }),
-                            is_error: true,
-                        },
-                        attachments: Vec::new(),
-                    },
+        // 执行前再次过策略门禁（含 Unknown 写操作核对门禁），仅 Allow 时才消费审批。
+        let decision =
+            evaluate_action_permission(policy, &policy_input, Some((&approval, &validation_ctx)));
+        match decision {
+            PolicyDecision::Allow => {
+                let consumed = approval.consume(&validation_ctx)?;
+                Ok(ApprovalGateResult::Proceed(Some(consumed)))
+            }
+            PolicyDecision::Deny(PolicyDenyReason::InvalidApproval(err)) => {
+                self.cancel_blocked_approved_action(
+                    loaded,
+                    action,
+                    &planned.call_id,
+                    json!({ "status": "approval_invalid", "reason": err.to_string() }),
                     now,
-                )?;
-                let _ = self
-                    .commit_step_simple(
+                )
+                .await?;
+                Err(EngineError::InvalidApproval(err))
+            }
+            PolicyDecision::RequireReadonlyReconciliation => {
+                let commit = self
+                    .cancel_blocked_approved_action(
                         loaded,
-                        None,
-                        None,
-                        vec![event],
-                        vec![action.clone()],
-                        Vec::new(),
-                        seq,
+                        action,
+                        &planned.call_id,
+                        json!({
+                            "status": "blocked_require_readonly_reconciliation",
+                            "tool_name": action.tool_name,
+                            "reason": "存在未核对的 Unknown 写操作，已拦截已批准写动作且未消费其审批，请先执行 ReadOnly 核对动作并收敛",
+                        }),
                         now,
                     )
                     .await?;
-                Err(EngineError::InvalidApproval(err))
+                Ok(ApprovalGateResult::PausedOrProgressed(
+                    StepOutcome::Progressed {
+                        revision: commit.new_revision,
+                        summary: "存在未核对 Unknown 写动作，已拦截已批准写操作且未消费审批"
+                            .to_owned(),
+                        notification_error: None,
+                    },
+                ))
             }
+            PolicyDecision::Deny(reason) => {
+                let commit = self
+                    .cancel_blocked_approved_action(
+                        loaded,
+                        action,
+                        &planned.call_id,
+                        json!({
+                            "status": "denied",
+                            "reason": format!("{reason:?}"),
+                            "tool_name": action.tool_name,
+                        }),
+                        now,
+                    )
+                    .await?;
+                Ok(ApprovalGateResult::PausedOrProgressed(
+                    StepOutcome::Progressed {
+                        revision: commit.new_revision,
+                        summary: format!("策略在执行前拒绝已批准动作（未消费审批）：{reason:?}"),
+                        notification_error: None,
+                    },
+                ))
+            }
+            PolicyDecision::RequireApproval => Err(EngineError::InvalidOperation(
+                "已批准动作在策略复核阶段意外返回 RequireApproval".to_owned(),
+            )),
         }
+    }
+
+    async fn cancel_blocked_approved_action(
+        &self,
+        loaded: &mut LoadedTicketState,
+        action: &mut ActionRecord,
+        call_id: &str,
+        output: serde_json::Value,
+        now: DateTime<Utc>,
+    ) -> Result<crate::ports::CommitStepResult, EngineError> {
+        action.transition_status(ActionStatus::Cancelled, now)?;
+        remove_pending_snapshot(&mut loaded.checkpoint, &action.action_id);
+        let mut seq = loaded.ticket.last_event_seq;
+        let event = next_event(
+            &loaded.ticket.ticket_id,
+            &loaded.ticket.active_run_id,
+            &mut seq,
+            EVENT_TOOL_RESULT,
+            &ToolResultPayload {
+                response: ToolCallResponse {
+                    call_id: call_id.to_owned(),
+                    name: TOOL_REMOTE_ACTION.to_owned(),
+                    output,
+                    is_error: true,
+                },
+                attachments: Vec::new(),
+            },
+            now,
+        )?;
+        self.commit_step_simple(
+            loaded,
+            None,
+            None,
+            vec![event],
+            vec![action.clone()],
+            Vec::new(),
+            seq,
+            now,
+        )
+        .await
     }
 
     async fn pause_for_action_approval(
@@ -1359,6 +1435,64 @@ impl AutopilotEngine {
             )
             .await?;
         Ok(())
+    }
+
+    pub(super) async fn release_active_remote_session_on_close(
+        &self,
+        loaded: &mut LoadedTicketState,
+        reason: &str,
+        seq: &mut crate::ids::EventSeq,
+        events: &mut Vec<crate::ports::TicketEvent>,
+        now: DateTime<Utc>,
+    ) -> Result<Option<crate::state::RemoteSessionRecord>, EngineError> {
+        if loaded.ticket.remote_session.status != RemoteSessionStatus::Active {
+            return Ok(None);
+        }
+        let Some(session_id) = loaded.ticket.remote_session.session_id.clone() else {
+            return Ok(None);
+        };
+        let generation = loaded.ticket.remote_session.generation;
+
+        let mut updated_session = loaded.ticket.remote_session.clone();
+        updated_session.begin_release()?;
+        let release_outcome = match self.remote.release(&session_id, generation).await {
+            Ok(ControlConfirmation::Confirmed { confirmed_at, .. }) => {
+                updated_session.finish_release(ReleaseOutcome::Confirmed, confirmed_at)?;
+                loaded.checkpoint.session_id = None;
+                loaded.checkpoint.session_generation = None;
+                ReleaseOutcome::Confirmed
+            }
+            Ok(ControlConfirmation::Uncertain { reason: u_reason }) => {
+                let outcome = ReleaseOutcome::Uncertain { reason: u_reason };
+                updated_session.finish_release(outcome.clone(), now)?;
+                outcome
+            }
+            Err(err) => {
+                let outcome = ReleaseOutcome::Uncertain {
+                    reason: err.to_string(),
+                };
+                updated_session.finish_release(outcome.clone(), now)?;
+                outcome
+            }
+        };
+
+        events.push(next_event(
+            &loaded.ticket.ticket_id,
+            &loaded.ticket.active_run_id,
+            seq,
+            EVENT_REMOTE_SESSION_CHANGED,
+            &json!({
+                "status": updated_session.status,
+                "session_id": updated_session.session_id,
+                "generation": updated_session.generation,
+                "target_device_id": updated_session.target_device_id,
+                "release_outcome": release_outcome,
+                "reason": reason,
+            }),
+            now,
+        )?);
+
+        Ok(Some(updated_session))
     }
 
     pub(super) async fn stop_and_release_remote_session(

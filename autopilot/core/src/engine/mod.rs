@@ -1611,34 +1611,35 @@ impl AutopilotEngine {
             .status
             .transition_to(TicketStatus::Closed(CloseOutcome::Aborted))?;
         let mut seq = loaded.ticket.last_event_seq;
-        let events = vec![
-            next_event(
-                &loaded.ticket.ticket_id,
-                &loaded.ticket.active_run_id,
-                &mut seq,
-                EVENT_CIRCUIT_BREAKER,
-                &breaker_payload,
-                now,
-            )?,
-            next_event(
-                &loaded.ticket.ticket_id,
-                &loaded.ticket.active_run_id,
-                &mut seq,
-                EVENT_STATUS_CHANGED,
-                &StatusChangedPayload {
-                    from: loaded.ticket.status,
-                    to: next_status,
-                    reason: reason_code.to_owned(),
-                },
-                now,
-            )?,
-        ];
+        let mut events = vec![next_event(
+            &loaded.ticket.ticket_id,
+            &loaded.ticket.active_run_id,
+            &mut seq,
+            EVENT_CIRCUIT_BREAKER,
+            &breaker_payload,
+            now,
+        )?];
+        let updated_remote_session = self
+            .release_active_remote_session_on_close(loaded, reason_code, &mut seq, &mut events, now)
+            .await?;
+        events.push(next_event(
+            &loaded.ticket.ticket_id,
+            &loaded.ticket.active_run_id,
+            &mut seq,
+            EVENT_STATUS_CHANGED,
+            &StatusChangedPayload {
+                from: loaded.ticket.status,
+                to: next_status,
+                reason: reason_code.to_owned(),
+            },
+            now,
+        )?);
 
         let commit = self
             .commit_step_simple(
                 loaded,
                 Some(next_status),
-                None,
+                updated_remote_session,
                 events,
                 Vec::new(),
                 Vec::new(),
@@ -2135,42 +2136,50 @@ impl AutopilotEngine {
             .status
             .transition_to(TicketStatus::Closed(args.outcome))?;
         let mut seq = loaded.ticket.last_event_seq;
-        let events = vec![
-            next_event(
-                &loaded.ticket.ticket_id,
-                &loaded.ticket.active_run_id,
-                &mut seq,
-                EVENT_TOOL_RESULT,
-                &ToolResultPayload {
-                    response: ToolCallResponse {
-                        call_id: tool_call.call_id,
-                        name: TOOL_FINISH_TICKET.to_owned(),
-                        output: json!({ "outcome": args.outcome, "summary": args.summary }),
-                        is_error: false,
-                    },
-                    attachments: Vec::new(),
+        let mut events = vec![next_event(
+            &loaded.ticket.ticket_id,
+            &loaded.ticket.active_run_id,
+            &mut seq,
+            EVENT_TOOL_RESULT,
+            &ToolResultPayload {
+                response: ToolCallResponse {
+                    call_id: tool_call.call_id,
+                    name: TOOL_FINISH_TICKET.to_owned(),
+                    output: json!({ "outcome": args.outcome, "summary": args.summary }),
+                    is_error: false,
                 },
-                now,
-            )?,
-            next_event(
-                &loaded.ticket.ticket_id,
-                &loaded.ticket.active_run_id,
+                attachments: Vec::new(),
+            },
+            now,
+        )?];
+        let close_reason = format!("model_finished_{:?}", args.outcome);
+        let updated_remote_session = self
+            .release_active_remote_session_on_close(
+                loaded,
+                &close_reason,
                 &mut seq,
-                EVENT_STATUS_CHANGED,
-                &StatusChangedPayload {
-                    from: loaded.ticket.status,
-                    to: next_status,
-                    reason: format!("model_finished_{:?}", args.outcome),
-                },
+                &mut events,
                 now,
-            )?,
-        ];
+            )
+            .await?;
+        events.push(next_event(
+            &loaded.ticket.ticket_id,
+            &loaded.ticket.active_run_id,
+            &mut seq,
+            EVENT_STATUS_CHANGED,
+            &StatusChangedPayload {
+                from: loaded.ticket.status,
+                to: next_status,
+                reason: close_reason,
+            },
+            now,
+        )?);
 
         let commit = self
             .commit_step_simple(
                 loaded,
                 Some(next_status),
-                None,
+                updated_remote_session,
                 events,
                 Vec::new(),
                 Vec::new(),
@@ -2273,7 +2282,10 @@ impl AutopilotEngine {
     ) -> Result<ContextToolExecution, EngineError> {
         let args: ContextBootstrapToolArgs = serde_json::from_value(arguments)
             .map_err(|e| EngineError::Serialization(e.to_string()))?;
-        let Some(provider) = self.get_allowed_context_provider(loaded, &args.source_id) else {
+        let Some(provider) = self
+            .get_allowed_context_provider(loaded, &args.source_id)
+            .await
+        else {
             return Ok(ContextToolExecution {
                 output: json!({ "error": format!("未授权或未注册的背景来源：{}", args.source_id) }),
                 source_id: args.source_id,
@@ -2315,7 +2327,10 @@ impl AutopilotEngine {
     ) -> Result<ContextToolExecution, EngineError> {
         let args: ContextSearchToolArgs = serde_json::from_value(arguments)
             .map_err(|e| EngineError::Serialization(e.to_string()))?;
-        let Some(provider) = self.get_allowed_context_provider(loaded, &args.source_id) else {
+        let Some(provider) = self
+            .get_allowed_context_provider(loaded, &args.source_id)
+            .await
+        else {
             return Ok(ContextToolExecution {
                 output: json!({ "error": format!("未授权或未注册的背景来源：{}", args.source_id) }),
                 source_id: args.source_id,
@@ -2368,7 +2383,10 @@ impl AutopilotEngine {
     ) -> Result<ContextToolExecution, EngineError> {
         let args: ContextReadToolArgs = serde_json::from_value(arguments)
             .map_err(|e| EngineError::Serialization(e.to_string()))?;
-        let Some(provider) = self.get_allowed_context_provider(loaded, &args.source_id) else {
+        let Some(provider) = self
+            .get_allowed_context_provider(loaded, &args.source_id)
+            .await
+        else {
             return Ok(ContextToolExecution {
                 output: json!({ "error": format!("未授权或未注册的背景来源：{}", args.source_id) }),
                 source_id: args.source_id,
@@ -2412,12 +2430,13 @@ impl AutopilotEngine {
         )
     }
 
-    fn get_allowed_context_provider(
+    async fn get_allowed_context_provider(
         &self,
         loaded: &LoadedTicketState,
         source_id: &ContextSourceId,
     ) -> Option<Arc<dyn ContextProvider>> {
-        let allowed = loaded
+        let provider = read_rwlock(&self.contexts).get(source_id).cloned()?;
+        let explicitly_allowed = loaded
             .projection
             .selected_context_sources
             .contains(source_id)
@@ -2426,12 +2445,14 @@ impl AutopilotEngine {
                     .projection
                     .candidate_context_sources
                     .contains(source_id));
+        if explicitly_allowed {
+            return Some(provider);
+        }
 
-        let provider = read_rwlock(&self.contexts).get(source_id).cloned()?;
-        if allowed || loaded.projection.selected_context_sources.is_empty() {
-            Some(provider)
-        } else {
-            None
+        // 未显式选中或不在候选白名单内时，仅允许访问全局强制背景（ContextScope::Global）。
+        match provider.describe().await {
+            Ok(desc) if desc.scope == ContextScope::Global => Some(provider),
+            Ok(_) | Err(_) => None,
         }
     }
 
