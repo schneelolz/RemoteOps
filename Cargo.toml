@@ -41,6 +41,7 @@ members = [
     "tests/remoteops-mcp-smoke",
     "tests/remoteops-control-smoke",
     "autopilot/core",
+    "autopilot/adapters/sqlite",
 ]
 
 [workspace.package]

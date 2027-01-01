@@ -4688,6 +4688,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "remoteops-autopilot-sqlite"
+version = "0.2.0-preview.5"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "remoteops-autopilot-core",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+]
+
+[[package]]
 name = "remoteops-bridge"
 version = "0.1.2"
 dependencies = [
