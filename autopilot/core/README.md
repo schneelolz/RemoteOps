@@ -1,6 +1,6 @@
 # `remoteops-autopilot-core`
 
-`remoteops-autopilot-core` 是 Autopilot 的纯逻辑核心契约库，定义强类型标识、脱敏凭据、工单/远端会话/动作三套解耦状态机、完整 `Checkpoint` 快照模型、5 大异步扩展插槽（`ContextProvider`、`ModelProvider`、`RemoteExecutor`、`TicketStore`、`Notifier`）以及无副作用纯函数治理引擎（多背景从严合并与四道熔断阀）。
+`remoteops-autopilot-core` 是 Autopilot 的纯逻辑核心契约与编排引擎库，定义强类型标识、脱敏凭据、注入式时钟（`Clock`）、工单/远端会话/动作三套解耦状态机、完整 `Checkpoint` 快照模型、5 大异步扩展插槽（`ContextProvider`、`ModelProvider`、`RemoteExecutor`、`TicketStore`、`Notifier`）、无副作用纯函数治理引擎（多背景从严合并与四道熔断阀）以及单步确定性编排核心 `AutopilotEngine`。
 
 ## 许可证与零 AGPL 依赖边界
 

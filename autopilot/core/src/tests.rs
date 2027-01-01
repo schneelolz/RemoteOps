@@ -1226,4 +1226,14 @@ fn remote_and_store_port_contracts_cover_errors_and_atomic_commit_boundary() {
     };
     assert!(conflict.to_string().contains("版本冲突"));
     assert!(dup.to_string().contains("幂等键"));
+
+    let interaction = crate::RemoteInteractionState {
+        gui_human_active: true,
+        external_state_drift: Some("config changed by operator".to_owned()),
+    };
+    assert!(interaction.gui_human_active);
+    assert!(interaction.external_state_drift.is_some());
+
+    let clock = crate::SystemClock;
+    let _now = crate::Clock::now(&clock);
 }

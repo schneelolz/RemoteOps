@@ -433,6 +433,18 @@ pub struct RemoteActionResult {
     pub attachments: Vec<AttachmentRef>,
 }
 
+/// 当前远端会话的轻量交互态与写前外部状态漂移摘要。
+///
+/// 核心层仅通过该只读快照判断是否需要对现场人工 GUI 输入让权或中止过期后台写操作，
+/// 不在核心库中耦合任何桌面锁或具体平台 GUI 实现细节。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteInteractionState {
+    /// 远端桌面当前是否存在人工活跃键鼠交互。
+    pub gui_human_active: bool,
+    /// 写操作前检测到的外部状态漂移说明（若为 `Some`，说明环境已被人工或其他进程改动）。
+    pub external_state_drift: Option<String>,
+}
+
 /// 当前远端会话支持的能力集合。
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -558,6 +570,13 @@ pub trait RemoteExecutor: Send + Sync {
         session_id: &SessionId,
         session_generation: SessionGeneration,
     ) -> Result<RemoteCapabilities, RemoteError>;
+
+    /// 查询当前远端会话的轻量交互态与写前外部状态漂移摘要（只读）。
+    async fn interaction_state(
+        &self,
+        session_id: &SessionId,
+        session_generation: SessionGeneration,
+    ) -> Result<RemoteInteractionState, RemoteError>;
 
     /// 在强绑定上下文下执行单个远端动作。
     async fn execute(
@@ -743,6 +762,15 @@ pub trait TicketStore: Send + Sync {
     /// 原子提交单步状态变更（事件追加 + 动作/审批更新 + `Checkpoint` 推进 + `revision` 递增）。
     async fn commit_step(&self, request: CommitStepRequest)
     -> Result<CommitStepResult, StoreError>;
+
+    /// 按工单 ID 与幂等键查询已落盘的原始提交结果。
+    ///
+    /// 用于“存储已落盘但响应丢失”场景下安全恢复原始 [`CommitStepResult`]，避免重复写入。
+    async fn lookup_commit(
+        &self,
+        ticket_id: &TicketId,
+        idempotency_key: &IdempotencyKey,
+    ) -> Result<Option<CommitStepResult>, StoreError>;
 }
 
 // ============================================================================
