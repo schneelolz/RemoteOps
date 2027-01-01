@@ -2,6 +2,7 @@
 #![allow(clippy::missing_errors_doc)]
 
 mod image;
+mod single_turn;
 
 use std::{
     collections::BTreeMap,
@@ -18,6 +19,9 @@ use thiserror::Error;
 
 pub use image::{
     ImageDetail, ImageInput, MAX_IMAGE_BYTES, MAX_IMAGES_PER_REQUEST, SUPPORTED_IMAGE_MIME_TYPES,
+};
+pub use single_turn::{
+    SingleTurnRequest, SingleTurnResponse, TokenUsage, ToolResult, TurnMessage, TurnRole,
 };
 
 const DEFAULT_MAX_TOOL_ROUNDS: usize = 8;
@@ -155,7 +159,7 @@ pub struct ToolDefinition {
 }
 
 /// 模型请求执行的一次工具调用。
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ToolCall {
     /// 协议返回的调用标识。
     pub id: String,
@@ -229,6 +233,20 @@ pub enum AiError {
     /// 工具执行失败。
     #[error("AI 工具执行失败：{0}")]
     Tool(String),
+    /// 请求发出后等待上游响应超时（难以确认上游是否已计费）。
+    #[error("AI 请求超时：{0}")]
+    Timeout(String),
+    /// 请求发出后传输连接或响应流异常中断（难以确认上游是否已计费）。
+    #[error("AI 响应流中断：{0}")]
+    StreamInterrupted(String),
+    /// 上游返回非 2xx HTTP 状态码。
+    #[error("AI 接口返回 HTTP {status}：{message}")]
+    HttpStatus {
+        /// HTTP 状态码。
+        status: u16,
+        /// 脱敏后的错误说明。
+        message: String,
+    },
 }
 
 #[derive(Debug)]
@@ -253,12 +271,20 @@ pub struct AiClient {
 }
 
 impl AiClient {
-    /// 创建客户端并校验配置。
+    /// 创建客户端并校验配置（使用默认 2 分钟单次请求超时）。
     pub fn new(config: AiClientConfig) -> Result<Self, AiError> {
+        Self::with_timeout(config, Duration::from_mins(2))
+    }
+
+    /// 创建带有显式单次 HTTP 请求超时的客户端并校验配置。
+    pub fn with_timeout(
+        config: AiClientConfig,
+        request_timeout: Duration,
+    ) -> Result<Self, AiError> {
         let _ = rustls::crypto::ring::default_provider().install_default();
         Ok(Self {
             http: Client::builder()
-                .timeout(Duration::from_mins(2))
+                .timeout(request_timeout)
                 .build()
                 .map_err(|error| AiError::Configuration(error.to_string()))?,
             config: config.normalized()?,
