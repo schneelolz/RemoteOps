@@ -1,0 +1,25 @@
+[package]
+name = "remoteops-autopilot-sqlite"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license = "MIT OR Apache-2.0"
+description = "Autopilot 工单持久化 SQLite WAL 适配器（MIT OR Apache-2.0，零 AGPL 依赖边界）"
+
+[dependencies]
+remoteops-autopilot-core = { path = "../../core" }
+async-trait.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
