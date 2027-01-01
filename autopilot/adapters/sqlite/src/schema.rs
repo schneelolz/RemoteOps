@@ -3,7 +3,7 @@
 //! 结构红线：所有表结构严禁包含任何远端控制码明文列。
 
 use crate::error::SqliteStoreError;
-use rusqlite::{Connection, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
 use std::time::Duration;
 
 /// 当前 `SQLite` Schema 版本号（存入 `PRAGMA user_version`）。
@@ -38,6 +38,9 @@ CREATE TABLE IF NOT EXISTS tickets (
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
 );
+
+CREATE INDEX IF NOT EXISTS idx_tickets_updated_id
+    ON tickets (updated_at DESC, ticket_id DESC);
 
 -- 2. 工单事件流表（复合主键支持 seq > after_seq ORDER BY seq ASC LIMIT ? 高效分页）
 CREATE TABLE IF NOT EXISTS ticket_events (
@@ -221,6 +224,7 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), SqliteStoreError> {
         });
     }
     if current == SCHEMA_VERSION {
+        ensure_v1_additive_indexes(conn)?;
         return Ok(());
     }
 
@@ -236,6 +240,26 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), SqliteStoreError> {
         tx.execute_batch(SCHEMA_V1_DDL)?;
         tx.pragma_update(None, "user_version", i64::from(SCHEMA_VERSION))?;
     }
+    tx.commit()?;
+    Ok(())
+}
+
+fn ensure_v1_additive_indexes(conn: &mut Connection) -> Result<(), SqliteStoreError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_tickets_updated_id'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if exists.is_some() {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_tickets_updated_id ON tickets (updated_at DESC, ticket_id DESC);",
+    )?;
     tx.commit()?;
     Ok(())
 }

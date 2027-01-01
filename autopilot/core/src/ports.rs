@@ -773,6 +773,126 @@ pub trait TicketStore: Send + Sync {
     ) -> Result<Option<CommitStepResult>, StoreError>;
 }
 
+/// 工单分页列表默认每页条数。
+pub const DEFAULT_TICKET_LIST_LIMIT: usize = 20;
+
+/// 工单分页列表硬上限条数（防止无界全表扫描）。
+pub const MAX_TICKET_LIST_LIMIT: usize = 100;
+
+/// 工单主态大类（用于多状态组合筛查）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TicketStateGroup {
+    /// 运行态（`TicketStatus::Running`）。
+    Running,
+    /// 等待态（`TicketStatus::Waiting(_)`）。
+    Waiting,
+    /// 结案态（`TicketStatus::Closed(_)`）。
+    Closed,
+}
+
+impl TicketStateGroup {
+    /// 判断指定工单状态是否属于当前主态大类。
+    #[must_use]
+    pub const fn matches_status(self, status: TicketStatus) -> bool {
+        match self {
+            Self::Running => matches!(status, TicketStatus::Running),
+            Self::Waiting => matches!(status, TicketStatus::Waiting(_)),
+            Self::Closed => matches!(status, TicketStatus::Closed(_)),
+        }
+    }
+}
+
+/// 只读工单列表筛选条件。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "value", rename_all = "snake_case")]
+pub enum TicketStatusFilter {
+    /// 返回全部工单。
+    #[default]
+    All,
+    /// 仅返回处于运行态（`Running`）的工单。
+    Running,
+    /// 仅返回处于等待态（`Waiting(_)`）的工单。
+    Waiting,
+    /// 仅返回处于结案态（`Closed(_)`）的工单。
+    Closed,
+    /// 仅返回当前持有活跃远端会话（`remote_session.status == Active`）的工单。
+    ActiveRemoteSession,
+    /// 按一个或多个主态大类组合筛选（例如 `[Running, Waiting]`）。
+    Groups(Vec<TicketStateGroup>),
+    /// 按精确工单状态集合筛选（空集合不匹配任何工单）。
+    ExactStatuses(Vec<TicketStatus>),
+}
+
+impl TicketStatusFilter {
+    /// 判断单条工单记录是否命中当前筛选条件。
+    #[must_use]
+    pub fn matches(&self, ticket: &TicketRecord) -> bool {
+        match self {
+            Self::All => true,
+            Self::Running => matches!(ticket.status, TicketStatus::Running),
+            Self::Waiting => matches!(ticket.status, TicketStatus::Waiting(_)),
+            Self::Closed => matches!(ticket.status, TicketStatus::Closed(_)),
+            Self::ActiveRemoteSession => {
+                ticket.remote_session.status == crate::state::RemoteSessionStatus::Active
+            }
+            Self::Groups(groups) => groups
+                .iter()
+                .any(|group| group.matches_status(ticket.status)),
+            Self::ExactStatuses(statuses) => statuses.contains(&ticket.status),
+        }
+    }
+}
+
+/// 有界只读工单分页列表查询参数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketListQuery {
+    /// 工单状态筛选条件。
+    pub status_filter: TicketStatusFilter,
+    /// 请求每页返回条数（底层实现必须钳制在 `1..=MAX_TICKET_LIST_LIMIT`）。
+    pub limit: usize,
+    /// 上一页返回的不透明游标（首页传 `None`）。
+    pub cursor: Option<String>,
+}
+
+impl Default for TicketListQuery {
+    fn default() -> Self {
+        Self {
+            status_filter: TicketStatusFilter::All,
+            limit: DEFAULT_TICKET_LIST_LIMIT,
+            cursor: None,
+        }
+    }
+}
+
+impl TicketListQuery {
+    /// 返回钳制到 `1..=MAX_TICKET_LIST_LIMIT` 区间内的有效分页大小。
+    #[must_use]
+    pub fn normalized_limit(&self) -> usize {
+        self.limit.clamp(1, MAX_TICKET_LIST_LIMIT)
+    }
+}
+
+/// 只读工单分页查询结果。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketListPage {
+    /// 当前页工单主记录列表（仅含主记录与当前远端会话摘要，不加载事件流或附件）。
+    pub items: Vec<TicketRecord>,
+    /// 是否仍有后续页面可继续拉取。
+    pub has_more: bool,
+    /// 拉取下一页时携带的不透明游标。
+    pub next_cursor: Option<String>,
+}
+
+/// 独立于 [`TicketStore`] 的只读工单目录分页查询插槽。
+///
+/// 保持与 [`TicketStore`] 正交，确保已有存储实现与测试 Mock 零破坏。
+#[async_trait]
+pub trait TicketCatalog: Send + Sync {
+    /// 按确定性排序与有界游标分页查询工单主记录列表。
+    async fn list_tickets(&self, query: TicketListQuery) -> Result<TicketListPage, StoreError>;
+}
+
 // ============================================================================
 // 5. Notifier
 // ============================================================================

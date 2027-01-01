@@ -1,0 +1,26 @@
+[package]
+name = "remoteops-autopilot-worker"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Autopilot 无头后台工单调度库（单工单 Single-Flight、独立急停抢占、启动恢复与等待超时巡检，零 HTTP/Web 依赖）"
+
+[dependencies]
+remoteops-autopilot-core = { path = "../core" }
+remoteops-autopilot-sqlite = { path = "../adapters/sqlite" }
+async-trait.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -2,10 +2,11 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use remoteops_autopilot_core::{
     ActionFingerprint, ActionId, ActionKind, ActionRecord, ActionStatus, ApprovalId,
     ApprovalRecord, ApprovalSource, Checkpoint, CloseOutcome, CommitStepRequest, CommitStepResult,
-    DeviceId, EventSeq, HumanResolutionConfirmation, IdempotencyKey, ReleaseOutcome,
-    RemoteChannelKind, RemoteSessionRecord, RemoteSessionStatus, Revision, RunId,
-    SessionGeneration, SessionId, StoreError, TicketEvent, TicketId, TicketRecord, TicketStatus,
-    TicketStore, WaitingReason,
+    DeviceId, EventSeq, HumanResolutionConfirmation, IdempotencyKey, MAX_TICKET_LIST_LIMIT,
+    ReleaseOutcome, RemoteChannelKind, RemoteSessionRecord, RemoteSessionStatus, Revision, RunId,
+    SessionGeneration, SessionId, StoreError, TicketCatalog, TicketEvent, TicketId,
+    TicketListQuery, TicketRecord, TicketStateGroup, TicketStatus, TicketStatusFilter, TicketStore,
+    WaitingReason,
 };
 use remoteops_autopilot_sqlite::{
     ALL_TABLE_NAMES, DEFAULT_BUSY_TIMEOUT_MS, SCHEMA_VERSION, SqliteTicketStore,
@@ -1101,4 +1102,265 @@ async fn idempotent_duplicate_commit_lookup_and_atomic_rollback_on_invalid_event
         &gap_idem,
     )
     .await;
+}
+
+async fn seed_catalog_fixtures(store: &SqliteTicketStore, t0: DateTime<Utc>) {
+    let fixtures = [
+        (
+            "tk-a",
+            t0 + Duration::seconds(1),
+            TicketStatus::Running,
+            false,
+        ),
+        (
+            "tk-b",
+            t0 + Duration::seconds(2),
+            TicketStatus::Waiting(WaitingReason::NeedInfo),
+            true,
+        ),
+        (
+            "tk-c",
+            t0 + Duration::seconds(2),
+            TicketStatus::Running,
+            true,
+        ),
+        (
+            "tk-d",
+            t0 + Duration::seconds(3),
+            TicketStatus::Closed(CloseOutcome::Diagnosed),
+            false,
+        ),
+        (
+            "tk-e",
+            t0 + Duration::seconds(4),
+            TicketStatus::Waiting(WaitingReason::NeedAccessCode),
+            false,
+        ),
+        (
+            "tk-f",
+            t0 + Duration::seconds(5),
+            TicketStatus::Running,
+            false,
+        ),
+    ];
+
+    for (id, ts, status, active_remote) in fixtures {
+        let (mut ticket, cp) = make_ticket(id, &format!("run-{id}"), ts);
+        ticket.status = status;
+        if active_remote {
+            ticket.remote_session.begin_pairing().expect("pairing");
+            ticket
+                .remote_session
+                .mark_active(
+                    SessionId::new(format!("sess-{id}")).expect("sess"),
+                    SessionGeneration::new(1),
+                    DeviceId::new(format!("dev-{id}")).expect("dev"),
+                    RemoteChannelKind::NativeAi,
+                    ts,
+                )
+                .expect("active");
+        }
+        store.create_ticket(ticket, cp).await.expect("create");
+    }
+}
+
+#[tokio::test]
+async fn catalog_additive_index_and_multipage_cursor_traversal() {
+    let dir = tempdir().expect("tempdir");
+    let db_path = dir.path().join("catalog.sqlite3");
+    let store = SqliteTicketStore::open(&db_path).expect("open");
+    let t0 = fixed_time();
+
+    // 验证非破坏性索引 idx_tickets_updated_id 已建齐，且旧 v1 库缺少该索引时重开可幂等补齐。
+    {
+        let raw = Connection::open(&db_path).expect("raw open");
+        let idx: Option<String> = raw
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tickets_updated_id'",
+                [],
+                |row| row.get(0),
+            )
+            .ok();
+        assert_eq!(idx.as_deref(), Some("idx_tickets_updated_id"));
+        raw.execute("DROP INDEX idx_tickets_updated_id", [])
+            .expect("drop index");
+    }
+    drop(store);
+    let store = SqliteTicketStore::open(&db_path).expect("reopen restores index");
+    {
+        let raw = Connection::open(&db_path).expect("raw open 2");
+        let user_version: u32 = raw
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(user_version, SCHEMA_VERSION);
+        let idx: String = raw
+            .query_row(
+                "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_tickets_updated_id'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index restored");
+        assert_eq!(idx, "idx_tickets_updated_id");
+    }
+
+    seed_catalog_fixtures(&store, t0).await;
+
+    let mut collected_ids = Vec::new();
+    let mut cursor = None;
+    let mut pages = 0usize;
+    loop {
+        let page = store
+            .list_tickets(TicketListQuery {
+                status_filter: TicketStatusFilter::All,
+                limit: 2,
+                cursor: cursor.clone(),
+            })
+            .await
+            .expect("list page");
+        pages += 1;
+        collected_ids.extend(page.items.iter().map(|t| t.ticket_id.as_str().to_owned()));
+        cursor = page.next_cursor;
+        if !page.has_more {
+            assert!(cursor.is_none());
+            break;
+        }
+        assert!(cursor.is_some());
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(
+        collected_ids,
+        vec!["tk-f", "tk-e", "tk-d", "tk-c", "tk-b", "tk-a"]
+    );
+}
+
+#[tokio::test]
+async fn catalog_status_filters_bad_cursor_and_limit_clamping() {
+    let store = SqliteTicketStore::open_in_memory().expect("mem");
+    let t0 = fixed_time();
+    seed_catalog_fixtures(&store, t0).await;
+
+    let running = store
+        .list_tickets(TicketListQuery {
+            status_filter: TicketStatusFilter::Running,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("running");
+    assert_eq!(
+        running
+            .items
+            .iter()
+            .map(|t| t.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tk-f", "tk-c", "tk-a"]
+    );
+
+    let active_remote = store
+        .list_tickets(TicketListQuery {
+            status_filter: TicketStatusFilter::ActiveRemoteSession,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("active remote");
+    assert_eq!(
+        active_remote
+            .items
+            .iter()
+            .map(|t| t.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tk-c", "tk-b"]
+    );
+
+    let open_group = store
+        .list_tickets(TicketListQuery {
+            status_filter: TicketStatusFilter::Groups(vec![
+                TicketStateGroup::Running,
+                TicketStateGroup::Waiting,
+            ]),
+            limit: 2,
+            cursor: None,
+        })
+        .await
+        .expect("open group page 1");
+    assert_eq!(
+        open_group
+            .items
+            .iter()
+            .map(|t| t.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tk-f", "tk-e"]
+    );
+    assert!(open_group.has_more);
+
+    let closed = store
+        .list_tickets(TicketListQuery {
+            status_filter: TicketStatusFilter::Closed,
+            limit: 10,
+            cursor: None,
+        })
+        .await
+        .expect("closed");
+    assert_eq!(
+        closed
+            .items
+            .iter()
+            .map(|t| t.ticket_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["tk-d"]
+    );
+}
+
+#[tokio::test]
+async fn catalog_rejects_bad_cursor_and_clamps_limit_bounds() {
+    let store = SqliteTicketStore::open_in_memory().expect("mem");
+    let t0 = fixed_time();
+    seed_catalog_fixtures(&store, t0).await;
+
+    for bad in [
+        "",
+        "not-a-cursor",
+        "invalid-ts|tk-a",
+        "2027-01-01T12:00:00Z|",
+    ] {
+        let err = store
+            .list_tickets(TicketListQuery {
+                status_filter: TicketStatusFilter::All,
+                limit: 10,
+                cursor: Some(bad.to_owned()),
+            })
+            .await
+            .expect_err("非法游标必须被拒绝");
+        assert!(matches!(err, StoreError::InvalidState(_)));
+    }
+
+    let zero_limit = store
+        .list_tickets(TicketListQuery {
+            status_filter: TicketStatusFilter::All,
+            limit: 0,
+            cursor: None,
+        })
+        .await
+        .expect("zero limit clamped");
+    assert_eq!(zero_limit.items.len(), 1);
+    assert!(zero_limit.has_more);
+
+    let bulk_store = SqliteTicketStore::open_in_memory().expect("bulk");
+    for i in 0..(MAX_TICKET_LIST_LIMIT + 15) {
+        let id = format!("bulk-{i:04}");
+        let ts = t0 + Duration::seconds(i64::try_from(i).expect("i64"));
+        let (ticket, cp) = make_ticket(&id, &format!("run-{i}"), ts);
+        bulk_store.create_ticket(ticket, cp).await.expect("bulk");
+    }
+    let clamped = bulk_store
+        .list_tickets(TicketListQuery {
+            status_filter: TicketStatusFilter::All,
+            limit: MAX_TICKET_LIST_LIMIT * 10,
+            cursor: None,
+        })
+        .await
+        .expect("clamped");
+    assert_eq!(clamped.items.len(), MAX_TICKET_LIST_LIMIT);
+    assert!(clamped.has_more);
 }

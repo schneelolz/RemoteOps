@@ -103,6 +103,19 @@ impl InMemoryTicketStore {
         self.inner.lock().expect("lock store").lookup_commit_calls
     }
 
+    /// 模拟崩溃：直接更新指定工单的持久化远端会话与快照（供重启恢复测试使用）。
+    pub fn inject_remote_session(&self, ticket_id: &TicketId, remote_session: RemoteSessionRecord) {
+        let mut inner = self.inner.lock().expect("lock store");
+        if let Some(ticket) = inner.tickets.get_mut(ticket_id) {
+            ticket.remote_session = remote_session.clone();
+        }
+        if let Some(cp) = inner.checkpoints.get_mut(ticket_id) {
+            cp.target_device_id = remote_session.target_device_id;
+            cp.session_id = remote_session.session_id;
+            cp.session_generation = Some(remote_session.generation);
+        }
+    }
+
     /// 模拟崩溃：直接把指定动作改写为 `Executing` 并写入 `Checkpoint.pending_actions`（跳过常规完成阶段）。
     pub fn inject_crashed_executing_action(&self, ticket_id: &TicketId, action: &ActionRecord) {
         let mut inner = self.inner.lock().expect("lock store");
@@ -526,6 +539,7 @@ struct RemoteInner {
     interaction_error: Option<RemoteError>,
     stop_confirmation: Option<ControlConfirmation>,
     release_confirmation: Option<ControlConfirmation>,
+    release_error: Option<RemoteError>,
     before_execute_hook: Option<BeforeExecuteHook>,
 }
 
@@ -552,6 +566,7 @@ impl MockRemoteExecutor {
                 interaction_error: None,
                 stop_confirmation: None,
                 release_confirmation: None,
+                release_error: None,
                 before_execute_hook: None,
             }),
         }
@@ -596,6 +611,12 @@ impl MockRemoteExecutor {
         let mut inner = self.inner.lock().expect("lock remote");
         inner.stop_confirmation = Some(stop);
         inner.release_confirmation = Some(release);
+        inner.release_error = None;
+    }
+
+    pub fn set_release_error(&self, err: RemoteError) {
+        let mut inner = self.inner.lock().expect("lock remote");
+        inner.release_error = Some(err);
     }
 
     pub fn set_before_execute_hook(&self, hook: BeforeExecuteHook) {
@@ -764,6 +785,9 @@ impl RemoteExecutor for MockRemoteExecutor {
     ) -> Result<ControlConfirmation, RemoteError> {
         let mut inner = self.inner.lock().expect("lock remote");
         inner.release_calls += 1;
+        if let Some(err) = inner.release_error.clone() {
+            return Err(err);
+        }
         Ok(inner
             .release_confirmation
             .clone()

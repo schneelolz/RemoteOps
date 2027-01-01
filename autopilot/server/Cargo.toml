@@ -1,0 +1,45 @@
+[package]
+name = "remoteops-autopilot-server"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Autopilot 无头 HTTP/SSE 最小只读闭环服务端（含本地图片附件存储、Markdown 背景提供器与同进程 Worker 集成）"
+
+[dependencies]
+remoteops-autopilot-core = { path = "../core" }
+remoteops-autopilot-sqlite = { path = "../adapters/sqlite" }
+remoteops-autopilot-remoteops = { path = "../adapters/remoteops" }
+remoteops-autopilot-worker = { path = "../worker" }
+remoteops-ai = { path = "../../crates/remoteops-ai" }
+remoteops-application = { path = "../../crates/remoteops-application" }
+remoteops-domain = { path = "../../crates/remoteops-domain" }
+async-trait.workspace = true
+axum.workspace = true
+bytes.workspace = true
+chrono.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+remoteops-protocol = { path = "../../crates/remoteops-protocol" }
+rcgen = "0.14"
+reqwest.workspace = true
+rustls.workspace = true
+tempfile.workspace = true
+tokio-rustls.workspace = true
+
+[lints]
+workspace = true

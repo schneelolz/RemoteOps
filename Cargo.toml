@@ -43,6 +43,8 @@ members = [
     "autopilot/core",
     "autopilot/adapters/sqlite",
     "autopilot/adapters/remoteops",
+    "autopilot/worker",
+    "autopilot/server",
 ]
 
 [workspace.package]

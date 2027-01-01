@@ -4713,6 +4713,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "remoteops-autopilot-server"
+version = "0.2.0-preview.5"
+dependencies = [
+ "async-trait",
+ "axum",
+ "bytes",
+ "chrono",
+ "clap",
+ "futures-util",
+ "hex",
+ "rcgen",
+ "remoteops-ai",
+ "remoteops-application",
+ "remoteops-autopilot-core",
+ "remoteops-autopilot-remoteops",
+ "remoteops-autopilot-sqlite",
+ "remoteops-autopilot-worker",
+ "remoteops-domain",
+ "remoteops-protocol",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tokio-rustls",
+ "tracing",
+ "tracing-subscriber",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "remoteops-autopilot-sqlite"
 version = "0.2.0-preview.5"
 dependencies = [
@@ -4725,6 +4760,22 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+]
+
+[[package]]
+name = "remoteops-autopilot-worker"
+version = "0.2.0-preview.5"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "remoteops-autopilot-core",
+ "remoteops-autopilot-sqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
