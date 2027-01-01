@@ -214,3 +214,5 @@ bash scripts/Build-MacosDesktop.sh
 ## License
 
 RemoteOps is licensed under [AGPL-3.0-only](LICENSE). It remains self-hosted and vendor-neutral; verify the license terms of any third-party AI or visual provider separately.
+
+The standalone Autopilot core contract crate under [`autopilot/core`](autopilot/core/README.md) is dual-licensed under `MIT OR Apache-2.0` and maintains a strict zero-AGPL dependency boundary.

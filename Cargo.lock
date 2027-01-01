@@ -4673,6 +4673,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "remoteops-autopilot-core"
+version = "0.2.0-preview.5"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.20",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "remoteops-bridge"
 version = "0.1.2"
 dependencies = [
