@@ -915,24 +915,35 @@ fn redact_remote_error(
     }
 }
 
+fn sanitize_json_value(value: &mut Value, external_ref: Option<&str>, raw_command: Option<&str>) {
+    match value {
+        Value::String(text) => {
+            *text = redact_sensitive_text(text, external_ref, raw_command);
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_json_value(item, external_ref, raw_command);
+            }
+        }
+        Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if key == "approval_id" && !val.is_null() {
+                    *val = Value::String("[REDACTED]".to_owned());
+                } else {
+                    sanitize_json_value(val, external_ref, raw_command);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
 fn sanitize_controlled_write_output(
     output: &mut Value,
     external_ref: Option<&str>,
     raw_command: Option<&str>,
 ) {
-    let Some(obj) = output.as_object_mut() else {
-        return;
-    };
-    if obj.get("approval_id").is_some_and(|v| !v.is_null()) {
-        obj.insert(
-            "approval_id".to_owned(),
-            Value::String("[REDACTED]".to_owned()),
-        );
-    }
-    if let Some(summary) = obj.get("summary").and_then(Value::as_str) {
-        let sanitized = redact_sensitive_text(summary, external_ref, raw_command);
-        obj.insert("summary".to_owned(), Value::String(sanitized));
-    }
+    sanitize_json_value(output, external_ref, raw_command);
 }
 
 fn summarize_controlled_write_output(tool_name: &str, output: &Value) -> String {

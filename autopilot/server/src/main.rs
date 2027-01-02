@@ -14,8 +14,8 @@ use remoteops_autopilot_core::{
     TicketStore,
 };
 use remoteops_autopilot_remoteops::{
-    AttachmentLoader, ModelPricing, RemoteOpsExecutor, RemoteOpsModelProvider,
-    RemoteOpsModelProviderConfig,
+    AttachmentLoader, ModelPricing, RemoteOpsExecutor, RemoteOpsExecutorConfig,
+    RemoteOpsModelProvider, RemoteOpsModelProviderConfig,
 };
 use remoteops_autopilot_server::{
     AppState, ContextRegistry, ContextSourceConfig, ContextSourceKind, DirectoryContextLimits,
@@ -26,7 +26,7 @@ use remoteops_autopilot_sqlite::SqliteTicketStore;
 use remoteops_autopilot_worker::{
     AutopilotWorker, BlockingTicketStoreAdapter, UnavailableRemoteExecutor, WorkerConfig,
 };
-use remoteops_domain::{ControllerInstanceId, ControllerOwnerId, PermissionMode};
+use remoteops_domain::{ControllerInstanceId, ControllerOwnerId};
 
 /// `RemoteOps` Autopilot 无头服务端命令行参数。
 #[derive(Debug, Parser)]
@@ -48,6 +48,9 @@ struct CliArgs {
     /// 显式允许监听非回环地址（默认禁止）。
     #[arg(long, env = "AUTOPILOT_ALLOW_NON_LOOPBACK")]
     allow_non_loopback: bool,
+    /// 显式开启受控审批写能力（默认关闭，仅只读）。
+    #[arg(long, env = "AUTOPILOT_ALLOW_CONTROLLED_WRITES")]
+    allow_controlled_writes: bool,
     /// Bearer API Token（长度至少 16 字节）。
     #[arg(long, env = "AUTOPILOT_API_TOKEN")]
     api_token: Option<String>,
@@ -98,7 +101,14 @@ async fn run() -> Result<(), String> {
         &cfg.relay
     {
         let client = connect_relay(relay_cfg).await?;
-        (Arc::new(RemoteOpsExecutor::new(client)), true)
+        let executor = RemoteOpsExecutor::with_config(
+            client,
+            RemoteOpsExecutorConfig {
+                allow_controlled_writes: cfg.allow_controlled_writes,
+                ..RemoteOpsExecutorConfig::default()
+            },
+        );
+        (Arc::new(executor), true)
     } else {
         tracing::info!("未配置 RemoteOps Relay，自动启用离线只读模式（UnavailableRemoteExecutor）");
         (Arc::new(UnavailableRemoteExecutor::new()), false)
@@ -155,6 +165,7 @@ async fn run() -> Result<(), String> {
         server_global_rules: AppState::default_readonly_global_rules(),
         default_circuit_breaker_limits: CircuitBreakerLimits::new(20, 300_000, 10_000_000),
         relay_configured,
+        allow_controlled_writes: cfg.allow_controlled_writes,
     };
 
     let router = build_router(app_state);
@@ -181,6 +192,7 @@ fn load_effective_config(cli: CliArgs) -> Result<ServerConfig, String> {
             attachments_dir: PathBuf::from("./data/attachments"),
             listen_addr: remoteops_autopilot_server::config::DEFAULT_LISTEN_ADDR.to_owned(),
             allow_non_loopback: false,
+            allow_controlled_writes: false,
             api_token: String::new(),
             model: Some(ModelServerConfig {
                 profile_id: "default".to_owned(),
@@ -214,6 +226,9 @@ fn load_effective_config(cli: CliArgs) -> Result<ServerConfig, String> {
     }
     if cli.allow_non_loopback {
         cfg.allow_non_loopback = true;
+    }
+    if cli.allow_controlled_writes {
+        cfg.allow_controlled_writes = true;
     }
     if let Some(api_token) = cli.api_token {
         cfg.api_token = api_token;
@@ -373,7 +388,7 @@ async fn connect_relay(
             audit_log: None,
             controller_kind: ControllerKind::Ai,
             owner_id,
-            permission_mode: PermissionMode::ReadOnly,
+            permission_mode: cfg.permission_mode.to_domain_permission_mode(),
             authentication_token: cfg.authentication_token.clone(),
             reconnect_delay: Duration::from_secs(1),
         },

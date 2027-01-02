@@ -2785,3 +2785,290 @@ async fn scenario_phase1_consume_passes_verified_execution_grant_and_redacts_eve
         "Checkpoint 绝不得泄露 external_ref 明文"
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scenario_23_request_human_takeover_converges_executing_write_without_releasing_session() {
+    let h = TestHarness::new();
+    let m1 = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    h.engine
+        .register_model(Arc::clone(&m1) as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+    h.remote.bind_code_to_device("CODE-TAKEOVER-23", "dev-23");
+
+    // 1. 先执行一个只读动作建立 Active 远端会话。
+    m1.push_tool_call(
+        tool_call(
+            "call-ro-init",
+            TOOL_REMOTE_ACTION,
+            json!({
+                "kind": "read_only",
+                "tool_name": "check_service",
+                "arguments": {},
+                "summary": "初始化只读检查并建立活跃会话"
+            }),
+        ),
+        500,
+        0,
+    );
+    // 2. 人工接管恢复后，模型尝试再发一个新写操作 -> 必须被 Unknown 门禁拦截（RequireReadonlyReconciliation）。
+    m1.push_tool_call(
+        tool_call(
+            "call-write-blocked",
+            TOOL_REMOTE_ACTION,
+            json!({
+                "kind": "write_background",
+                "tool_name": "restart_service",
+                "arguments": { "service_name": "Spooler" },
+                "summary": "尝试在未核对前重放写操作"
+            }),
+        ),
+        500,
+        0,
+    );
+    // 3. 模型先执行只读核对动作 -> 放行并成功。
+    m1.push_tool_call(
+        tool_call(
+            "call-ro-verify",
+            TOOL_REMOTE_ACTION,
+            json!({
+                "kind": "read_only",
+                "tool_name": "check_service",
+                "arguments": { "service_name": "Spooler" },
+                "summary": "只读核对服务状态"
+            }),
+        ),
+        500,
+        0,
+    );
+    // 4. 核对收敛后模型再次发起写操作 -> 正常进入 NeedApproval（不再被 Unknown 拦截）。
+    m1.push_tool_call(
+        tool_call(
+            "call-write-after-reconcile",
+            TOOL_REMOTE_ACTION,
+            json!({
+                "kind": "write_background",
+                "tool_name": "restart_service",
+                "arguments": { "service_name": "Spooler" },
+                "summary": "核对后再次申请受控写操作"
+            }),
+        ),
+        500,
+        0,
+    );
+
+    let mut req = base_ticket_request("m1", PermissionLevel::ExternalApproval);
+    req.access_code = Some(h.make_ephemeral_code("CODE-TAKEOVER-23", 600, 3));
+    let ticket = h.engine.create_ticket(req).await.expect("create");
+
+    let step_ro = h.engine.step(&ticket.ticket_id).await.expect("init ro");
+    assert!(matches!(step_ro, StepOutcome::Progressed { .. }));
+    assert_eq!(h.remote.execute_call_count(), 1);
+
+    // 模拟后台慢写步骤已通过 Phase 1 落盘为 ActionStatus::Executing（并额外存在一个 Executing 只读动作）。
+    let t_before = h
+        .store
+        .load_ticket(&ticket.ticket_id)
+        .await
+        .expect("load")
+        .expect("exists");
+    let mut cp_before = h
+        .store
+        .load_checkpoint(&ticket.ticket_id)
+        .await
+        .expect("cp")
+        .expect("exists");
+    let now = h.clock.now();
+    let exec_write_id = ActionId::new("act-takeover-exec-write").expect("aid");
+    let exec_ro_id = ActionId::new("act-takeover-exec-ro").expect("aid");
+    let exec_write = ActionRecord {
+        action_id: exec_write_id.clone(),
+        idempotency_key: IdempotencyKey::generate(),
+        kind: ActionKind::WriteBackground,
+        status: ActionStatus::Executing,
+        tool_name: "restart_service".to_owned(),
+        summary: "正在执行的慢写动作".to_owned(),
+        fingerprint: compute_action_fingerprint(
+            ActionKind::WriteBackground,
+            "restart_service",
+            &json!({ "service_name": "Spooler" }),
+        ),
+        session_id: t_before.remote_session.session_id.clone(),
+        session_generation: Some(t_before.remote_session.generation),
+        approval_id: None,
+        created_at: now,
+        updated_at: now,
+        reconciled_by_action_id: None,
+    };
+    let exec_ro = ActionRecord {
+        action_id: exec_ro_id.clone(),
+        idempotency_key: IdempotencyKey::generate(),
+        kind: ActionKind::ReadOnly,
+        status: ActionStatus::Executing,
+        tool_name: "check_service".to_owned(),
+        summary: "正在执行的只读动作".to_owned(),
+        fingerprint: compute_action_fingerprint(ActionKind::ReadOnly, "check_service", &json!({})),
+        session_id: t_before.remote_session.session_id.clone(),
+        session_generation: Some(t_before.remote_session.generation),
+        approval_id: None,
+        created_at: now,
+        updated_at: now,
+        reconciled_by_action_id: None,
+    };
+    cp_before
+        .pending_actions
+        .push(remoteops_autopilot_core::PendingActionSnapshot::from_action_record(&exec_write));
+    cp_before
+        .pending_actions
+        .push(remoteops_autopilot_core::PendingActionSnapshot::from_action_record(&exec_ro));
+    h.store
+        .commit_step(remoteops_autopilot_core::CommitStepRequest {
+            ticket_id: ticket.ticket_id.clone(),
+            expected_version: t_before.revision,
+            idempotency_key: IdempotencyKey::generate(),
+            updated_status: None,
+            updated_human_confirmation: None,
+            updated_remote_session: None,
+            events: Vec::new(),
+            actions: vec![exec_write, exec_ro],
+            approvals: Vec::new(),
+            checkpoint: cp_before,
+        })
+        .await
+        .expect("seed executing actions");
+
+    let rev_before_takeover = h
+        .store
+        .load_ticket(&ticket.ticket_id)
+        .await
+        .expect("load")
+        .expect("exists")
+        .revision;
+
+    // 触发人工接管：必须在同一次原子提交中收敛 Executing 动作 + 切换 Waiting(HumanTakeover)，且绝不释放远端会话。
+    let taken = h
+        .engine
+        .request_human_takeover(&ticket.ticket_id, "人工紧急接管桌面排查")
+        .await
+        .expect("takeover");
+    assert_eq!(
+        taken.status,
+        TicketStatus::Waiting(WaitingReason::HumanTakeover)
+    );
+    assert_eq!(
+        taken.revision,
+        rev_before_takeover.next().expect("single atomic commit"),
+        "Executing 收敛与 HumanTakeover 状态变更必须在同一次原子提交中完成"
+    );
+    assert_eq!(
+        taken.remote_session.status,
+        RemoteSessionStatus::Active,
+        "人工接管绝不得释放活跃远端会话"
+    );
+    assert_eq!(
+        h.remote.release_call_count(),
+        0,
+        "人工接管绝不得调用 remote.release"
+    );
+
+    let actions_after_takeover = h
+        .store
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions");
+    let write_after = actions_after_takeover
+        .iter()
+        .find(|a| a.action_id == exec_write_id)
+        .expect("write action");
+    assert_eq!(write_after.status, ActionStatus::Unknown);
+    let ro_after = actions_after_takeover
+        .iter()
+        .find(|a| a.action_id == exec_ro_id)
+        .expect("ro action");
+    assert_eq!(ro_after.status, ActionStatus::Cancelled);
+
+    let cp_after = h
+        .store
+        .load_checkpoint(&ticket.ticket_id)
+        .await
+        .expect("cp")
+        .expect("exists");
+    assert!(
+        cp_after.has_unreconciled_unknown_write(),
+        "Unknown 写动作必须留在 checkpoint.pending_actions 阻断后续新写重放"
+    );
+
+    // 恢复 AI 运行后，新写操作仍被阻断（RequireReadonlyReconciliation），不进入审批也不执行远端写。
+    let resumed = h
+        .engine
+        .resume_from_human_takeover(
+            &ticket.ticket_id,
+            Some("人工排查结束，交回 AI 核对".to_owned()),
+        )
+        .await
+        .expect("resume");
+    assert_eq!(resumed.status, TicketStatus::Running);
+
+    let blocked = h
+        .engine
+        .step(&ticket.ticket_id)
+        .await
+        .expect("blocked write");
+    assert!(matches!(
+        blocked,
+        StepOutcome::Progressed { ref summary, .. } if summary.contains("Unknown")
+    ));
+    assert_eq!(h.remote.execute_call_count(), 1, "未核对前严禁执行新写操作");
+
+    // 执行只读核对动作 -> 成功。
+    let verify_step = h.engine.step(&ticket.ticket_id).await.expect("verify ro");
+    assert!(matches!(verify_step, StepOutcome::Progressed { .. }));
+    assert_eq!(h.remote.execute_call_count(), 2);
+
+    let verify_action = h
+        .store
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions")
+        .into_iter()
+        .find(|a| {
+            a.kind == ActionKind::ReadOnly
+                && a.status == ActionStatus::Succeeded
+                && a.summary == "只读核对服务状态"
+        })
+        .expect("readonly verification action");
+
+    // 调用 reconcile_unknown_action 收敛 Unknown -> 解除写门禁。
+    h.engine
+        .reconcile_unknown_action(
+            &ticket.ticket_id,
+            &exec_write_id,
+            &verify_action.action_id,
+            ActionStatus::Succeeded,
+            "已通过只读查询确认服务状态正常",
+        )
+        .await
+        .expect("reconcile unknown");
+
+    let cp_reconciled = h
+        .store
+        .load_checkpoint(&ticket.ticket_id)
+        .await
+        .expect("cp")
+        .expect("exists");
+    assert!(!cp_reconciled.has_unreconciled_unknown_write());
+
+    // 核对收敛后再次申请写操作 -> 正常进入 Waiting(NeedApproval)。
+    let next_write = h.engine.step(&ticket.ticket_id).await.expect("next write");
+    assert!(matches!(
+        next_write,
+        StepOutcome::Waiting {
+            reason: WaitingReason::NeedApproval,
+            ..
+        }
+    ));
+}

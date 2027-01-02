@@ -558,6 +558,25 @@ impl AutopilotEngine {
         }
     }
 
+    async fn load_approval_with_external_ref(
+        &self,
+        approval_id: &crate::ids::ApprovalId,
+    ) -> Result<ApprovalRecord, EngineError> {
+        let mut approval = self
+            .store
+            .load_approval(approval_id)
+            .await?
+            .ok_or_else(|| {
+                EngineError::InvalidOperation(format!("未找到审批记录：{approval_id}"))
+            })?;
+        if approval.external_ref.is_none()
+            && let Some(in_memory_ref) = lock_mutex(&self.approval_external_refs).get(approval_id)
+        {
+            approval.external_ref = Some(in_memory_ref.as_str().to_owned());
+        }
+        Ok(approval)
+    }
+
     async fn validate_and_consume_approved(
         &self,
         loaded: &mut LoadedTicketState,
@@ -570,13 +589,7 @@ impl AutopilotEngine {
         let approval_id = action.approval_id.clone().ok_or_else(|| {
             EngineError::InvalidOperation("已批准动作缺少 approval_id".to_owned())
         })?;
-        let approval = self
-            .store
-            .load_approval(&approval_id)
-            .await?
-            .ok_or_else(|| {
-                EngineError::InvalidOperation(format!("未找到审批记录：{approval_id}"))
-            })?;
+        let approval = self.load_approval_with_external_ref(&approval_id).await?;
 
         let actual_fingerprint = compute_action_fingerprint(
             planned.remote_request.kind,
@@ -607,6 +620,7 @@ impl AutopilotEngine {
                 Ok(ApprovalGateResult::Proceed(Some(consumed)))
             }
             PolicyDecision::Deny(PolicyDenyReason::InvalidApproval(err)) => {
+                lock_mutex(&self.approval_external_refs).remove(&approval_id);
                 self.cancel_blocked_approved_action(
                     loaded,
                     action,
@@ -1006,7 +1020,10 @@ impl AutopilotEngine {
                 }),
                 now,
             )?);
-            approvals_to_commit.push(consumed.clone());
+            // 落盘消费后的审批记录严禁携带外部审批引用明文。
+            let mut sanitized_consumed = consumed.clone();
+            sanitized_consumed.external_ref = None;
+            approvals_to_commit.push(sanitized_consumed);
         }
 
         let _ = self
@@ -1021,6 +1038,9 @@ impl AutopilotEngine {
                 now,
             )
             .await?;
+        if let Some(consumed) = consumed_approval {
+            lock_mutex(&self.approval_external_refs).remove(&consumed.approval_id);
+        }
         Ok(())
     }
 
@@ -1748,7 +1768,7 @@ fn recover_interrupted_pairing(
     }
 }
 
-fn collect_lingering_executing(
+pub(super) fn collect_lingering_executing(
     loaded: &mut LoadedTicketState,
     now: DateTime<Utc>,
 ) -> Result<(Vec<ActionId>, Vec<ActionRecord>), EngineError> {

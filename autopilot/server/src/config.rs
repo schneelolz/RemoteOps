@@ -126,6 +126,31 @@ pub struct ResolvedModelPool {
     pub default_reasoning_effort: Option<ReasoningEffort>,
 }
 
+/// `RemoteOps` Relay 会话权限模式配置（M3-B2 严禁提供 `full_access` 枚举值）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayPermissionModeConfig {
+    /// 仅只读诊断模式（默认）。
+    #[default]
+    ReadOnly,
+    /// 控制端逐项单次审批模式（映射为 `PermissionMode::ControllerApproved`）。
+    ControllerApproved,
+    /// 外部独立人工通道审批模式（映射为 `PermissionMode::ApprovalRequired`）。
+    ApprovalRequired,
+}
+
+impl RelayPermissionModeConfig {
+    /// 映射为 `remoteops_domain::PermissionMode`（永不映射为 `FullAccess`）。
+    #[must_use]
+    pub const fn to_domain_permission_mode(self) -> remoteops_domain::PermissionMode {
+        match self {
+            Self::ReadOnly => remoteops_domain::PermissionMode::ReadOnly,
+            Self::ControllerApproved => remoteops_domain::PermissionMode::ControllerApproved,
+            Self::ApprovalRequired => remoteops_domain::PermissionMode::ApprovalRequired,
+        }
+    }
+}
+
 /// 可选的 `RemoteOps` Relay 连接配置（缺省时自动以 `UnavailableRemoteExecutor` 离线模式启动）。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct RelayServerConfig {
@@ -144,6 +169,9 @@ pub struct RelayServerConfig {
     /// 可选固定 Controller Owner UUID（缺省每次启动生成）。
     #[serde(default)]
     pub owner_id: Option<String>,
+    /// Relay 会话权限模式（默认 `read_only`，严禁提供 `full_access`）。
+    #[serde(default)]
+    pub permission_mode: RelayPermissionModeConfig,
 }
 
 impl std::fmt::Debug for RelayServerConfig {
@@ -155,6 +183,7 @@ impl std::fmt::Debug for RelayServerConfig {
             .field("tls_fingerprint", &self.tls_fingerprint)
             .field("authentication_token", &"[REDACTED]")
             .field("owner_id", &self.owner_id)
+            .field("permission_mode", &self.permission_mode)
             .finish()
     }
 }
@@ -208,6 +237,9 @@ pub struct ServerConfig {
     /// 是否显式允许监听非回环地址（默认 `false`，关闭时监听非回环地址直接拒绝启动）。
     #[serde(default)]
     pub allow_non_loopback: bool,
+    /// 是否显式开启受控审批写能力（默认 `false`，保持既有只读安全默认）。
+    #[serde(default)]
+    pub allow_controlled_writes: bool,
     /// Bearer API Token（必填，长度 >= 16 字节，调试输出恒脱敏）。
     #[serde(default)]
     pub api_token: String,
@@ -238,6 +270,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("attachments_dir", &self.attachments_dir)
             .field("listen_addr", &self.listen_addr)
             .field("allow_non_loopback", &self.allow_non_loopback)
+            .field("allow_controlled_writes", &self.allow_controlled_writes)
             .field("api_token", &"[REDACTED]")
             .field("model", &self.model)
             .field("models", &self.models)
@@ -277,6 +310,14 @@ impl ServerConfig {
             )));
         }
         let auth = BearerTokenAuth::from_token(&self.api_token).map_err(ConfigError::Validation)?;
+        if self.allow_controlled_writes
+            && let Some(relay) = &self.relay
+            && relay.permission_mode == RelayPermissionModeConfig::ReadOnly
+        {
+            return Err(ConfigError::Validation(
+                "已开启 allow_controlled_writes = true 且配置了 relay，但 relay.permission_mode 为 read_only（配置自相矛盾，请显式设置为 controller_approved 或 approval_required）".to_owned(),
+            ));
+        }
         Ok((addr, auth))
     }
 
@@ -419,6 +460,7 @@ mod tests {
             attachments_dir: PathBuf::from("att"),
             listen_addr: listen_addr.to_owned(),
             allow_non_loopback,
+            allow_controlled_writes: false,
             api_token: token.to_owned(),
             model: Some(sample_model("default", AiProtocol::Responses, Vec::new())),
             models: Vec::new(),
@@ -514,5 +556,56 @@ mod tests {
         let ok = valid_pool.resolve_models().expect("合法多模型池应通过");
         assert_eq!(ok.default_profile_id.as_str(), "claude");
         assert_eq!(ok.default_reasoning_effort, Some(ReasoningEffort::High));
+    }
+
+    #[test]
+    fn controlled_writes_config_rejects_contradictory_readonly_relay_and_forbids_full_access() {
+        let valid_token = "aaaaaaaaaaaaaaaaaaaa";
+
+        // 1. 旧版 JSON 缺省 allow_controlled_writes / permission_mode 100% 向后兼容。
+        let legacy: ServerConfig = serde_json::from_str(&format!(
+            r#"{{
+                "api_token": "{valid_token}",
+                "model": {{
+                    "base_url": "http://127.0.0.1:9999/v1",
+                    "model": "gpt-4.1",
+                    "api_key": "aaaaaaaaaaaaaaaa"
+                }},
+                "relay": {{
+                    "relay_address": "127.0.0.1:9000",
+                    "server_name": "127.0.0.1",
+                    "authentication_token": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+                }}
+            }}"#
+        ))
+        .expect("旧版 JSON 配置必须兼容反序列化");
+        assert!(!legacy.allow_controlled_writes);
+        assert_eq!(
+            legacy.relay.as_ref().expect("relay").permission_mode,
+            RelayPermissionModeConfig::ReadOnly
+        );
+        assert!(legacy.validate_security_defaults().is_ok());
+
+        // 2. allow_controlled_writes = true + relay.permission_mode = read_only 明确拒绝。
+        let mut contradictory = legacy;
+        contradictory.allow_controlled_writes = true;
+        assert!(contradictory.validate_security_defaults().is_err());
+
+        // 3. 显式配置 controller_approved 或 approval_required 校验通过且映射正确。
+        contradictory.relay.as_mut().expect("relay").permission_mode =
+            RelayPermissionModeConfig::ControllerApproved;
+        assert!(contradictory.validate_security_defaults().is_ok());
+        assert_eq!(
+            RelayPermissionModeConfig::ControllerApproved.to_domain_permission_mode(),
+            remoteops_domain::PermissionMode::ControllerApproved
+        );
+        assert_eq!(
+            RelayPermissionModeConfig::ApprovalRequired.to_domain_permission_mode(),
+            remoteops_domain::PermissionMode::ApprovalRequired
+        );
+
+        // 4. 严禁反序列化 full_access 枚举值。
+        let bad_mode = serde_json::from_str::<RelayPermissionModeConfig>(r#""full_access""#);
+        assert!(bad_mode.is_err());
     }
 }

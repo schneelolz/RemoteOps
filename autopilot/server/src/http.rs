@@ -25,20 +25,22 @@ use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::Stream;
 use remoteops_ai::{AiProtocol, MAX_IMAGE_BYTES};
 use remoteops_autopilot_core::{
-    ActionId, ActionKind, ActionRecord, ActionStatus, AutopilotEngine, BudgetSpent, Checkpoint,
-    CircuitBreakerLimits, Clock, ContextRef, ContextSourceId, ControlConfirmation,
+    ActionFingerprint, ActionId, ActionKind, ActionRecord, ActionStatus, ApprovalId,
+    ApprovalRecord, ApprovalSource, ApprovalValidationError, AutopilotEngine, BudgetSpent,
+    Checkpoint, CircuitBreakerLimits, Clock, ContextRef, ContextSourceId, ControlConfirmation,
     CreateTicketRequest, DEFAULT_TICKET_LIST_LIMIT, DeviceId, EngineError, EphemeralAccessCode,
-    EventSeq, HumanResolutionConfirmation, ModelCapabilities, ModelDataScope, ModelError,
-    ModelProfileId, PendingActionSnapshot, PermissionLevel, PolicyRuleSet, ReasoningEffort,
-    RemoteAccessCode, RemoteSessionRecord, Revision, SessionGeneration, SessionId, StoreError,
-    TicketCatalog, TicketId, TicketListQuery, TicketRecord, TicketStateGroup, TicketStatus,
-    TicketStatusFilter, TicketStore, VerifiedFact,
+    EventSeq, ExecutionGrantBasis, HumanResolutionConfirmation, IdempotencyKey, ModelCapabilities,
+    ModelDataScope, ModelError, ModelProfileId, PendingActionSnapshot, PermissionLevel,
+    PolicyRuleSet, ReasoningEffort, RemoteAccessCode, RemoteSessionRecord, RemoteSessionStatus,
+    Revision, SessionGeneration, SessionId, StoreError, TicketCatalog, TicketId, TicketListQuery,
+    TicketRecord, TicketStateGroup, TicketStatus, TicketStatusFilter, TicketStore, VerifiedFact,
 };
 use remoteops_autopilot_remoteops::ModelPricing;
 use remoteops_autopilot_worker::WorkerHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::sync::mpsc;
+use uuid::Uuid;
 use zeroize::Zeroize as _;
 
 use crate::{
@@ -50,6 +52,9 @@ use crate::{
 const ATTACHMENT_BODY_LIMIT_BYTES: usize = MAX_IMAGE_BYTES + 1024;
 const DEFAULT_ACCESS_CODE_TTL_MINS: i64 = 10;
 const DEFAULT_ACCESS_CODE_MAX_ATTEMPTS: u32 = 3;
+const DEFAULT_APPROVAL_TTL_SECS: u64 = 300;
+const MIN_APPROVAL_TTL_SECS: u64 = 1;
+const MAX_APPROVAL_TTL_SECS: u64 = 900;
 const SSE_BATCH_SIZE: usize = 64;
 const SSE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const SSE_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
@@ -106,6 +111,8 @@ pub struct AppState {
     pub default_circuit_breaker_limits: CircuitBreakerLimits,
     /// 当前是否配置了真实 Relay（供 `/healthz` 返回）。
     pub relay_configured: bool,
+    /// 当前服务端是否显式开启受控审批写能力（默认 `false`，fail-closed）。
+    pub allow_controlled_writes: bool,
 }
 
 impl AppState {
@@ -146,6 +153,20 @@ pub fn build_router(state: AppState) -> Router {
         .route("/tickets/{id}/model", post(switch_ticket_model))
         .route("/tickets/{id}/top-up", post(top_up_ticket))
         .route("/tickets/{id}/context", post(confirm_ticket_context))
+        .route(
+            "/tickets/{id}/approvals/{action_id}/approve",
+            post(approve_ticket_action),
+        )
+        .route(
+            "/tickets/{id}/approvals/{action_id}/reject",
+            post(reject_ticket_action),
+        )
+        .route(
+            "/tickets/{id}/actions/{action_id}/reconcile",
+            post(reconcile_ticket_action),
+        )
+        .route("/tickets/{id}/takeover", post(takeover_ticket))
+        .route("/tickets/{id}/resume", post(resume_ticket))
         .route("/tickets/{id}/emergency-stop", post(emergency_stop_ticket))
         .route("/tickets/{id}/confirm", post(confirm_ticket))
         .layer(middleware::from_fn_with_state(
@@ -295,6 +316,94 @@ pub struct HumanConfirmHttpRequest {
     pub note: Option<String>,
 }
 
+/// `POST /api/v1/tickets/{id}/approvals/{action_id}/approve` 请求体。
+///
+/// 手写 `Drop` 执行 `zeroize()` 清理 `relay_approval_id`，并手写脱敏 `Debug` 隐藏该字段。
+#[derive(Deserialize)]
+pub struct ApproveActionHttpRequest {
+    /// 执行授权依据（`single_approval` | `external_approval`，必填，绝不混用语义）。
+    pub basis: ExecutionGrantBasis,
+    /// 可选审批操作人标识（缺省 `"autopilot_api_operator"`）。
+    #[serde(default)]
+    pub approver_id: Option<String>,
+    /// 外部独立人工通道审批 UUID（`single_approval` 严禁传值；`external_approval` 必填且须为合法 UUID）。
+    #[serde(default)]
+    pub relay_approval_id: Option<String>,
+    /// 可选期望动作参数指纹（传入时若与目标动作不一致则返回 `409 Conflict` 防 TOCTOU 误批）。
+    #[serde(default)]
+    pub expected_fingerprint: Option<String>,
+    /// 可选期望活跃远端会话 ID（传入时若与工单当前活跃会话不一致则返回 `409 Conflict`）。
+    #[serde(default)]
+    pub expected_session_id: Option<String>,
+    /// 可选期望活跃远端会话代际号（传入时若与工单当前活跃会话代际不一致则返回 `409 Conflict`）。
+    #[serde(default)]
+    pub expected_session_generation: Option<u64>,
+    /// 可选审批有效期秒数（默认 `300`，钳制在 `1..=900`）。
+    #[serde(default)]
+    pub ttl_seconds: Option<u64>,
+}
+
+impl Drop for ApproveActionHttpRequest {
+    fn drop(&mut self) {
+        if let Some(raw_ref) = self.relay_approval_id.as_mut() {
+            raw_ref.zeroize();
+        }
+    }
+}
+
+impl std::fmt::Debug for ApproveActionHttpRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let redacted_ref = self.relay_approval_id.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("ApproveActionHttpRequest")
+            .field("basis", &self.basis)
+            .field("approver_id", &self.approver_id)
+            .field("relay_approval_id", &redacted_ref)
+            .field("expected_fingerprint", &self.expected_fingerprint)
+            .field("expected_session_id", &self.expected_session_id)
+            .field(
+                "expected_session_generation",
+                &self.expected_session_generation,
+            )
+            .field("ttl_seconds", &self.ttl_seconds)
+            .finish()
+    }
+}
+
+/// `POST /api/v1/tickets/{id}/approvals/{action_id}/reject` 可选请求体。
+#[derive(Debug, Default, Deserialize)]
+pub struct RejectActionHttpRequest {
+    /// 拒绝原因说明（可选，缺省 `"operator_rejected"`）。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v1/tickets/{id}/actions/{action_id}/reconcile` 请求体。
+#[derive(Debug, Deserialize)]
+pub struct ReconcileActionHttpRequest {
+    /// 完成只读核对且已成功的 `ReadOnly` 动作 ID。
+    pub reconciled_by_action_id: String,
+    /// 收敛后的终态（仅允许 `succeeded` | `failed` | `cancelled`）。
+    pub final_status: ActionStatus,
+    /// 核对结果摘要说明。
+    pub summary: String,
+}
+
+/// `POST /api/v1/tickets/{id}/takeover` 可选请求体。
+#[derive(Debug, Default, Deserialize)]
+pub struct TakeoverHttpRequest {
+    /// 人工接管原因说明（可选，缺省 `"operator_human_takeover"`）。
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// `POST /api/v1/tickets/{id}/resume` 可选请求体。
+#[derive(Debug, Default, Deserialize)]
+pub struct ResumeTakeoverHttpRequest {
+    /// 人工接管期间的操作摘要（可选，供模型重新核对现场）。
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
 /// 统一单工单返回包裹。
 #[derive(Debug, Serialize, Deserialize)]
 pub struct TicketEnvelope {
@@ -350,11 +459,17 @@ impl From<Checkpoint> for CheckpointSummary {
     }
 }
 
-/// `GET /api/v1/tickets/{id}` 中的脱敏动作摘要。
+/// `GET /api/v1/tickets/{id}` 中的脱敏动作摘要（绝不泄露 `external_ref`、控制码或命令敏感原文）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActionSummary {
     /// 动作唯一标识。
     pub action_id: ActionId,
+    /// 动作执行幂等键。
+    pub idempotency_key: IdempotencyKey,
+    /// 动作参数指纹（供审批前核对，防 TOCTOU 篡改）。
+    pub action_fingerprint: ActionFingerprint,
+    /// 关联的一次性审批 ID（如有；绝不含外部审批引用 `external_ref`）。
+    pub approval_id: Option<ApprovalId>,
     /// 动作分类。
     pub kind: ActionKind,
     /// 动作当前状态。
@@ -375,6 +490,9 @@ impl From<ActionRecord> for ActionSummary {
     fn from(action: ActionRecord) -> Self {
         Self {
             action_id: action.action_id,
+            idempotency_key: action.idempotency_key,
+            action_fingerprint: action.fingerprint,
+            approval_id: action.approval_id,
             kind: action.kind,
             status: action.status,
             tool_name: action.tool_name,
@@ -507,6 +625,19 @@ impl ApiError {
             EngineError::TicketNotFound(id) | EngineError::CheckpointNotFound(id) => {
                 Self::not_found(format!("未找到工单：{id}"))
             }
+            EngineError::ActionNotFound(id) => Self::new(
+                StatusCode::NOT_FOUND,
+                "action_not_found",
+                format!("未找到目标动作：{id}"),
+            ),
+            EngineError::InvalidApproval(err) => match err {
+                ApprovalValidationError::InvalidExternalRef { .. } => Self::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_approval",
+                    err.to_string(),
+                ),
+                other => Self::new(StatusCode::CONFLICT, "invalid_approval", other.to_string()),
+            },
             EngineError::ModelNotFound(id) => Self::bad_request(format!("未注册模型档案：{id}")),
             EngineError::Model(ModelError::UnsupportedCapability(msg)) => Self::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -561,6 +692,7 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
     Json(json!({
         "status": "ok",
         "relay_configured": state.relay_configured,
+        "controlled_writes_enabled": state.allow_controlled_writes,
     }))
 }
 
@@ -628,17 +760,8 @@ async fn create_ticket(
         return Err(ApiError::bad_request("问题描述 prompt 不能为空"));
     }
 
-    // M3-A 只读权限封顶：显式传 external_approval / full_access 必须直接拒绝，绝不静默降级。
-    let requested_permission = match req.requested_permission {
-        None | Some(PermissionLevel::ReadOnly) => PermissionLevel::ReadOnly,
-        Some(PermissionLevel::ExternalApproval | PermissionLevel::FullAccess) => {
-            return Err(ApiError::new(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                "permission_not_allowed",
-                "当前阶段仅允许 read_only 权限，已显式拒绝写操作或提权请求",
-            ));
-        }
-    };
+    let (requested_permission, global_rules) =
+        resolve_ticket_permission_and_global_rules(&state, req.requested_permission)?;
 
     if !req.selected_context_sources.is_empty() && !req.candidate_context_sources.is_empty() {
         return Err(ApiError::bad_request(
@@ -663,12 +786,6 @@ async fn create_ticket(
 
     let model_profile_id = resolve_ticket_model_profile(&state, req.model_profile_id.take())?;
     let reasoning_effort = req.reasoning_effort.or(state.default_reasoning_effort);
-
-    // 确保全局规则始终包含只读硬封顶；project_rules 留空，由引擎统一合并一次项目背景规则，绝不重复合并。
-    let mut global_rules = state.server_global_rules.clone();
-    global_rules.max_permission = PermissionLevel::ReadOnly;
-    global_rules.forbid_write_actions = true;
-    global_rules.forbid_gui_input = true;
 
     precheck_model_for_create_ticket(
         &state,
@@ -734,6 +851,45 @@ async fn create_ticket(
     state.worker.wake_ticket(ticket.ticket_id.clone());
 
     Ok((StatusCode::CREATED, Json(TicketEnvelope { ticket })))
+}
+
+fn resolve_ticket_permission_and_global_rules(
+    state: &AppState,
+    raw_permission: Option<PermissionLevel>,
+) -> Result<(PermissionLevel, PolicyRuleSet), ApiError> {
+    let requested_permission = match raw_permission {
+        None | Some(PermissionLevel::ReadOnly) => PermissionLevel::ReadOnly,
+        Some(PermissionLevel::ExternalApproval) => {
+            if !state.allow_controlled_writes {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "permission_not_allowed",
+                    "当前服务端未开启受控写能力（allow_controlled_writes = false），仅允许 read_only 权限",
+                ));
+            }
+            PermissionLevel::ExternalApproval
+        }
+        Some(PermissionLevel::FullAccess) => {
+            return Err(ApiError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "permission_not_allowed",
+                "M3-B2 阶段严禁 full_access 权限，已硬拒绝",
+            ));
+        }
+    };
+
+    // 按服务端受控写开关与本次建单权限收紧全局规则底线；无论何种配置，M3-B2 始终硬禁止 GUI 键鼠输入。
+    let mut global_rules = state.server_global_rules.clone();
+    if requested_permission == PermissionLevel::ExternalApproval && state.allow_controlled_writes {
+        global_rules.max_permission = PermissionLevel::ExternalApproval;
+        global_rules.forbid_write_actions = false;
+    } else {
+        global_rules.max_permission = PermissionLevel::ReadOnly;
+        global_rules.forbid_write_actions = true;
+    }
+    global_rules.forbid_gui_input = true;
+
+    Ok((requested_permission, global_rules))
 }
 
 fn resolve_ticket_model_profile(
@@ -1017,7 +1173,8 @@ async fn drain_persisted_events(
             return false;
         };
         let batch_len = batch.len();
-        for ev in batch {
+        for mut ev in batch {
+            sanitize_sse_event_payload(&mut ev.payload);
             let Ok(data) = serde_json::to_string(&ev) else {
                 return false;
             };
@@ -1034,6 +1191,44 @@ async fn drain_persisted_events(
             return true;
         }
     }
+}
+
+fn sanitize_sse_event_payload(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                sanitize_sse_event_payload(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (key, val) in map.iter_mut() {
+                if is_sensitive_sse_key(key) && !val.is_null() {
+                    *val = serde_json::Value::String("[REDACTED]".to_owned());
+                } else {
+                    sanitize_sse_event_payload(val);
+                }
+            }
+        }
+        serde_json::Value::Null
+        | serde_json::Value::Bool(_)
+        | serde_json::Value::Number(_)
+        | serde_json::Value::String(_) => {}
+    }
+}
+
+fn is_sensitive_sse_key(key: &str) -> bool {
+    matches!(
+        key,
+        "command"
+            | "password"
+            | "token"
+            | "secret"
+            | "access_code"
+            | "relay_approval_id"
+            | "external_ref"
+            | "api_key"
+            | "authentication_token"
+    )
 }
 
 fn parse_after_seq(
@@ -1370,6 +1565,331 @@ async fn confirm_ticket(
     Ok(Json(TicketEnvelope { ticket }))
 }
 
+// ============================================================================
+// 路由 11：POST /api/v1/tickets/{id}/approvals/{action_id}/approve
+// ============================================================================
+
+async fn approve_ticket_action(
+    State(state): State<AppState>,
+    Path((raw_id, raw_action_id)): Path<(String, String)>,
+    Json(mut req): Json<ApproveActionHttpRequest>,
+) -> Result<Json<TicketEnvelope>, ApiError> {
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    let action_id = parse_action_id(&raw_action_id)?;
+
+    let (source, external_ref) =
+        validate_approval_basis_and_ref(req.basis, req.relay_approval_id.take())?;
+
+    let ticket = state
+        .store
+        .load_ticket(&ticket_id)
+        .await
+        .map_err(ApiError::from_store)?
+        .ok_or_else(|| ApiError::not_found(format!("未找到工单：{ticket_id}")))?;
+    if ticket.status.is_closed() {
+        return Err(ApiError::conflict("已结案工单不可提交审批"));
+    }
+
+    let action = state
+        .store
+        .list_actions(&ticket_id)
+        .await
+        .map_err(ApiError::from_store)?
+        .into_iter()
+        .find(|item| item.action_id == action_id)
+        .ok_or_else(|| {
+            ApiError::new(
+                StatusCode::NOT_FOUND,
+                "action_not_found",
+                format!("未找到目标动作：{action_id}"),
+            )
+        })?;
+    if action.status != ActionStatus::PendingApproval {
+        return Err(ApiError::conflict(format!(
+            "动作 {} 当前状态为 {:?}，不接受审批",
+            action.action_id, action.status
+        )));
+    }
+
+    if ticket.remote_session.status != RemoteSessionStatus::Active {
+        return Err(ApiError::conflict("当前无活跃远端会话，无法绑定审批"));
+    }
+    let session_id = ticket
+        .remote_session
+        .session_id
+        .clone()
+        .ok_or_else(|| ApiError::conflict("活跃远端会话缺少 session_id"))?;
+    let session_generation = ticket.remote_session.generation;
+    validate_approval_toctou_guards(&req, &action.fingerprint, &session_id, session_generation)?;
+
+    let now = state.clock.now();
+    let ttl_secs = req
+        .ttl_seconds
+        .unwrap_or(DEFAULT_APPROVAL_TTL_SECS)
+        .clamp(MIN_APPROVAL_TTL_SECS, MAX_APPROVAL_TTL_SECS);
+    let ttl_i64 = i64::try_from(ttl_secs).unwrap_or(300);
+    let approver_id = req
+        .approver_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .or_else(|| Some("autopilot_api_operator".to_owned()));
+
+    let approval = ApprovalRecord {
+        approval_id: ApprovalId::generate(),
+        action_id: action.action_id,
+        idempotency_key: action.idempotency_key,
+        session_id,
+        session_generation,
+        action_fingerprint: action.fingerprint,
+        source,
+        approver_id,
+        external_ref,
+        issued_at: now,
+        expires_at: now + ChronoDuration::seconds(ttl_i64),
+        consumed_at: None,
+    };
+
+    let updated = state
+        .engine
+        .submit_approval(&ticket_id, approval)
+        .await
+        .map_err(ApiError::from_engine)?;
+
+    state
+        .worker
+        .notify_ticket_changed(&updated.ticket_id, Some(updated.revision));
+    if updated.status == TicketStatus::Running {
+        state.worker.wake_ticket(updated.ticket_id.clone());
+    }
+
+    Ok(Json(TicketEnvelope { ticket: updated }))
+}
+
+fn validate_approval_toctou_guards(
+    req: &ApproveActionHttpRequest,
+    actual_fingerprint: &ActionFingerprint,
+    session_id: &SessionId,
+    session_generation: SessionGeneration,
+) -> Result<(), ApiError> {
+    if let Some(expected_fp) = req.expected_fingerprint.as_deref()
+        && expected_fp.trim() != actual_fingerprint.as_str()
+    {
+        return Err(ApiError::conflict(
+            "expected_fingerprint 与当前待审批动作参数指纹不一致，已拒绝审批",
+        ));
+    }
+    if let Some(expected_sid) = req.expected_session_id.as_deref()
+        && expected_sid.trim() != session_id.as_str()
+    {
+        return Err(ApiError::conflict(
+            "expected_session_id 与当前活跃远端会话 ID 不一致，已拒绝审批",
+        ));
+    }
+    if let Some(expected_gen) = req.expected_session_generation
+        && expected_gen != session_generation.value()
+    {
+        return Err(ApiError::conflict(
+            "expected_session_generation 与当前活跃远端会话代际号不一致，已拒绝审批",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_approval_basis_and_ref(
+    basis: ExecutionGrantBasis,
+    mut relay_approval_id: Option<String>,
+) -> Result<(ApprovalSource, Option<String>), ApiError> {
+    match basis {
+        ExecutionGrantBasis::SingleApproval => {
+            if let Some(mut raw) = relay_approval_id.take() {
+                raw.zeroize();
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_approval_request",
+                    "single_approval 模式不允许携带 relay_approval_id",
+                ));
+            }
+            Ok((
+                ApprovalSource::AuthenticatedHumanChannel {
+                    channel_id: "autopilot_http_api".to_owned(),
+                },
+                None,
+            ))
+        }
+        ExecutionGrantBasis::ExternalApproval => {
+            let Some(mut raw) = relay_approval_id.take() else {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_approval_request",
+                    "external_approval 模式必须提供合法 UUID 格式的 relay_approval_id",
+                ));
+            };
+            let parsed = {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Uuid::parse_str(trimmed).ok().map(|u| u.to_string())
+                }
+            };
+            raw.zeroize();
+            let Some(normalized) = parsed else {
+                return Err(ApiError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "invalid_approval_request",
+                    "external_approval 的 relay_approval_id 必须为合法 UUID",
+                ));
+            };
+            Ok((ApprovalSource::DesktopHuman, Some(normalized)))
+        }
+    }
+}
+
+// ============================================================================
+// 路由 12：POST /api/v1/tickets/{id}/approvals/{action_id}/reject
+// ============================================================================
+
+async fn reject_ticket_action(
+    State(state): State<AppState>,
+    Path((raw_id, raw_action_id)): Path<(String, String)>,
+    body: Option<Json<RejectActionHttpRequest>>,
+) -> Result<Json<TicketEnvelope>, ApiError> {
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    let action_id = parse_action_id(&raw_action_id)?;
+    let reason = body
+        .and_then(|Json(req)| req.reason)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "operator_rejected".to_owned());
+
+    let ticket = state
+        .engine
+        .reject_approval(&ticket_id, &action_id, reason)
+        .await
+        .map_err(ApiError::from_engine)?;
+
+    state
+        .worker
+        .notify_ticket_changed(&ticket.ticket_id, Some(ticket.revision));
+    if ticket.status == TicketStatus::Running {
+        state.worker.wake_ticket(ticket.ticket_id.clone());
+    }
+
+    Ok(Json(TicketEnvelope { ticket }))
+}
+
+// ============================================================================
+// 路由 13：POST /api/v1/tickets/{id}/actions/{action_id}/reconcile
+// ============================================================================
+
+async fn reconcile_ticket_action(
+    State(state): State<AppState>,
+    Path((raw_id, raw_action_id)): Path<(String, String)>,
+    Json(req): Json<ReconcileActionHttpRequest>,
+) -> Result<Json<TicketEnvelope>, ApiError> {
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    let action_id = parse_action_id(&raw_action_id)?;
+    let verifier_id = parse_action_id(&req.reconciled_by_action_id)?;
+
+    if !matches!(
+        req.final_status,
+        ActionStatus::Succeeded | ActionStatus::Failed | ActionStatus::Cancelled
+    ) {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_reconcile_status",
+            "final_status 仅允许 succeeded、failed 或 cancelled",
+        ));
+    }
+    let summary = req.summary.trim();
+    if summary.is_empty() {
+        return Err(ApiError::bad_request("核对摘要 summary 不能为空"));
+    }
+
+    let ticket = state
+        .engine
+        .reconcile_unknown_action(
+            &ticket_id,
+            &action_id,
+            &verifier_id,
+            req.final_status,
+            summary,
+        )
+        .await
+        .map_err(ApiError::from_engine)?;
+
+    state
+        .worker
+        .notify_ticket_changed(&ticket.ticket_id, Some(ticket.revision));
+    if ticket.status == TicketStatus::Running {
+        state.worker.wake_ticket(ticket.ticket_id.clone());
+    }
+
+    Ok(Json(TicketEnvelope { ticket }))
+}
+
+// ============================================================================
+// 路由 14：POST /api/v1/tickets/{id}/takeover（独立抢占，不释放远端会话）
+// ============================================================================
+
+async fn takeover_ticket(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    body: Option<Json<TakeoverHttpRequest>>,
+) -> Result<Json<TicketEnvelope>, ApiError> {
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    let reason = body
+        .and_then(|Json(req)| req.reason)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "operator_human_takeover".to_owned());
+
+    let ticket = state
+        .worker
+        .takeover(&ticket_id, reason)
+        .await
+        .map_err(ApiError::from_engine)?;
+
+    Ok(Json(TicketEnvelope { ticket }))
+}
+
+// ============================================================================
+// 路由 15：POST /api/v1/tickets/{id}/resume（人工接管后恢复运行）
+// ============================================================================
+
+async fn resume_ticket(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    body: Option<Json<ResumeTakeoverHttpRequest>>,
+) -> Result<Json<TicketEnvelope>, ApiError> {
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    let summary = body
+        .and_then(|Json(req)| req.summary)
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+
+    let ticket = state
+        .engine
+        .resume_from_human_takeover(&ticket_id, summary)
+        .await
+        .map_err(ApiError::from_engine)?;
+
+    state
+        .worker
+        .notify_ticket_changed(&ticket.ticket_id, Some(ticket.revision));
+    if ticket.status == TicketStatus::Running {
+        state.worker.wake_ticket(ticket.ticket_id.clone());
+    }
+
+    Ok(Json(TicketEnvelope { ticket }))
+}
+
 fn parse_ticket_id(raw: &str) -> Result<TicketId, ApiError> {
     TicketId::new(raw).map_err(|err| ApiError::bad_request(format!("无效工单 ID：{err}")))
+}
+
+fn parse_action_id(raw: &str) -> Result<ActionId, ApiError> {
+    ActionId::new(raw).map_err(|err| ApiError::bad_request(format!("无效动作 ID：{err}")))
 }
