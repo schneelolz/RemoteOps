@@ -148,6 +148,7 @@ fn build_e2e_model_provider(
             ModelPricing {
                 input_micros_per_million: 2_000_000,
                 cached_input_micros_per_million: 500_000,
+                cache_creation_input_micros_per_million: None,
                 output_micros_per_million: 8_000_000,
             },
         ),

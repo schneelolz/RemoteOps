@@ -30,8 +30,8 @@ use remoteops_autopilot_remoteops::{
     RemoteOpsModelProviderConfig,
 };
 use remoteops_autopilot_server::{
-    AppState, BearerTokenAuth, ContextRegistry, DiskAttachmentStore, MarkdownContextProvider,
-    build_router,
+    AppState, BearerTokenAuth, ContextRegistry, ContextSourceKind, DiskAttachmentStore,
+    MarkdownContextProvider, ModelCatalogEntry, build_router,
 };
 use remoteops_autopilot_sqlite::SqliteTicketStore;
 use remoteops_autopilot_worker::{
@@ -595,7 +595,8 @@ impl TestServerHarness {
             None,
         ));
 
-        let profile_id = register_mock_model(&engine, openai_base_url, Arc::clone(&attachments));
+        let (profile_id, model_entry) =
+            register_mock_model(&engine, openai_base_url, Arc::clone(&attachments));
         let contexts = register_sample_contexts(&engine);
 
         let worker = AutopilotWorker::new(
@@ -626,7 +627,9 @@ impl TestServerHarness {
             clock,
             auth: BearerTokenAuth::from_token(TEST_API_TOKEN).expect("token"),
             default_model_profile_id: profile_id,
+            default_reasoning_effort: None,
             registered_model_profiles: Arc::new(registered),
+            model_catalog: Arc::new(vec![model_entry]),
             server_global_rules: AppState::default_readonly_global_rules(),
             default_circuit_breaker_limits: CircuitBreakerLimits::new(15, 120_000, 10_000_000),
             relay_configured,
@@ -705,7 +708,7 @@ fn register_mock_model(
     engine: &AutopilotEngine,
     openai_base_url: String,
     attachments: Arc<DiskAttachmentStore>,
-) -> ModelProfileId {
+) -> (ModelProfileId, ModelCatalogEntry) {
     let profile_id = ModelProfileId::new("e2e-model").expect("profile");
     let ai_client = Arc::new(
         AiClient::new(AiClientConfig {
@@ -716,26 +719,34 @@ fn register_mock_model(
         })
         .expect("ai client"),
     );
+    let capabilities = ModelCapabilities {
+        supports_vision: true,
+        reasoning_efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium],
+        context_window_tokens: 128_000,
+        data_scope: ModelDataScope::PrivateCloud,
+    };
+    let pricing = ModelPricing {
+        input_micros_per_million: 2_000_000,
+        cached_input_micros_per_million: 500_000,
+        cache_creation_input_micros_per_million: None,
+        output_micros_per_million: 8_000_000,
+    };
     let model_provider = Arc::new(RemoteOpsModelProvider::new(
         ai_client,
-        RemoteOpsModelProviderConfig::new(
-            profile_id.clone(),
-            ModelCapabilities {
-                supports_vision: true,
-                reasoning_efforts: vec![ReasoningEffort::Low, ReasoningEffort::Medium],
-                context_window_tokens: 128_000,
-                data_scope: ModelDataScope::PrivateCloud,
-            },
-            ModelPricing {
-                input_micros_per_million: 2_000_000,
-                cached_input_micros_per_million: 500_000,
-                output_micros_per_million: 8_000_000,
-            },
-        ),
+        RemoteOpsModelProviderConfig::new(profile_id.clone(), capabilities.clone(), pricing),
         attachments as Arc<dyn AttachmentLoader>,
     ));
     engine.register_model(model_provider as Arc<dyn ModelProvider>);
-    profile_id
+    let entry = ModelCatalogEntry {
+        profile_id: profile_id.clone(),
+        model: "gpt-4.1-mock".to_owned(),
+        protocol: AiProtocol::Responses,
+        capabilities,
+        pricing,
+        is_default: true,
+        default_reasoning_effort: None,
+    };
+    (profile_id, entry)
 }
 
 fn register_sample_contexts(engine: &AutopilotEngine) -> ContextRegistry {
@@ -756,10 +767,15 @@ fn register_sample_contexts(engine: &AutopilotEngine) -> ContextRegistry {
         "# 全局红线\n仅允许只读诊断。",
     ));
     engine.register_context_provider(
-        global_id.clone(),
+        global_id,
         Arc::clone(&global_provider) as Arc<dyn remoteops_autopilot_core::ContextProvider>,
     );
-    reg.register(global_id, ContextScope::Global, true, global_provider);
+    reg.register_with_metadata(
+        ContextSourceKind::Markdown,
+        global_provider.descriptor().clone(),
+        true,
+        global_provider,
+    );
 
     let proj_id = ContextSourceId::new("project-pos").expect("p");
     let proj_provider = Arc::new(MarkdownContextProvider::from_markdown(
@@ -771,10 +787,15 @@ fn register_sample_contexts(engine: &AutopilotEngine) -> ContextRegistry {
         "# 门店收银\n## 端口说明\n主服务监听 8080 端口。",
     ));
     engine.register_context_provider(
-        proj_id.clone(),
+        proj_id,
         Arc::clone(&proj_provider) as Arc<dyn remoteops_autopilot_core::ContextProvider>,
     );
-    reg.register(proj_id, ContextScope::Project, true, proj_provider);
+    reg.register_with_metadata(
+        ContextSourceKind::Markdown,
+        proj_provider.descriptor().clone(),
+        true,
+        proj_provider,
+    );
 
     let disabled_id = ContextSourceId::new("project-disabled").expect("pd");
     let disabled_provider = Arc::new(MarkdownContextProvider::from_markdown(
@@ -785,7 +806,12 @@ fn register_sample_contexts(engine: &AutopilotEngine) -> ContextRegistry {
         None,
         "# 已禁用",
     ));
-    reg.register(disabled_id, ContextScope::Project, false, disabled_provider);
+    reg.register_with_metadata(
+        ContextSourceKind::Markdown,
+        disabled_provider.descriptor().clone(),
+        false,
+        disabled_provider,
+    );
 
     reg
 }

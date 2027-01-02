@@ -1,6 +1,7 @@
 //! `remoteops-autopilot-server` 独立无头 CLI 入口。
 //!
-//! 支持 JSON 配置文件 + CLI/环境变量覆盖，自动执行启动恢复，并支持 `Ctrl-C` 优雅退出。
+//! 支持 JSON 配置文件（兼容单 `model` 与多 `models` 模型池、支持 Markdown/目录/结构化背景库）
+//! + CLI/环境变量覆盖，自动执行启动恢复，并支持 `Ctrl-C` 优雅退出。
 
 use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 
@@ -8,16 +9,18 @@ use clap::Parser;
 use remoteops_ai::{AiClient, AiClientConfig, AiProtocol};
 use remoteops_application::{ControllerKind, RelayClient, RelayClientConfig};
 use remoteops_autopilot_core::{
-    AutopilotEngine, CircuitBreakerLimits, ContextSourceId, ModelCapabilities, ModelDataScope,
-    ModelProfileId, ModelProvider, RemoteExecutor, SystemClock, TicketCatalog, TicketStore,
+    AutopilotEngine, CircuitBreakerLimits, ContextProvider, ContextSourceId, ModelCapabilities,
+    ModelDataScope, ModelProfileId, ModelProvider, RemoteExecutor, SystemClock, TicketCatalog,
+    TicketStore,
 };
 use remoteops_autopilot_remoteops::{
     AttachmentLoader, ModelPricing, RemoteOpsExecutor, RemoteOpsModelProvider,
     RemoteOpsModelProviderConfig,
 };
 use remoteops_autopilot_server::{
-    AppState, ContextRegistry, DiskAttachmentStore, MarkdownContextProvider, ModelServerConfig,
-    ServerConfig, build_router,
+    AppState, ContextRegistry, ContextSourceConfig, ContextSourceKind, DirectoryContextLimits,
+    DirectoryContextProvider, DiskAttachmentStore, MarkdownContextProvider, ModelCatalogEntry,
+    ModelServerConfig, ResolvedModelPool, ServerConfig, StructuredContextProvider, build_router,
 };
 use remoteops_autopilot_sqlite::SqliteTicketStore;
 use remoteops_autopilot_worker::{
@@ -28,7 +31,7 @@ use remoteops_domain::{ControllerInstanceId, ControllerOwnerId, PermissionMode};
 /// `RemoteOps` Autopilot 无头服务端命令行参数。
 #[derive(Debug, Parser)]
 #[command(name = "remoteops-autopilot-server")]
-#[command(about = "RemoteOps Autopilot M2-B 无头 HTTP/SSE 最小只读闭环服务端")]
+#[command(about = "RemoteOps Autopilot M3-A 无头 HTTP/SSE 最小只读闭环服务端")]
 struct CliArgs {
     /// JSON 配置文件路径（可选；未指定时须通过 CLI/环境变量提供必填项）。
     #[arg(long, env = "AUTOPILOT_CONFIG")]
@@ -48,13 +51,13 @@ struct CliArgs {
     /// Bearer API Token（长度至少 16 字节）。
     #[arg(long, env = "AUTOPILOT_API_TOKEN")]
     api_token: Option<String>,
-    /// `OpenAI` 兼容模型 API 基础地址。
+    /// 单模型兼容参数：模型 API 基础地址。
     #[arg(long, env = "AUTOPILOT_MODEL_BASE_URL")]
     model_base_url: Option<String>,
-    /// 模型名称。
+    /// 单模型兼容参数：模型名称。
     #[arg(long, env = "AUTOPILOT_MODEL_NAME")]
     model_name: Option<String>,
-    /// 模型 API Key。
+    /// 单模型兼容参数：模型 API Key。
     #[arg(long, env = "AUTOPILOT_MODEL_API_KEY")]
     model_api_key: Option<String>,
 }
@@ -80,6 +83,7 @@ async fn run() -> Result<(), String> {
     let (listen_addr, auth) = cfg
         .validate_security_defaults()
         .map_err(|err| err.to_string())?;
+    let model_pool = cfg.resolve_models().map_err(|err| err.to_string())?;
 
     let sqlite = Arc::new(
         SqliteTicketStore::open(&cfg.db_path).map_err(|err| format!("打开 SQLite 失败：{err}"))?,
@@ -108,8 +112,8 @@ async fn run() -> Result<(), String> {
         None,
     ));
 
-    let default_profile_id =
-        register_model_provider(&engine, &cfg.model, Arc::clone(&attachments))?;
+    let (registered_profiles, model_catalog) =
+        register_model_pool(&engine, &model_pool, &attachments)?;
     let contexts = register_context_sources(&engine, &cfg.context_sources)?;
 
     let worker = AutopilotWorker::new(
@@ -134,8 +138,6 @@ async fn run() -> Result<(), String> {
     );
 
     let worker_runtime = worker.spawn();
-    let mut registered_profiles = HashSet::new();
-    registered_profiles.insert(default_profile_id.clone());
 
     let app_state = AppState {
         engine,
@@ -146,8 +148,10 @@ async fn run() -> Result<(), String> {
         contexts: Arc::new(contexts),
         clock,
         auth,
-        default_model_profile_id: default_profile_id,
+        default_model_profile_id: model_pool.default_profile_id,
+        default_reasoning_effort: model_pool.default_reasoning_effort,
         registered_model_profiles: Arc::new(registered_profiles),
+        model_catalog: Arc::new(model_catalog),
         server_global_rules: AppState::default_readonly_global_rules(),
         default_circuit_breaker_limits: CircuitBreakerLimits::new(20, 300_000, 10_000_000),
         relay_configured,
@@ -178,7 +182,7 @@ fn load_effective_config(cli: CliArgs) -> Result<ServerConfig, String> {
             listen_addr: remoteops_autopilot_server::config::DEFAULT_LISTEN_ADDR.to_owned(),
             allow_non_loopback: false,
             api_token: String::new(),
-            model: ModelServerConfig {
+            model: Some(ModelServerConfig {
                 profile_id: "default".to_owned(),
                 base_url: String::new(),
                 model: String::new(),
@@ -189,7 +193,11 @@ fn load_effective_config(cli: CliArgs) -> Result<ServerConfig, String> {
                 context_window_tokens: 128_000,
                 data_scope: ModelDataScope::PrivateCloud,
                 pricing: ModelPricing::default(),
-            },
+                cache_creation_input_micros_per_million: None,
+            }),
+            models: Vec::new(),
+            default_model_profile_id: None,
+            default_reasoning_effort: None,
             relay: None,
             context_sources: Vec::new(),
         },
@@ -210,79 +218,139 @@ fn load_effective_config(cli: CliArgs) -> Result<ServerConfig, String> {
     if let Some(api_token) = cli.api_token {
         cfg.api_token = api_token;
     }
-    if let Some(base_url) = cli.model_base_url {
-        cfg.model.base_url = base_url;
-    }
-    if let Some(model) = cli.model_name {
-        cfg.model.model = model;
-    }
-    if let Some(api_key) = cli.model_api_key {
-        cfg.model.api_key = api_key;
+    if cli.model_base_url.is_some() || cli.model_name.is_some() || cli.model_api_key.is_some() {
+        let target = cfg.model.as_mut().ok_or_else(|| {
+            "配置了多模型池 `models` 时不支持通过单模型 CLI 参数覆盖模型配置".to_owned()
+        })?;
+        if let Some(base_url) = cli.model_base_url {
+            target.base_url = base_url;
+        }
+        if let Some(model) = cli.model_name {
+            target.model = model;
+        }
+        if let Some(api_key) = cli.model_api_key {
+            target.api_key = api_key;
+        }
     }
 
     Ok(cfg)
 }
 
-fn register_model_provider(
+fn register_model_pool(
     engine: &AutopilotEngine,
-    model_cfg: &ModelServerConfig,
-    attachments: Arc<DiskAttachmentStore>,
-) -> Result<ModelProfileId, String> {
-    let profile_id = ModelProfileId::new(&model_cfg.profile_id)
-        .map_err(|err| format!("无效模型档案 ID：{err}"))?;
-    let ai_client = Arc::new(
-        AiClient::new(AiClientConfig {
-            base_url: model_cfg.base_url.clone(),
+    pool: &ResolvedModelPool,
+    attachments: &Arc<DiskAttachmentStore>,
+) -> Result<(HashSet<ModelProfileId>, Vec<ModelCatalogEntry>), String> {
+    let mut registered = HashSet::with_capacity(pool.models.len());
+    let mut catalog = Vec::with_capacity(pool.models.len());
+
+    for (profile_id, model_cfg) in &pool.models {
+        let ai_client = Arc::new(
+            AiClient::new(AiClientConfig {
+                base_url: model_cfg.base_url.clone(),
+                model: model_cfg.model.clone(),
+                bearer_token: model_cfg.api_key.clone(),
+                protocol: model_cfg.protocol,
+            })
+            .map_err(|err| format!("初始化模型 `{profile_id}` AI 客户端失败：{err}"))?,
+        );
+        let capabilities = ModelCapabilities {
+            supports_vision: model_cfg.supports_vision,
+            reasoning_efforts: model_cfg.reasoning_efforts.clone(),
+            context_window_tokens: model_cfg.context_window_tokens,
+            data_scope: model_cfg.data_scope,
+        };
+        let pricing = model_cfg.effective_pricing();
+        let provider = Arc::new(RemoteOpsModelProvider::new(
+            ai_client,
+            RemoteOpsModelProviderConfig::new(profile_id.clone(), capabilities.clone(), pricing),
+            Arc::clone(attachments) as Arc<dyn AttachmentLoader>,
+        ));
+        engine.register_model(provider as Arc<dyn ModelProvider>);
+        registered.insert(profile_id.clone());
+
+        let is_default = profile_id == &pool.default_profile_id;
+        catalog.push(ModelCatalogEntry {
+            profile_id: profile_id.clone(),
             model: model_cfg.model.clone(),
-            bearer_token: model_cfg.api_key.clone(),
             protocol: model_cfg.protocol,
-        })
-        .map_err(|err| format!("初始化 AI 客户端失败：{err}"))?,
-    );
-    let provider = Arc::new(RemoteOpsModelProvider::new(
-        ai_client,
-        RemoteOpsModelProviderConfig::new(
-            profile_id.clone(),
-            ModelCapabilities {
-                supports_vision: model_cfg.supports_vision,
-                reasoning_efforts: model_cfg.reasoning_efforts.clone(),
-                context_window_tokens: model_cfg.context_window_tokens,
-                data_scope: model_cfg.data_scope,
-            },
-            model_cfg.pricing,
-        ),
-        attachments as Arc<dyn AttachmentLoader>,
-    ));
-    engine.register_model(provider as Arc<dyn ModelProvider>);
-    Ok(profile_id)
+            capabilities,
+            pricing,
+            is_default,
+            default_reasoning_effort: is_default
+                .then_some(pool.default_reasoning_effort)
+                .flatten(),
+        });
+    }
+
+    Ok((registered, catalog))
 }
 
 fn register_context_sources(
     engine: &AutopilotEngine,
-    configs: &[remoteops_autopilot_server::ContextSourceConfig],
+    configs: &[ContextSourceConfig],
 ) -> Result<ContextRegistry, String> {
     let mut registry = ContextRegistry::new();
     for item in configs {
         let source_id = ContextSourceId::new(&item.source_id)
             .map_err(|err| format!("无效背景来源 ID `{}`：{err}", item.source_id))?;
-        let provider = Arc::new(
-            MarkdownContextProvider::from_file(
-                source_id.clone(),
-                item.name.clone(),
-                item.description.clone(),
-                item.scope,
-                item.policy_rules.clone(),
-                &item.path,
-            )
-            .map_err(|err| format!("加载背景文件失败：{err}"))?,
-        );
+
+        let (descriptor, provider): (_, Arc<dyn ContextProvider>) = match item.kind {
+            ContextSourceKind::Markdown => {
+                let p = Arc::new(
+                    MarkdownContextProvider::from_file(
+                        source_id.clone(),
+                        item.name.clone(),
+                        item.description.clone(),
+                        item.scope,
+                        item.policy_rules.clone(),
+                        &item.path,
+                    )
+                    .map_err(|err| format!("加载 Markdown 背景 `{source_id}` 失败：{err}"))?,
+                );
+                (p.descriptor().clone(), p)
+            }
+            ContextSourceKind::Directory => {
+                let defaults = DirectoryContextLimits::default();
+                let limits = DirectoryContextLimits {
+                    max_files: item.max_files.unwrap_or(defaults.max_files),
+                    max_file_bytes: item.max_file_bytes.unwrap_or(defaults.max_file_bytes),
+                    max_total_bytes: item.max_total_bytes.unwrap_or(defaults.max_total_bytes),
+                };
+                let p = Arc::new(
+                    DirectoryContextProvider::from_dir(
+                        source_id.clone(),
+                        item.name.clone(),
+                        item.description.clone(),
+                        item.scope,
+                        item.policy_rules.clone(),
+                        &item.path,
+                        limits,
+                    )
+                    .map_err(|err| format!("加载目录背景 `{source_id}` 失败：{err}"))?,
+                );
+                (p.descriptor().clone(), p)
+            }
+            ContextSourceKind::Structured => {
+                let p = Arc::new(
+                    StructuredContextProvider::from_file(
+                        source_id.clone(),
+                        item.name.clone(),
+                        item.description.clone(),
+                        item.scope,
+                        item.policy_rules.clone(),
+                        &item.path,
+                    )
+                    .map_err(|err| format!("加载结构化背景 `{source_id}` 失败：{err}"))?,
+                );
+                (p.descriptor().clone(), p)
+            }
+        };
+
         if item.enabled {
-            engine.register_context_provider(
-                source_id.clone(),
-                Arc::clone(&provider) as Arc<dyn remoteops_autopilot_core::ContextProvider>,
-            );
+            engine.register_context_provider(source_id, Arc::clone(&provider));
         }
-        registry.register(source_id, item.scope, item.enabled, provider);
+        registry.register_with_metadata(item.kind, descriptor, item.enabled, provider);
     }
     Ok(registry)
 }

@@ -23,16 +23,18 @@ use axum::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::Stream;
-use remoteops_ai::MAX_IMAGE_BYTES;
+use remoteops_ai::{AiProtocol, MAX_IMAGE_BYTES};
 use remoteops_autopilot_core::{
     ActionId, ActionKind, ActionRecord, ActionStatus, AutopilotEngine, BudgetSpent, Checkpoint,
-    CircuitBreakerLimits, Clock, ContextRef, ControlConfirmation, CreateTicketRequest,
-    DEFAULT_TICKET_LIST_LIMIT, DeviceId, EngineError, EphemeralAccessCode, EventSeq,
-    HumanResolutionConfirmation, ModelProfileId, PendingActionSnapshot, PermissionLevel,
-    PolicyRuleSet, RemoteAccessCode, RemoteSessionRecord, Revision, SessionGeneration, SessionId,
-    StoreError, TicketCatalog, TicketId, TicketListQuery, TicketRecord, TicketStateGroup,
-    TicketStatus, TicketStatusFilter, TicketStore, VerifiedFact,
+    CircuitBreakerLimits, Clock, ContextRef, ContextSourceId, ControlConfirmation,
+    CreateTicketRequest, DEFAULT_TICKET_LIST_LIMIT, DeviceId, EngineError, EphemeralAccessCode,
+    EventSeq, HumanResolutionConfirmation, ModelCapabilities, ModelDataScope, ModelError,
+    ModelProfileId, PendingActionSnapshot, PermissionLevel, PolicyRuleSet, ReasoningEffort,
+    RemoteAccessCode, RemoteSessionRecord, Revision, SessionGeneration, SessionId, StoreError,
+    TicketCatalog, TicketId, TicketListQuery, TicketRecord, TicketStateGroup, TicketStatus,
+    TicketStatusFilter, TicketStore, VerifiedFact,
 };
+use remoteops_autopilot_remoteops::ModelPricing;
 use remoteops_autopilot_worker::WorkerHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -42,7 +44,7 @@ use zeroize::Zeroize as _;
 use crate::{
     attachments::{AttachmentError, DiskAttachmentStore},
     auth::{BearerTokenAuth, require_bearer_auth},
-    context::ContextRegistry,
+    context::{ContextCatalogEntry, ContextRegistry},
 };
 
 const ATTACHMENT_BODY_LIMIT_BYTES: usize = MAX_IMAGE_BYTES + 1024;
@@ -51,6 +53,25 @@ const DEFAULT_ACCESS_CODE_MAX_ATTEMPTS: u32 = 3;
 const SSE_BATCH_SIZE: usize = 64;
 const SSE_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(15);
 const SSE_FALLBACK_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// 对外暴露的脱敏模型池目录条目（绝不含 `api_key`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelCatalogEntry {
+    /// 模型档案唯一标识。
+    pub profile_id: ModelProfileId,
+    /// 上游模型名称。
+    pub model: String,
+    /// 调用协议（`auto` / `responses` / `chat_completions` / `anthropic`）。
+    pub protocol: AiProtocol,
+    /// 模型能力声明（视觉、推理档位、上下文窗口、数据驻留范围）。
+    pub capabilities: ModelCapabilities,
+    /// 微单位计价配置。
+    pub pricing: ModelPricing,
+    /// 是否为服务端默认模型档案。
+    pub is_default: bool,
+    /// 服务端为默认模型配置的默认推理档位（非默认项通常为 `None`）。
+    pub default_reasoning_effort: Option<ReasoningEffort>,
+}
 
 /// 无头 HTTP/SSE 服务共享应用状态（与 `AutopilotWorker` 同进程共享同一个 `Arc<AutopilotEngine>`）。
 #[derive(Clone)]
@@ -73,9 +94,13 @@ pub struct AppState {
     pub auth: BearerTokenAuth,
     /// 默认模型档案 ID。
     pub default_model_profile_id: ModelProfileId,
+    /// 可选默认推理投入档位。
+    pub default_reasoning_effort: Option<ReasoningEffort>,
     /// 已注册的模型档案 ID 集合。
     pub registered_model_profiles: Arc<HashSet<ModelProfileId>>,
-    /// 服务端级全局安全底线规则（强制包含 M2-B 只读封顶策略）。
+    /// 脱敏模型池目录（不含 `api_key`，供 `GET /api/v1/models` 与建单预检使用）。
+    pub model_catalog: Arc<Vec<ModelCatalogEntry>>,
+    /// 服务端级全局安全底线规则（强制包含只读封顶策略）。
     pub server_global_rules: PolicyRuleSet,
     /// 默认四道熔断阀配置。
     pub default_circuit_breaker_limits: CircuitBreakerLimits,
@@ -84,7 +109,7 @@ pub struct AppState {
 }
 
 impl AppState {
-    /// 返回强制 M2-B 只读封顶的默认全局安全策略底线。
+    /// 返回强制 M3-A 只读封顶的默认全局安全策略底线。
     #[must_use]
     pub fn default_readonly_global_rules() -> PolicyRuleSet {
         PolicyRuleSet {
@@ -95,9 +120,15 @@ impl AppState {
             denied_commands: std::collections::BTreeSet::new(),
         }
     }
+
+    fn find_model_entry(&self, profile_id: &ModelProfileId) -> Option<&ModelCatalogEntry> {
+        self.model_catalog
+            .iter()
+            .find(|entry| &entry.profile_id == profile_id)
+    }
 }
 
-/// 组装 10 个核心无头 HTTP + SSE 路由。
+/// 组装核心无头 HTTP + SSE 路由（含模型池/背景目录与中途切模型、续杯、候选确认接口）。
 pub fn build_router(state: AppState) -> Router {
     let attachment_upload_route = Router::new()
         .route("/attachments", post(upload_attachment))
@@ -105,11 +136,16 @@ pub fn build_router(state: AppState) -> Router {
 
     let api_v1 = Router::new()
         .merge(attachment_upload_route)
+        .route("/models", get(list_models))
+        .route("/contexts", get(list_contexts))
         .route("/tickets", post(create_ticket).get(list_tickets))
         .route("/tickets/{id}", get(get_ticket_detail))
         .route("/tickets/{id}/events", get(stream_ticket_events))
         .route("/tickets/{id}/reply", post(submit_reply))
         .route("/tickets/{id}/access-code", post(submit_access_code))
+        .route("/tickets/{id}/model", post(switch_ticket_model))
+        .route("/tickets/{id}/top-up", post(top_up_ticket))
+        .route("/tickets/{id}/context", post(confirm_ticket_context))
         .route("/tickets/{id}/emergency-stop", post(emergency_stop_ticket))
         .route("/tickets/{id}/confirm", post(confirm_ticket))
         .layer(middleware::from_fn_with_state(
@@ -135,13 +171,19 @@ pub struct CreateTicketHttpRequest {
     /// 可选已上传图片附件 ID 列表（最多 5 张，不可重复）。
     #[serde(default)]
     pub attachment_ids: Vec<String>,
-    /// 可选已启用的 `Project` 作用域背景来源 ID 列表。
+    /// 可选已启用的 `Project` 作用域背景来源 ID 列表（与 `candidate_context_sources` 互斥）。
     #[serde(default)]
     pub selected_context_sources: Vec<String>,
+    /// 可选多背景候选来源 ID 列表（最多 10 个，与 `selected_context_sources` 互斥；传入后自动进入候选识别模式）。
+    #[serde(default)]
+    pub candidate_context_sources: Vec<String>,
     /// 可选指定已注册的模型档案 ID。
     #[serde(default)]
     pub model_profile_id: Option<String>,
-    /// 可选权限请求（M2-B 仅允许 `read_only`，传入更高权限直接返回 `422` 拒绝）。
+    /// 可选推理投入档位（未传则取服务端默认档位）。
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+    /// 可选权限请求（M3-A 仅允许 `read_only`，传入更高权限直接返回 `422` 拒绝）。
     #[serde(default)]
     pub requested_permission: Option<PermissionLevel>,
     /// 可选远端接入控制码（仅入内存 `EphemeralAccessCode`，绝不落盘、不打日志、不回显）。
@@ -163,11 +205,44 @@ impl std::fmt::Debug for CreateTicketHttpRequest {
             .field("prompt_len", &self.prompt.len())
             .field("attachment_ids", &self.attachment_ids)
             .field("selected_context_sources", &self.selected_context_sources)
+            .field("candidate_context_sources", &self.candidate_context_sources)
             .field("model_profile_id", &self.model_profile_id)
+            .field("reasoning_effort", &self.reasoning_effort)
             .field("requested_permission", &self.requested_permission)
             .field("has_access_code", &self.access_code.is_some())
             .finish()
     }
+}
+
+/// `POST /api/v1/tickets/{id}/model` 请求体。
+#[derive(Debug, Deserialize)]
+pub struct SwitchModelHttpRequest {
+    /// 目标模型档案 ID。
+    pub model_profile_id: String,
+    /// 可选目标推理投入档位。
+    #[serde(default)]
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// `POST /api/v1/tickets/{id}/context` 请求体。
+#[derive(Debug, Deserialize)]
+pub struct ConfirmContextHttpRequest {
+    /// 确认归属的 `Project` 作用域背景来源 ID 列表。
+    pub selected_context_sources: Vec<String>,
+}
+
+/// `GET /api/v1/models` 响应体。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ModelsCatalogResponse {
+    /// 脱敏模型池目录（绝不含 `api_key`）。
+    pub models: Vec<ModelCatalogEntry>,
+}
+
+/// `GET /api/v1/contexts` 响应体。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct ContextsCatalogResponse {
+    /// 脱敏背景来源目录（绝不含本地文件路径）。
+    pub contexts: Vec<ContextCatalogEntry>,
 }
 
 /// `POST /api/v1/tickets/{id}/reply` 请求体。
@@ -433,6 +508,26 @@ impl ApiError {
                 Self::not_found(format!("未找到工单：{id}"))
             }
             EngineError::ModelNotFound(id) => Self::bad_request(format!("未注册模型档案：{id}")),
+            EngineError::Model(ModelError::UnsupportedCapability(msg)) => Self::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "unsupported_capability",
+                msg,
+            ),
+            EngineError::ExternalDataEgressBlocked {
+                profile_id,
+                data_scope,
+            } => Self::new(
+                StatusCode::FORBIDDEN,
+                "external_data_egress_blocked",
+                format!(
+                    "策略禁止向外部发送数据，已拦截公有云模型 {profile_id}（scope={data_scope:?}）"
+                ),
+            ),
+            EngineError::HardCostCapExceeded(reason) => Self::new(
+                StatusCode::CONFLICT,
+                "hard_cost_cap_exceeded",
+                format!("工单总费用已达管理员硬上限，拒绝续杯：{reason:?}"),
+            ),
             EngineError::InvalidOperation(msg) => Self::conflict(msg),
             EngineError::StateTransition(err) => Self::conflict(err.to_string()),
             EngineError::Store(err) => Self::from_store(err),
@@ -467,6 +562,26 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
         "status": "ok",
         "relay_configured": state.relay_configured,
     }))
+}
+
+// ============================================================================
+// 路由 1B：GET /api/v1/models（脱敏模型池目录，绝不含 api_key）
+// ============================================================================
+
+async fn list_models(State(state): State<AppState>) -> Json<ModelsCatalogResponse> {
+    Json(ModelsCatalogResponse {
+        models: (*state.model_catalog).clone(),
+    })
+}
+
+// ============================================================================
+// 路由 1C：GET /api/v1/contexts（脱敏背景来源目录，绝不含本地文件路径）
+// ============================================================================
+
+async fn list_contexts(State(state): State<AppState>) -> Json<ContextsCatalogResponse> {
+    Json(ContextsCatalogResponse {
+        contexts: state.contexts.list_catalog_entries(),
+    })
 }
 
 // ============================================================================
@@ -513,51 +628,59 @@ async fn create_ticket(
         return Err(ApiError::bad_request("问题描述 prompt 不能为空"));
     }
 
-    // M2-B 只读权限封顶：显式传 external_approval / full_access 必须直接拒绝，绝不静默降级。
+    // M3-A 只读权限封顶：显式传 external_approval / full_access 必须直接拒绝，绝不静默降级。
     let requested_permission = match req.requested_permission {
         None | Some(PermissionLevel::ReadOnly) => PermissionLevel::ReadOnly,
         Some(PermissionLevel::ExternalApproval | PermissionLevel::FullAccess) => {
             return Err(ApiError::new(
                 StatusCode::UNPROCESSABLE_ENTITY,
                 "permission_not_allowed",
-                "M2-B 最小只读闭环仅允许 read_only 权限，已显式拒绝写操作或提权请求",
+                "当前阶段仅允许 read_only 权限，已显式拒绝写操作或提权请求",
             ));
         }
     };
 
-    let selected_context_sources = state
-        .contexts
-        .validate_selected_projects(&req.selected_context_sources)
-        .map_err(ApiError::bad_request)?;
+    if !req.selected_context_sources.is_empty() && !req.candidate_context_sources.is_empty() {
+        return Err(ApiError::bad_request(
+            "selected_context_sources 与 candidate_context_sources 互斥，不可同时传入",
+        ));
+    }
 
-    let model_profile_id = match req.model_profile_id.take() {
-        Some(raw) => {
-            let parsed = ModelProfileId::new(raw)
-                .map_err(|err| ApiError::bad_request(format!("无效 model_profile_id：{err}")))?;
-            if !state.registered_model_profiles.contains(&parsed) {
-                return Err(ApiError::bad_request(format!("未注册的模型档案：{parsed}")));
-            }
-            parsed
-        }
-        None => state.default_model_profile_id.clone(),
-    };
+    let (selected_context_sources, candidate_context_sources, candidate_identification_mode) =
+        if req.candidate_context_sources.is_empty() {
+            let selected = state
+                .contexts
+                .validate_selected_projects(&req.selected_context_sources)
+                .map_err(ApiError::bad_request)?;
+            (selected, Vec::new(), false)
+        } else {
+            let candidates = state
+                .contexts
+                .validate_candidate_projects(&req.candidate_context_sources)
+                .map_err(ApiError::bad_request)?;
+            (Vec::new(), candidates, true)
+        };
+
+    let model_profile_id = resolve_ticket_model_profile(&state, req.model_profile_id.take())?;
+    let reasoning_effort = req.reasoning_effort.or(state.default_reasoning_effort);
+
+    // 确保全局规则始终包含只读硬封顶；project_rules 留空，由引擎统一合并一次项目背景规则，绝不重复合并。
+    let mut global_rules = state.server_global_rules.clone();
+    global_rules.max_permission = PermissionLevel::ReadOnly;
+    global_rules.forbid_write_actions = true;
+    global_rules.forbid_gui_input = true;
+
+    precheck_model_for_create_ticket(
+        &state,
+        &model_profile_id,
+        reasoning_effort,
+        !req.attachment_ids.is_empty(),
+        &global_rules,
+        &selected_context_sources,
+    )?;
 
     let now = state.clock.now();
-    let access_code = match req.access_code.take() {
-        Some(mut raw_secret) => {
-            let parsed_res = RemoteAccessCode::parse(raw_secret.as_str());
-            raw_secret.zeroize();
-            let parsed = parsed_res.map_err(|err| {
-                ApiError::bad_request(format!("远端接入控制码格式校验失败：{err}"))
-            })?;
-            Some(EphemeralAccessCode::new(
-                parsed,
-                now + ChronoDuration::minutes(DEFAULT_ACCESS_CODE_TTL_MINS),
-                DEFAULT_ACCESS_CODE_MAX_ATTEMPTS,
-            ))
-        }
-        None => None,
-    };
+    let access_code = parse_optional_access_code(req.access_code.take(), now)?;
 
     let ticket_id = TicketId::generate();
     let att_store = Arc::clone(&state.attachments);
@@ -576,23 +699,17 @@ async fn create_ticket(
             })?
             .map_err(ApiError::from_attachment)?;
 
-    // 确保全局规则始终包含 M2-B 只读硬封顶；project_rules 留空，由引擎统一合并一次项目背景规则，绝不重复合并。
-    let mut global_rules = state.server_global_rules.clone();
-    global_rules.max_permission = PermissionLevel::ReadOnly;
-    global_rules.forbid_write_actions = true;
-    global_rules.forbid_gui_input = true;
-
     let create_req = CreateTicketRequest {
         ticket_id: Some(ticket_id.clone()),
         initial_prompt,
         attachments: bound.refs,
         model_profile_id,
-        reasoning_effort: None,
+        reasoning_effort,
         global_rules,
         project_rules: Vec::new(),
         selected_context_sources,
-        candidate_context_sources: Vec::new(),
-        candidate_identification_mode: false,
+        candidate_context_sources,
+        candidate_identification_mode,
         requested_permission,
         circuit_breaker_limits: state.default_circuit_breaker_limits.clone(),
         access_code,
@@ -617,6 +734,82 @@ async fn create_ticket(
     state.worker.wake_ticket(ticket.ticket_id.clone());
 
     Ok((StatusCode::CREATED, Json(TicketEnvelope { ticket })))
+}
+
+fn resolve_ticket_model_profile(
+    state: &AppState,
+    raw: Option<String>,
+) -> Result<ModelProfileId, ApiError> {
+    match raw {
+        Some(value) => {
+            let parsed = ModelProfileId::new(value)
+                .map_err(|err| ApiError::bad_request(format!("无效 model_profile_id：{err}")))?;
+            if !state.registered_model_profiles.contains(&parsed) {
+                return Err(ApiError::bad_request(format!("未注册的模型档案：{parsed}")));
+            }
+            Ok(parsed)
+        }
+        None => Ok(state.default_model_profile_id.clone()),
+    }
+}
+
+fn precheck_model_for_create_ticket(
+    state: &AppState,
+    model_profile_id: &ModelProfileId,
+    reasoning_effort: Option<ReasoningEffort>,
+    has_attachments: bool,
+    global_rules: &PolicyRuleSet,
+    selected_context_sources: &[ContextSourceId],
+) -> Result<(), ApiError> {
+    let Some(entry) = state.find_model_entry(model_profile_id) else {
+        return Ok(());
+    };
+    if let Some(effort) = reasoning_effort
+        && effort != ReasoningEffort::None
+        && !entry.capabilities.reasoning_efforts.contains(&effort)
+    {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_capability",
+            format!("模型档案 {model_profile_id} 不支持推理档位 {effort:?}"),
+        ));
+    }
+    if has_attachments && !entry.capabilities.supports_vision {
+        return Err(ApiError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "unsupported_capability",
+            format!("模型档案 {model_profile_id} 不支持视觉/图片附件输入"),
+        ));
+    }
+    let forbids_egress = state
+        .contexts
+        .forbids_external_data_egress(global_rules, selected_context_sources);
+    if forbids_egress && entry.capabilities.data_scope == ModelDataScope::PublicCloud {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "external_data_egress_blocked",
+            format!("当前策略禁止向外部发送数据，已拒绝使用公有云模型 {model_profile_id}"),
+        ));
+    }
+    Ok(())
+}
+
+fn parse_optional_access_code(
+    raw: Option<String>,
+    now: DateTime<Utc>,
+) -> Result<Option<EphemeralAccessCode>, ApiError> {
+    let Some(mut raw_secret) = raw else {
+        return Ok(None);
+    };
+    let parsed_res = RemoteAccessCode::parse(raw_secret.as_str());
+    raw_secret.zeroize();
+    let parsed = parsed_res
+        .map_err(|err| ApiError::bad_request(format!("远端接入控制码格式校验失败：{err}")))?;
+    Ok(Some(EphemeralAccessCode::new(
+        parsed,
+        now + ChronoDuration::minutes(DEFAULT_ACCESS_CODE_TTL_MINS),
+        DEFAULT_ACCESS_CODE_MAX_ATTEMPTS,
+    )))
 }
 
 // ============================================================================
@@ -961,6 +1154,165 @@ async fn submit_access_code(
     state.worker.wake_ticket(ticket.ticket_id.clone());
 
     Ok(Json(TicketEnvelope { ticket }))
+}
+
+// ============================================================================
+// 路由 8B：POST /api/v1/tickets/{id}/model（中途切换模型与推理档位）
+// ============================================================================
+
+async fn switch_ticket_model(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<SwitchModelHttpRequest>,
+) -> Result<Json<TicketEnvelope>, ApiError> {
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    let profile_id = ModelProfileId::new(&req.model_profile_id)
+        .map_err(|err| ApiError::bad_request(format!("无效 model_profile_id：{err}")))?;
+
+    let ticket = state
+        .engine
+        .switch_model(&ticket_id, profile_id, req.reasoning_effort)
+        .await
+        .map_err(ApiError::from_engine)?;
+
+    state
+        .worker
+        .notify_ticket_changed(&ticket.ticket_id, Some(ticket.revision));
+    if ticket.status == TicketStatus::Running {
+        state.worker.wake_ticket(ticket.ticket_id.clone());
+    }
+
+    Ok(Json(TicketEnvelope { ticket }))
+}
+
+// ============================================================================
+// 路由 8C：POST /api/v1/tickets/{id}/top-up（显式授权单轮预算续杯）
+// ============================================================================
+
+async fn top_up_ticket(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<TicketEnvelope>, ApiError> {
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    let ticket = state
+        .engine
+        .approve_round_top_up(&ticket_id)
+        .await
+        .map_err(ApiError::from_engine)?;
+
+    state
+        .worker
+        .notify_ticket_changed(&ticket.ticket_id, Some(ticket.revision));
+    if ticket.status == TicketStatus::Running {
+        state.worker.wake_ticket(ticket.ticket_id.clone());
+    }
+
+    Ok(Json(TicketEnvelope { ticket }))
+}
+
+// ============================================================================
+// 路由 8D：POST /api/v1/tickets/{id}/context（确认项目背景归属，防越权注入）
+// ============================================================================
+
+async fn confirm_ticket_context(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<ConfirmContextHttpRequest>,
+) -> Result<Json<TicketEnvelope>, ApiError> {
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    let existing = state
+        .store
+        .load_ticket(&ticket_id)
+        .await
+        .map_err(ApiError::from_store)?
+        .ok_or_else(|| ApiError::not_found(format!("未找到工单：{ticket_id}")))?;
+    if existing.status.is_closed() {
+        return Err(ApiError::conflict("已结案工单不可确认背景归属"));
+    }
+
+    if req.selected_context_sources.is_empty() {
+        return Err(ApiError::bad_request(
+            "selected_context_sources 不能为空，至少须指定一个已启用项目背景",
+        ));
+    }
+    let validated_ids = state
+        .contexts
+        .validate_selected_projects(&req.selected_context_sources)
+        .map_err(ApiError::bad_request)?;
+
+    let (candidate_mode, candidates) = load_candidate_mode_state(&state.store, &ticket_id).await?;
+    if candidate_mode {
+        for id in &validated_ids {
+            if !candidates.contains(id) {
+                return Err(ApiError::new(
+                    StatusCode::FORBIDDEN,
+                    "context_selection_forbidden",
+                    format!("候选识别模式下不允许越权选择未在候选清单中声明的背景来源：{id}"),
+                ));
+            }
+        }
+    }
+
+    // project_rules 传空，由核心引擎统一按已选项目背景合并策略规则，避免重复合并。
+    let ticket = state
+        .engine
+        .confirm_context_selection(&ticket_id, validated_ids, Vec::new())
+        .await
+        .map_err(ApiError::from_engine)?;
+
+    state
+        .worker
+        .notify_ticket_changed(&ticket.ticket_id, Some(ticket.revision));
+    if ticket.status == TicketStatus::Running {
+        state.worker.wake_ticket(ticket.ticket_id.clone());
+    }
+
+    Ok(Json(TicketEnvelope { ticket }))
+}
+
+async fn load_candidate_mode_state(
+    store: &Arc<dyn TicketStore>,
+    ticket_id: &TicketId,
+) -> Result<(bool, Vec<ContextSourceId>), ApiError> {
+    let mut candidate_mode = false;
+    let mut candidates: Vec<ContextSourceId> = Vec::new();
+    let mut cursor: Option<EventSeq> = None;
+
+    loop {
+        let batch = store
+            .list_events(ticket_id, cursor, SSE_BATCH_SIZE)
+            .await
+            .map_err(ApiError::from_store)?;
+        let batch_len = batch.len();
+        for ev in batch {
+            cursor = Some(ev.seq);
+            match ev.event_type.as_str() {
+                "ticket_created" => {
+                    candidate_mode = ev
+                        .payload
+                        .get("candidate_identification_mode")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false);
+                    candidates = ev
+                        .payload
+                        .get("candidate_context_sources")
+                        .and_then(|v| {
+                            serde_json::from_value::<Vec<ContextSourceId>>(v.clone()).ok()
+                        })
+                        .unwrap_or_default();
+                }
+                "context_selection_confirmed" => {
+                    candidate_mode = false;
+                }
+                _ => {}
+            }
+        }
+        if batch_len < SSE_BATCH_SIZE {
+            break;
+        }
+    }
+
+    Ok((candidate_mode, candidates))
 }
 
 // ============================================================================

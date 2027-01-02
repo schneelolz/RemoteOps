@@ -2,10 +2,10 @@
 //!
 //! 公开组件：
 //! - [`DiskAttachmentStore`]：受保护的本地磁盘图片附件存储与按需加载器；
-//! - [`MarkdownContextProvider`] 与 [`ContextRegistry`]：本地 Markdown 只读背景知识提供器与注册表；
+//! - [`MarkdownContextProvider`]、[`DirectoryContextProvider`]、[`StructuredContextProvider`] 与 [`ContextRegistry`]：本地只读背景知识提供器与脱敏注册表；
 //! - [`BearerTokenAuth`]：固定长度 SHA-256 常量时间比对的 Bearer Token 鉴权；
-//! - [`ServerConfig`]：JSON 配置与环境变量/CLI 覆盖校验；
-//! - [`AppState`] 与 [`build_router`]：10 个核心无头 HTTP + SSE 路由组合。
+//! - [`ServerConfig`] 与 [`ResolvedModelPool`]：JSON 配置、多模型池与环境变量/CLI 覆盖校验；
+//! - [`AppState`] 与 [`build_router`]：核心无头 HTTP + SSE 路由组合。
 
 pub mod attachments;
 pub mod auth;
@@ -16,11 +16,19 @@ pub mod http;
 pub use attachments::{AttachmentError, AttachmentMetadata, DiskAttachmentStore};
 pub use auth::{BearerTokenAuth, MIN_API_TOKEN_BYTES};
 pub use config::{
-    ConfigError, ContextSourceConfig, ModelServerConfig, RelayServerConfig, ServerConfig,
+    ConfigError, ContextSourceConfig, ContextSourceKind, ModelServerConfig, RelayServerConfig,
+    ResolvedModelPool, ServerConfig,
 };
-pub use context::{ContextRegistry, ContextRegistryEntry, MarkdownContextProvider};
+pub use context::{
+    ContextCatalogEntry, ContextRegistry, ContextRegistryEntry, DEFAULT_DIRECTORY_MAX_FILE_BYTES,
+    DEFAULT_DIRECTORY_MAX_FILES, DEFAULT_DIRECTORY_MAX_TOTAL_BYTES, DirectoryContextLimits,
+    DirectoryContextProvider, MAX_CANDIDATE_CONTEXT_SOURCES, MarkdownContextProvider,
+    StructuredContextProvider,
+};
 pub use http::{
-    ActionSummary, AppState, CheckpointSummary, CreateTicketHttpRequest, EmergencyStopHttpRequest,
-    EmergencyStopHttpResponse, HumanConfirmHttpRequest, SubmitAccessCodeHttpRequest,
-    SubmitReplyHttpRequest, TicketDetailResponse, TicketEnvelope, build_router,
+    ActionSummary, AppState, CheckpointSummary, ConfirmContextHttpRequest, ContextsCatalogResponse,
+    CreateTicketHttpRequest, EmergencyStopHttpRequest, EmergencyStopHttpResponse,
+    HumanConfirmHttpRequest, ModelCatalogEntry, ModelsCatalogResponse, SubmitAccessCodeHttpRequest,
+    SubmitReplyHttpRequest, SwitchModelHttpRequest, TicketDetailResponse, TicketEnvelope,
+    build_router,
 };

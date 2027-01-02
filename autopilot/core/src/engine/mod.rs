@@ -711,6 +711,20 @@ impl AutopilotEngine {
             ));
         }
 
+        if loaded.projection.candidate_identification_mode {
+            for source_id in &selected_context_sources {
+                if !loaded
+                    .projection
+                    .candidate_context_sources
+                    .contains(source_id)
+                {
+                    return Err(EngineError::InvalidOperation(format!(
+                        "候选识别模式下不允许越权选择未声明的背景来源：{source_id}"
+                    )));
+                }
+            }
+        }
+
         let now = self.clock.now();
         let mut seq = loaded.ticket.last_event_seq;
         let mut events = vec![next_event(
@@ -800,26 +814,55 @@ impl AutopilotEngine {
 
     /// 中途切换活跃模型档案与可选推理档位，并落盘到 `Checkpoint`。
     ///
-    /// 若工单此前因模型不支持视觉或连续同错而暂停在 `Waiting(NeedInfo)`，切模型后自动恢复运行。
+    /// 切换前严格校验目标模型视觉能力、推理档位与外发数据策略（校验失败零落盘、不改版本号）；
+    /// 切换后仅重置连续同错计数（绝不重置单轮步数/耗时或突破总费用硬上限）：
+    /// - 原处于 `Waiting(NeedInfo)` -> 自动唤醒为 `Running`；
+    /// - 原处于 `Waiting(BudgetTopUp)` -> 仅在 `evaluate_circuit_breakers` 返回 `Continue` 时唤醒，
+    ///   若步数/耗时仍撞软上限或费用触达硬上限则保持 `Waiting(BudgetTopUp)`，绝不暗中续杯。
     ///
     /// # Errors
     ///
-    /// 当目标模型未注册、工单已结案或存储提交失败时返回 [`EngineError`]。
+    /// 当目标模型未注册、能力不满足、命中禁外发策略、工单已结案或存储提交失败时返回 [`EngineError`]。
     pub async fn switch_model(
         &self,
         ticket_id: &TicketId,
         new_profile_id: ModelProfileId,
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<TicketRecord, EngineError> {
-        if !read_rwlock(&self.models).contains_key(&new_profile_id) {
-            return Err(EngineError::ModelNotFound(new_profile_id));
-        }
+        let model = read_rwlock(&self.models)
+            .get(&new_profile_id)
+            .cloned()
+            .ok_or_else(|| EngineError::ModelNotFound(new_profile_id.clone()))?;
 
         let loaded = self.load_ticket_state(ticket_id).await?;
         if loaded.ticket.status.is_closed() {
             return Err(EngineError::InvalidOperation(
                 "已结案工单不可切换模型".to_owned(),
             ));
+        }
+
+        let caps = model.capabilities();
+        if messages_contain_attachments(&loaded.projection.messages) && !caps.supports_vision {
+            return Err(EngineError::Model(ModelError::UnsupportedCapability(
+                format!(
+                    "目标模型档案 {new_profile_id} 不支持图像视觉输入，无法切换至含图片附件的工单"
+                ),
+            )));
+        }
+        if let Some(effort) = reasoning_effort
+            && effort != ReasoningEffort::None
+            && !caps.reasoning_efforts.contains(&effort)
+        {
+            return Err(EngineError::Model(ModelError::UnsupportedCapability(
+                format!("目标模型档案 {new_profile_id} 不支持推理档位 {effort:?}"),
+            )));
+        }
+        let policy = self.compute_effective_policy(&loaded.projection).await?;
+        if policy.forbid_external_data_egress && caps.data_scope == ModelDataScope::PublicCloud {
+            return Err(EngineError::ExternalDataEgressBlocked {
+                profile_id: new_profile_id,
+                data_scope: caps.data_scope,
+            });
         }
 
         let now = self.clock.now();
@@ -840,14 +883,34 @@ impl AutopilotEngine {
             now,
         )?];
 
-        let updated_status = maybe_wake_status(
-            &loaded.ticket,
-            WaitingReason::NeedInfo,
-            "model_switched",
-            &mut seq,
-            &mut events,
-            now,
-        )?;
+        let updated_status = match loaded.ticket.status {
+            TicketStatus::Waiting(WaitingReason::NeedInfo) => maybe_wake_status(
+                &loaded.ticket,
+                WaitingReason::NeedInfo,
+                "model_switched",
+                &mut seq,
+                &mut events,
+                now,
+            )?,
+            TicketStatus::Waiting(WaitingReason::BudgetTopUp) => {
+                if matches!(
+                    evaluate_circuit_breakers(&checkpoint.budget_spent, &loaded.projection.limits),
+                    CircuitBreakerDecision::Continue
+                ) {
+                    maybe_wake_status(
+                        &loaded.ticket,
+                        WaitingReason::BudgetTopUp,
+                        "model_switched",
+                        &mut seq,
+                        &mut events,
+                        now,
+                    )?
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
 
         self.commit_control_update(
             loaded.ticket,

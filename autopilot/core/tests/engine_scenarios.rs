@@ -291,9 +291,13 @@ async fn scenario_01_offline_vision_and_context_resolves_without_pairing() {
 // 剧本 2：视觉预检拦截 + 公有云外发拦截 + 中途切模型恢复
 // ============================================================================
 
-#[tokio::test]
-async fn scenario_02_vision_precheck_blocks_non_vision_and_switch_model_recovers() {
-    let h = TestHarness::new();
+fn register_scenario_02_models(
+    h: &TestHarness,
+) -> (
+    Arc<MockModelProvider>,
+    Arc<MockModelProvider>,
+    Arc<MockModelProvider>,
+) {
     let text_only = Arc::new(MockModelProvider::new(
         "text-local",
         false,
@@ -321,15 +325,17 @@ async fn scenario_02_vision_precheck_blocks_non_vision_and_switch_model_recovers
         15_000,
         0,
     );
+    for m in [&text_only, &public_cloud, &private_vision] {
+        h.engine
+            .register_model(Arc::clone(m) as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+    }
+    (text_only, public_cloud, private_vision)
+}
 
-    h.engine
-        .register_model(Arc::clone(&text_only) as Arc<dyn remoteops_autopilot_core::ModelProvider>);
-    h.engine.register_model(
-        Arc::clone(&public_cloud) as Arc<dyn remoteops_autopilot_core::ModelProvider>
-    );
-    h.engine.register_model(
-        Arc::clone(&private_vision) as Arc<dyn remoteops_autopilot_core::ModelProvider>
-    );
+#[tokio::test]
+async fn scenario_02_vision_precheck_blocks_non_vision_and_switch_model_recovers() {
+    let h = TestHarness::new();
+    let (text_only, public_cloud, private_vision) = register_scenario_02_models(&h);
 
     let mut req = base_ticket_request("text-local", PermissionLevel::ReadOnly);
     req.global_rules.forbid_external_data_egress = true;
@@ -351,20 +357,35 @@ async fn scenario_02_vision_precheck_blocks_non_vision_and_switch_model_recovers
     ));
     assert_eq!(text_only.generate_call_count(), 0);
 
-    // 2. 切到公有云模型在 forbid_external_data_egress 下被明确拦截拒绝，绝不调用模型。
-    h.engine
+    // 2. 切到公有云模型在 forbid_external_data_egress 下在 switch_model 前置校验即被拦截，零落盘、不改版本号。
+    let rev_before = h
+        .store
+        .load_ticket(&ticket.ticket_id)
+        .await
+        .expect("load")
+        .expect("exists")
+        .revision;
+    let blocked_switch = h
+        .engine
         .switch_model(
             &ticket.ticket_id,
             ModelProfileId::new("vision-public-cloud").expect("id"),
             Some(ReasoningEffort::High),
         )
-        .await
-        .expect("switch to public");
-    let blocked = h.engine.step(&ticket.ticket_id).await;
+        .await;
     assert!(matches!(
-        blocked,
+        blocked_switch,
         Err(EngineError::ExternalDataEgressBlocked { .. })
     ));
+    assert_eq!(
+        h.store
+            .load_ticket(&ticket.ticket_id)
+            .await
+            .expect("load")
+            .expect("exists")
+            .revision,
+        rev_before
+    );
     assert_eq!(public_cloud.generate_call_count(), 0);
 
     // 3. 切到支持视觉的私有模型后恢复并成功结案。
@@ -2277,4 +2298,303 @@ async fn scenario_19_recover_after_restart_pairing_reset_and_already_none_idempo
     assert_eq!(r3.remote_session_status, RemoteSessionStatus::None);
     assert_eq!(r3.revision, rev3);
     assert_eq!(h.remote.release_call_count(), release_calls_before);
+}
+
+#[tokio::test]
+async fn scenario_20_switch_model_prechecks_vision_effort_and_egress_with_zero_write_on_reject() {
+    let h = TestHarness::new();
+    let vision_private = Arc::new(MockModelProvider::new(
+        "vision-private",
+        true,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    let text_private = Arc::new(MockModelProvider::new(
+        "text-private",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    let vision_public = Arc::new(MockModelProvider::new(
+        "vision-public",
+        true,
+        ModelDataScope::PublicCloud,
+        None,
+    ));
+    h.engine.register_model(
+        Arc::clone(&vision_private) as Arc<dyn remoteops_autopilot_core::ModelProvider>
+    );
+    h.engine.register_model(
+        Arc::clone(&text_private) as Arc<dyn remoteops_autopilot_core::ModelProvider>
+    );
+    h.engine.register_model(
+        Arc::clone(&vision_public) as Arc<dyn remoteops_autopilot_core::ModelProvider>
+    );
+
+    let mut req = base_ticket_request("vision-private", PermissionLevel::ReadOnly);
+    req.global_rules.forbid_external_data_egress = true;
+    req.attachments = vec![AttachmentRef {
+        id: "img-guard".to_owned(),
+        media_type: "image/png".to_owned(),
+        byte_len: 1024,
+    }];
+    let ticket = h.engine.create_ticket(req).await.expect("create");
+    let initial_rev = ticket.revision;
+    let initial_events = h.store.snapshot_events(&ticket.ticket_id).len();
+
+    // 1. 含截图工单切换至无视觉模型 -> UnsupportedCapability 且零落盘。
+    assert!(matches!(
+        h.engine
+            .switch_model(
+                &ticket.ticket_id,
+                ModelProfileId::new("text-private").expect("id"),
+                None,
+            )
+            .await,
+        Err(EngineError::Model(ModelError::UnsupportedCapability(_)))
+    ));
+
+    // 2. 切换至不支持的 reasoning_effort（MockModelProvider 不含 Max）-> UnsupportedCapability 且零落盘。
+    assert!(matches!(
+        h.engine
+            .switch_model(
+                &ticket.ticket_id,
+                ModelProfileId::new("vision-private").expect("id"),
+                Some(ReasoningEffort::Max),
+            )
+            .await,
+        Err(EngineError::Model(ModelError::UnsupportedCapability(_)))
+    ));
+
+    // 3. 禁外发策略下切换至公有云模型 -> ExternalDataEgressBlocked 且零落盘。
+    assert!(matches!(
+        h.engine
+            .switch_model(
+                &ticket.ticket_id,
+                ModelProfileId::new("vision-public").expect("id"),
+                Some(ReasoningEffort::High),
+            )
+            .await,
+        Err(EngineError::ExternalDataEgressBlocked { .. })
+    ));
+
+    // 验证三次拒绝均零落盘：版本号、事件数、活跃模型均未发生变化。
+    let unchanged = h
+        .store
+        .load_ticket(&ticket.ticket_id)
+        .await
+        .expect("load")
+        .expect("exists");
+    let cp = h
+        .store
+        .load_checkpoint(&ticket.ticket_id)
+        .await
+        .expect("cp")
+        .expect("exists");
+    assert_eq!(unchanged.revision, initial_rev);
+    assert_eq!(
+        h.store.snapshot_events(&ticket.ticket_id).len(),
+        initial_events
+    );
+    assert_eq!(
+        cp.active_model_profile.as_ref().map(ModelProfileId::as_str),
+        Some("vision-private")
+    );
+}
+
+#[tokio::test]
+async fn scenario_21_switch_model_never_silently_tops_up_budget_soft_limit() {
+    let h = TestHarness::new();
+    let m1 = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    let m2 = Arc::new(MockModelProvider::new(
+        "m2",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    h.engine
+        .register_model(Arc::clone(&m1) as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+    h.engine
+        .register_model(Arc::clone(&m2) as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+
+    let ctx_id = ContextSourceId::new("ctx-step").expect("id");
+    h.engine.register_context_provider(
+        ctx_id.clone(),
+        Arc::new(MockContextProvider::new(
+            "ctx-step",
+            "步数测试背景",
+            ContextScope::Project,
+            None,
+            "摘要",
+            vec![("doc-1", "内容")],
+        )),
+    );
+
+    // 1. 单轮步数上限为 1：执行一步后触发 Waiting(BudgetTopUp)。
+    m1.push_tool_call(
+        tool_call(
+            "c1",
+            TOOL_CONTEXT_BOOTSTRAP,
+            json!({ "source_id": "ctx-step" }),
+        ),
+        1_000,
+        0,
+    );
+    let mut req = base_ticket_request("m1", PermissionLevel::ReadOnly);
+    req.selected_context_sources = vec![ctx_id];
+    req.circuit_breaker_limits = CircuitBreakerLimits::new(1, 60_000, 100_000);
+    let ticket = h.engine.create_ticket(req).await.expect("create");
+
+    let paused = h.engine.step(&ticket.ticket_id).await.expect("step 1");
+    assert!(matches!(
+        paused,
+        StepOutcome::Waiting {
+            reason: WaitingReason::BudgetTopUp,
+            ..
+        }
+    ));
+
+    // 2. 切换模型不得暗中续杯：活跃模型更新为 m2，但状态仍保持 Waiting(BudgetTopUp)，round_steps 不清零。
+    let switched = h
+        .engine
+        .switch_model(
+            &ticket.ticket_id,
+            ModelProfileId::new("m2").expect("id"),
+            Some(ReasoningEffort::High),
+        )
+        .await
+        .expect("switch model");
+    assert_eq!(
+        switched.status,
+        TicketStatus::Waiting(WaitingReason::BudgetTopUp),
+        "单轮步数已满时切模型绝不可暗中续杯唤醒"
+    );
+    let cp = h
+        .store
+        .load_checkpoint(&ticket.ticket_id)
+        .await
+        .expect("cp")
+        .expect("exists");
+    assert_eq!(
+        cp.active_model_profile.as_ref().map(ModelProfileId::as_str),
+        Some("m2")
+    );
+    assert_eq!(cp.budget_spent.round_steps, 1);
+
+    // 3. 只有显式调用 approve_round_top_up 才清零单轮步数并唤醒 Running。
+    let topped = h
+        .engine
+        .approve_round_top_up(&ticket.ticket_id)
+        .await
+        .expect("top up");
+    assert_eq!(topped.status, TicketStatus::Running);
+}
+
+#[tokio::test]
+async fn scenario_22_confirm_context_selection_enforces_candidate_boundary() {
+    let h = TestHarness::new();
+    let m1 = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    h.engine
+        .register_model(Arc::clone(&m1) as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+
+    let cand_a = ContextSourceId::new("cand-a").expect("a");
+    let cand_b = ContextSourceId::new("cand-b").expect("b");
+    let outside = ContextSourceId::new("outside-project").expect("o");
+    for id in [&cand_a, &cand_b, &outside] {
+        h.engine.register_context_provider(
+            id.clone(),
+            Arc::new(MockContextProvider::new(
+                id.as_str(),
+                id.as_str(),
+                ContextScope::Project,
+                None,
+                "候选摘要",
+                vec![("doc-1", "候选内容")],
+            )),
+        );
+    }
+
+    m1.push_tool_call(
+        tool_call(
+            "ask-ctx",
+            TOOL_REQUEST_CONTEXT_SELECTION,
+            json!({ "prompt": "请选择归属项目" }),
+        ),
+        1_000,
+        0,
+    );
+    m1.push_tool_call(
+        tool_call(
+            "fin",
+            TOOL_FINISH_TICKET,
+            json!({ "outcome": "diagnosed", "summary": "确认归属后完成诊断" }),
+        ),
+        1_000,
+        0,
+    );
+
+    let mut req = base_ticket_request("m1", PermissionLevel::ReadOnly);
+    req.candidate_context_sources = vec![cand_a.clone(), cand_b];
+    req.candidate_identification_mode = true;
+    let ticket = h.engine.create_ticket(req).await.expect("create");
+
+    let wait = h.engine.step(&ticket.ticket_id).await.expect("wait");
+    assert!(matches!(
+        wait,
+        StepOutcome::Waiting {
+            reason: WaitingReason::NeedContextSelection,
+            ..
+        }
+    ));
+
+    // 1. 尝试越权注入非候选来源 -> InvalidOperation 拒绝，且不改变状态与版本号。
+    let rev_before = h
+        .store
+        .load_ticket(&ticket.ticket_id)
+        .await
+        .expect("load")
+        .expect("exists")
+        .revision;
+    let err = h
+        .engine
+        .confirm_context_selection(&ticket.ticket_id, vec![outside], Vec::new())
+        .await;
+    assert!(matches!(err, Err(EngineError::InvalidOperation(_))));
+    let still_waiting = h
+        .store
+        .load_ticket(&ticket.ticket_id)
+        .await
+        .expect("load")
+        .expect("exists");
+    assert_eq!(still_waiting.revision, rev_before);
+    assert_eq!(
+        still_waiting.status,
+        TicketStatus::Waiting(WaitingReason::NeedContextSelection)
+    );
+
+    // 2. 提交合法候选 ID -> 收敛关闭候选模式并唤醒恢复运行。
+    let resumed = h
+        .engine
+        .confirm_context_selection(&ticket.ticket_id, vec![cand_a], Vec::new())
+        .await
+        .expect("confirm valid candidate");
+    assert_eq!(resumed.status, TicketStatus::Running);
+    let done = h.engine.step(&ticket.ticket_id).await.expect("finish");
+    assert!(matches!(
+        done,
+        StepOutcome::Closed {
+            outcome: CloseOutcome::Diagnosed,
+            ..
+        }
+    ));
 }

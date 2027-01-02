@@ -26,17 +26,19 @@ pub use single_turn::{
 
 const DEFAULT_MAX_TOOL_ROUNDS: usize = 8;
 
-/// 支持的 `OpenAI` 兼容接口协议。
+/// 支持的模型接口协议。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AiProtocol {
-    /// 先尝试 Responses API，不兼容时回退 Chat Completions。
+    /// 先尝试 `OpenAI` Responses API，不兼容时回退 Chat Completions（绝不自动跨供应商回退到 Anthropic）。
     #[default]
     Auto,
     /// `OpenAI` Responses API。
     Responses,
     /// `OpenAI` Chat Completions API。
     ChatCompletions,
+    /// 原生 `Anthropic` Messages API（`/v1/messages`）。
+    Anthropic,
 }
 
 impl AiProtocol {
@@ -46,8 +48,9 @@ impl AiProtocol {
             "auto" => Ok(Self::Auto),
             "responses" => Ok(Self::Responses),
             "chat" | "chat_completions" | "chat-completions" => Ok(Self::ChatCompletions),
+            "anthropic" | "claude" => Ok(Self::Anthropic),
             _ => Err(AiError::Configuration(
-                "AI 协议必须是 auto、responses 或 chat".to_owned(),
+                "AI 协议必须是 auto、responses、chat 或 anthropic".to_owned(),
             )),
         }
     }
@@ -327,6 +330,10 @@ impl AiClient {
                     Err(error) => Err(error),
                 }
             }
+            AiProtocol::Anthropic => Err(ProtocolError::new(
+                "Anthropic 协议当前仅支持单轮调用 complete_single_turn",
+                false,
+            )),
         };
         result.map_err(|error| AiError::Protocol(self.redact_error(&error.message)))
     }
