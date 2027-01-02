@@ -59,7 +59,14 @@ async fn e2e_01_offline_vision_closed_loop_without_relay() {
         .json()
         .await
         .expect("json");
-    assert_eq!(health, json!({ "status": "ok", "relay_configured": false }));
+    assert_eq!(
+        health,
+        json!({
+            "status": "ok",
+            "relay_configured": false,
+            "controlled_writes_enabled": false
+        })
+    );
 
     // 2. 上传 PNG 截图并建单。
     let up = srv.upload_png(SAMPLE_PNG_BYTES).await;

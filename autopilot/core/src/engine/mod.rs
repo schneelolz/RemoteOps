@@ -40,7 +40,8 @@ use crate::engine::events::{
     rebuild_projection,
 };
 use crate::ids::{
-    ActionId, ContextSourceId, EventSeq, IdempotencyKey, ModelProfileId, Revision, RunId, TicketId,
+    ActionId, ApprovalId, ContextSourceId, EventSeq, IdempotencyKey, ModelProfileId, Revision,
+    RunId, TicketId,
 };
 use crate::policy::{EffectivePolicy, PolicyRuleSet, merge_effective_policy};
 use crate::ports::{
@@ -59,6 +60,7 @@ use serde::Deserialize;
 use serde_json::json;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
+use zeroize::Zeroizing;
 
 /// Autopilot 纯逻辑核心编排引擎。
 pub struct AutopilotEngine {
@@ -76,6 +78,8 @@ pub struct AutopilotEngine {
     contexts: RwLock<HashMap<ContextSourceId, Arc<dyn ContextProvider>>>,
     // 仅驻留内存的短暂远端接入凭据（绝不序列化、绝不写入 Checkpoint 或事件）。
     pub(super) access_codes: Mutex<HashMap<TicketId, EphemeralAccessCode>>,
+    // 仅驻留内存的一次性外部审批引用（绝不落盘到 TicketStore / SQLite / 事件流 / Checkpoint）。
+    pub(super) approval_external_refs: Mutex<HashMap<ApprovalId, Zeroizing<String>>>,
 }
 
 pub(super) struct LoadedTicketState {
@@ -252,6 +256,7 @@ impl AutopilotEngine {
             models: RwLock::new(HashMap::new()),
             contexts: RwLock::new(HashMap::new()),
             access_codes: Mutex::new(HashMap::new()),
+            approval_external_refs: Mutex::new(HashMap::new()),
         }
     }
 
@@ -938,7 +943,7 @@ impl AutopilotEngine {
     pub async fn submit_approval(
         &self,
         ticket_id: &TicketId,
-        approval: ApprovalRecord,
+        mut approval: ApprovalRecord,
     ) -> Result<TicketRecord, EngineError> {
         let loaded = self.load_ticket_state(ticket_id).await?;
         let now = self.clock.now();
@@ -991,19 +996,33 @@ impl AutopilotEngine {
             now,
         )?;
 
-        self.commit_control_update(
-            loaded.ticket,
-            checkpoint,
-            updated_status,
-            None,
-            None,
-            events,
-            vec![action],
-            vec![approval],
-            seq,
-            now,
-        )
-        .await
+        // 外部审批引用仅驻留内存并在消费/失败时擦除，绝不落盘到 TicketStore / SQLite。
+        let approval_id_key = approval.approval_id.clone();
+        let external_ref_secret = approval.external_ref.take();
+        if let Some(raw_ref) = external_ref_secret {
+            lock_mutex(&self.approval_external_refs)
+                .insert(approval_id_key.clone(), Zeroizing::new(raw_ref));
+        }
+
+        let commit_res = self
+            .commit_control_update(
+                loaded.ticket,
+                checkpoint,
+                updated_status,
+                None,
+                None,
+                events,
+                vec![action],
+                vec![approval],
+                seq,
+                now,
+            )
+            .await;
+
+        if commit_res.is_err() {
+            lock_mutex(&self.approval_external_refs).remove(&approval_id_key);
+        }
+        commit_res
     }
 
     async fn validate_pending_approval(
@@ -1261,6 +1280,12 @@ impl AutopilotEngine {
 
     /// 主动请求人工接管，暂停自动执行并进入 `Waiting(HumanTakeover)`。
     ///
+    /// 安全语义：
+    /// - 严禁释放远端会话（保留人工接管现场的远端连接）；
+    /// - 若存在正在 `ActionStatus::Executing` 的动作（例如慢步骤刚被抢占中断），
+    ///   在同一次原子提交中复用收敛逻辑将写动作转为 `Unknown`（留在 `checkpoint.pending_actions`
+    ///   阻断后续新写重放）、将只读动作转为 `Cancelled`，并追加对应审计事件。
+    ///
     /// # Errors
     ///
     /// 当工单已结案或存储提交失败时返回 [`EngineError`]。
@@ -1269,40 +1294,57 @@ impl AutopilotEngine {
         ticket_id: &TicketId,
         reason: impl Into<String>,
     ) -> Result<TicketRecord, EngineError> {
-        let loaded = self.load_ticket_state(ticket_id).await?;
-        if loaded.ticket.status == TicketStatus::Waiting(WaitingReason::HumanTakeover) {
+        let mut loaded = self.load_ticket_state(ticket_id).await?;
+        let already_takeover =
+            loaded.ticket.status == TicketStatus::Waiting(WaitingReason::HumanTakeover);
+        let updated_status = if already_takeover {
+            None
+        } else {
+            Some(
+                loaded
+                    .ticket
+                    .status
+                    .transition_to(TicketStatus::Waiting(WaitingReason::HumanTakeover))?,
+            )
+        };
+
+        let now = self.clock.now();
+        let (_recovered_writes, updated_actions) =
+            remote_exec::collect_lingering_executing(&mut loaded, now)?;
+
+        if already_takeover && updated_actions.is_empty() {
             return Ok(loaded.ticket);
         }
 
-        let next_status = loaded
-            .ticket
-            .status
-            .transition_to(TicketStatus::Waiting(WaitingReason::HumanTakeover))?;
-        let now = self.clock.now();
         let reason_text = reason.into();
         let mut seq = loaded.ticket.last_event_seq;
-        let events = vec![next_event(
-            ticket_id,
-            &loaded.ticket.active_run_id,
-            &mut seq,
-            EVENT_STATUS_CHANGED,
-            &StatusChangedPayload {
-                from: loaded.ticket.status,
-                to: next_status,
-                reason: reason_text.clone(),
-            },
-            now,
-        )?];
+        let mut events = Vec::new();
+        append_takeover_executing_events(&loaded, &updated_actions, &mut seq, &mut events, now)?;
+
+        if let Some(next_status) = updated_status {
+            events.push(next_event(
+                ticket_id,
+                &loaded.ticket.active_run_id,
+                &mut seq,
+                EVENT_STATUS_CHANGED,
+                &StatusChangedPayload {
+                    from: loaded.ticket.status,
+                    to: next_status,
+                    reason: reason_text.clone(),
+                },
+                now,
+            )?);
+        }
 
         let updated = self
             .commit_control_update(
                 loaded.ticket,
                 loaded.checkpoint,
-                Some(next_status),
+                updated_status,
                 None,
                 None,
                 events,
-                Vec::new(),
+                updated_actions,
                 Vec::new(),
                 seq,
                 now,
@@ -2862,6 +2904,58 @@ impl AutopilotEngine {
         let notifier = self.notifier.as_ref()?;
         notifier.notify(&event).await.err()
     }
+}
+
+fn append_takeover_executing_events(
+    loaded: &LoadedTicketState,
+    updated_actions: &[ActionRecord],
+    seq: &mut EventSeq,
+    events: &mut Vec<TicketEvent>,
+    now: DateTime<Utc>,
+) -> Result<(), EngineError> {
+    for action in updated_actions {
+        events.push(next_event(
+            &loaded.ticket.ticket_id,
+            &loaded.ticket.active_run_id,
+            seq,
+            EVENT_ACTION_STATE_CHANGED,
+            &ActionStateChangedPayload {
+                action_id: action.action_id.clone(),
+                from: Some(ActionStatus::Executing),
+                to: action.status,
+                reason: "human_takeover_from_executing".to_owned(),
+                reconciled_by_action_id: None,
+            },
+            now,
+        )?);
+        let call_id = loaded
+            .projection
+            .planned_actions
+            .get(&action.action_id)
+            .map_or_else(|| action.action_id.to_string(), |p| p.call_id.clone());
+        events.push(next_event(
+            &loaded.ticket.ticket_id,
+            &loaded.ticket.active_run_id,
+            seq,
+            EVENT_TOOL_RESULT,
+            &ToolResultPayload {
+                response: ToolCallResponse {
+                    call_id,
+                    name: TOOL_REMOTE_ACTION.to_owned(),
+                    output: json!({
+                        "status": action.status,
+                        "action_id": action.action_id,
+                        "requires_readonly_reconciliation": action.requires_readonly_reconciliation(),
+                        "reason": "人工接管中断执行中动作：结果未知，禁止自动重放，写操作前须先只读核对",
+                    }),
+                    is_error: true,
+                },
+                attachments: Vec::new(),
+            },
+            now,
+        )?);
+    }
+    Ok(())
 }
 
 fn maybe_wake_status(

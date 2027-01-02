@@ -633,6 +633,7 @@ impl TestServerHarness {
             server_global_rules: AppState::default_readonly_global_rules(),
             default_circuit_breaker_limits: CircuitBreakerLimits::new(15, 120_000, 10_000_000),
             relay_configured,
+            allow_controlled_writes: false,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");

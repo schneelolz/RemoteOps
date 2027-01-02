@@ -16,8 +16,8 @@ pub mod http;
 pub use attachments::{AttachmentError, AttachmentMetadata, DiskAttachmentStore};
 pub use auth::{BearerTokenAuth, MIN_API_TOKEN_BYTES};
 pub use config::{
-    ConfigError, ContextSourceConfig, ContextSourceKind, ModelServerConfig, RelayServerConfig,
-    ResolvedModelPool, ServerConfig,
+    ConfigError, ContextSourceConfig, ContextSourceKind, ModelServerConfig,
+    RelayPermissionModeConfig, RelayServerConfig, ResolvedModelPool, ServerConfig,
 };
 pub use context::{
     ContextCatalogEntry, ContextRegistry, ContextRegistryEntry, DEFAULT_DIRECTORY_MAX_FILE_BYTES,
@@ -26,9 +26,11 @@ pub use context::{
     StructuredContextProvider,
 };
 pub use http::{
-    ActionSummary, AppState, CheckpointSummary, ConfirmContextHttpRequest, ContextsCatalogResponse,
-    CreateTicketHttpRequest, EmergencyStopHttpRequest, EmergencyStopHttpResponse,
-    HumanConfirmHttpRequest, ModelCatalogEntry, ModelsCatalogResponse, SubmitAccessCodeHttpRequest,
-    SubmitReplyHttpRequest, SwitchModelHttpRequest, TicketDetailResponse, TicketEnvelope,
+    ActionSummary, AppState, ApproveActionHttpRequest, CheckpointSummary,
+    ConfirmContextHttpRequest, ContextsCatalogResponse, CreateTicketHttpRequest,
+    EmergencyStopHttpRequest, EmergencyStopHttpResponse, HumanConfirmHttpRequest,
+    ModelCatalogEntry, ModelsCatalogResponse, ReconcileActionHttpRequest, RejectActionHttpRequest,
+    ResumeTakeoverHttpRequest, SubmitAccessCodeHttpRequest, SubmitReplyHttpRequest,
+    SwitchModelHttpRequest, TakeoverHttpRequest, TicketDetailResponse, TicketEnvelope,
     build_router,
 };

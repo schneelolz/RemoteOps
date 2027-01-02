@@ -9,8 +9,8 @@ use std::{
 use remoteops_autopilot_core::{
     AutopilotEngine, DEFAULT_SHORT_WAIT_THRESHOLD_MS, EmergencyStopOutcome, EngineError,
     MAX_TICKET_LIST_LIMIT, RemoteSessionStatus, Revision, StepOutcome, StoreError, TicketCatalog,
-    TicketId, TicketListQuery, TicketStateGroup, TicketStatus, TicketStatusFilter, TicketStore,
-    WaitTimeoutOutcome,
+    TicketId, TicketListQuery, TicketRecord, TicketStateGroup, TicketStatus, TicketStatusFilter,
+    TicketStore, WaitTimeoutOutcome,
 };
 use tokio::{
     sync::{Semaphore, broadcast, watch},
@@ -18,6 +18,7 @@ use tokio::{
 };
 
 const EMERGENCY_STOP_CONFLICT_RETRIES: usize = 5;
+const TAKEOVER_CONFLICT_RETRIES: usize = 5;
 const STARTUP_RECOVERY_CONFLICT_RETRIES: usize = 3;
 
 /// 后台工单调度器配置。
@@ -269,6 +270,61 @@ impl WorkerHandle {
         self.shared
             .notify_ticket_changed(ticket_id, Some(outcome.ticket.revision));
         Ok(outcome)
+    }
+
+    /// 独立人工接管抢占路径：绝不排在耗时 `step()` 后面苦等，且严禁释放远端会话。
+    ///
+    /// 1. 立即通过独立取消通道中断该工单正在进行的后台步骤循环；
+    /// 2. 并发调用 `engine.request_human_takeover`（遇并发乐观锁冲突自动重载重试最多 5 次），
+    ///    确保原子落盘 `Waiting(HumanTakeover)` 并将中断的 `Executing` 写动作收敛为 `Unknown`；
+    /// 3. 严禁释放远端会话（区别于 [`Self::emergency_stop`]）；
+    /// 4. 立即向 SSE 订阅者广播最新状态更新。
+    ///
+    /// # Errors
+    ///
+    /// 当工单不存在、已结案或底层存储持续失败时返回 [`EngineError`]。
+    pub async fn takeover(
+        &self,
+        ticket_id: &TicketId,
+        reason: impl Into<String>,
+    ) -> Result<TicketRecord, EngineError> {
+        let reason_text = reason.into();
+        self.shared.signal_cancel_if_running(ticket_id);
+
+        for attempt in 0..TAKEOVER_CONFLICT_RETRIES {
+            match self
+                .shared
+                .engine
+                .request_human_takeover(ticket_id, reason_text.clone())
+                .await
+            {
+                Ok(ticket) => {
+                    self.shared
+                        .notify_ticket_changed(ticket_id, Some(ticket.revision));
+                    return Ok(ticket);
+                }
+                Err(EngineError::Store(StoreError::VersionConflict { .. }))
+                    if attempt + 1 < TAKEOVER_CONFLICT_RETRIES =>
+                {
+                    tracing::debug!(
+                        ticket_id = %ticket_id,
+                        attempt = attempt + 1,
+                        "人工接管提交遇到并发乐观锁冲突，立即重载重试以确保落盘 HumanTakeover"
+                    );
+                    self.shared.signal_cancel_if_running(ticket_id);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        let ticket = self
+            .shared
+            .engine
+            .request_human_takeover(ticket_id, reason_text)
+            .await?;
+        self.shared
+            .notify_ticket_changed(ticket_id, Some(ticket.revision));
+        Ok(ticket)
     }
 
     /// 发出全局优雅关闭信号，停止后续调度与后台巡检循环。

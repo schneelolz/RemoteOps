@@ -13,16 +13,17 @@ use async_trait::async_trait;
 use chrono::{DateTime, Duration as ChronoDuration, TimeZone, Utc};
 use remoteops_autopilot_core::{
     ActionExecutionContext, ActionFingerprint, ActionId, ActionKind, ActionRecord, ActionStatus,
-    AutopilotEngine, CircuitBreakerLimits, Clock, CloseOutcome, CommitStepRequest,
-    CommitStepResult, ControlConfirmation, CostEstimate, CreateTicketRequest, DeviceId, EventSeq,
-    IdempotencyKey, ModelCallOutcome, ModelCapabilities, ModelDataScope, ModelError,
-    ModelProfileId, ModelProvider, ModelRequest, ModelResponse, ModelUsage, PairResult,
-    PermissionLevel, PolicyRuleSet, ReleaseOutcome, RemoteAccessCode, RemoteActionRequest,
-    RemoteActionResult, RemoteCapabilities, RemoteChannelKind, RemoteError, RemoteExecutor,
-    RemoteInteractionState, RemoteSessionRecord, RemoteSessionStatus, SessionGeneration, SessionId,
-    StoreError, TOOL_FINISH_TICKET, TOOL_REMOTE_ACTION, TOOL_REQUEST_USER_INFO, TicketCatalog,
-    TicketEvent, TicketId, TicketListQuery, TicketRecord, TicketStatus, TicketStatusFilter,
-    TicketStore, ToolCallRequest,
+    ApprovalId, ApprovalRecord, ApprovalSource, AutopilotEngine, CircuitBreakerLimits, Clock,
+    CloseOutcome, CommitStepRequest, CommitStepResult, ControlConfirmation, CostEstimate,
+    CreateTicketRequest, DeviceId, EphemeralAccessCode, EventSeq, ExecutionGrant, IdempotencyKey,
+    ModelCallOutcome, ModelCapabilities, ModelDataScope, ModelError, ModelProfileId, ModelProvider,
+    ModelRequest, ModelResponse, ModelUsage, PairResult, PermissionLevel, PolicyRuleSet,
+    ReleaseOutcome, RemoteAccessCode, RemoteActionRequest, RemoteActionResult, RemoteCapabilities,
+    RemoteChannelKind, RemoteError, RemoteExecutor, RemoteInteractionState, RemoteSessionRecord,
+    RemoteSessionStatus, SessionGeneration, SessionId, StoreError, TOOL_FINISH_TICKET,
+    TOOL_REMOTE_ACTION, TOOL_REQUEST_USER_INFO, TicketCatalog, TicketEvent, TicketId,
+    TicketListQuery, TicketRecord, TicketStatus, TicketStatusFilter, TicketStore, ToolCallRequest,
+    WaitingReason, compute_action_fingerprint,
 };
 use remoteops_autopilot_sqlite::SqliteTicketStore;
 use remoteops_autopilot_worker::{
@@ -216,6 +217,15 @@ impl RemoteExecutor for MockRemote {
             summary: format!("执行 {}", request.tool_name),
             attachments: Vec::new(),
         })
+    }
+
+    async fn execute_authorized(
+        &self,
+        ctx: ActionExecutionContext,
+        request: RemoteActionRequest,
+        _grant: Option<ExecutionGrant>,
+    ) -> Result<RemoteActionResult, RemoteError> {
+        self.execute(ctx, request).await
     }
 
     async fn cancel(
@@ -788,4 +798,178 @@ async fn wait_timeout_sweep_keeps_alive_short_wait_and_releases_long_wait() {
         .expect("exists");
     assert_eq!(tc_after.remote_session.status, RemoteSessionStatus::None);
     let _ = TOOL_REMOTE_ACTION;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::too_many_lines)]
+async fn takeover_preempts_slow_write_step_without_releasing_session_and_marks_unknown() {
+    let dir = tempdir().expect("tempdir");
+    let sqlite =
+        Arc::new(SqliteTicketStore::open(dir.path().join("takeover.sqlite3")).expect("open"));
+    let adapter = Arc::new(BlockingTicketStoreAdapter::new(sqlite));
+    let clock = Arc::new(ManualClock::fixed());
+    let remote = Arc::new(MockRemote::new(Duration::from_secs(4)));
+    let write_args = json!({ "service_name": "Spooler", "action": "restart" });
+    let model = Arc::new(ScriptedModel::new(
+        "m-write",
+        Duration::ZERO,
+        vec![
+            tool_response(
+                "call-slow-write",
+                TOOL_REMOTE_ACTION,
+                json!({
+                    "kind": "write_background",
+                    "tool_name": "control_service",
+                    "arguments": write_args,
+                    "summary": "耗时 4 秒的慢写操作"
+                }),
+            ),
+            finish_response("不应在接管后覆盖 HumanTakeover"),
+        ],
+    ));
+
+    let engine = Arc::new(AutopilotEngine::new(
+        Arc::clone(&adapter) as Arc<dyn TicketStore>,
+        Arc::clone(&remote) as Arc<dyn RemoteExecutor>,
+        Arc::clone(&clock) as Arc<dyn Clock>,
+        None,
+    ));
+    engine.register_model(model as Arc<dyn ModelProvider>);
+
+    let worker = AutopilotWorker::new(
+        Arc::clone(&engine),
+        Arc::clone(&adapter) as Arc<dyn TicketStore>,
+        Arc::clone(&adapter) as Arc<dyn TicketCatalog>,
+        WorkerConfig::default(),
+    );
+    let handle = worker.handle();
+
+    let mut req = base_request("m-write");
+    req.global_rules = PolicyRuleSet {
+        max_permission: PermissionLevel::ExternalApproval,
+        forbid_write_actions: false,
+        forbid_gui_input: true,
+        ..PolicyRuleSet::default()
+    };
+    req.requested_permission = PermissionLevel::ExternalApproval;
+    req.access_code = Some(EphemeralAccessCode::new(
+        RemoteAccessCode::parse("123-456-789").expect("code"),
+        clock.now() + ChronoDuration::minutes(10),
+        3,
+    ));
+    let ticket = engine.create_ticket(req).await.expect("create");
+
+    // 第 1 步：配对并暂停在 Waiting(NeedApproval)。
+    let wait_step = engine.step(&ticket.ticket_id).await.expect("need approval");
+    assert!(matches!(
+        wait_step,
+        remoteops_autopilot_core::StepOutcome::Waiting {
+            reason: WaitingReason::NeedApproval,
+            ..
+        }
+    ));
+
+    let pending_action = adapter
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions")
+        .into_iter()
+        .next()
+        .expect("action");
+    let loaded_ticket = adapter
+        .load_ticket(&ticket.ticket_id)
+        .await
+        .expect("load")
+        .expect("exists");
+    let approval = ApprovalRecord {
+        approval_id: ApprovalId::generate(),
+        action_id: pending_action.action_id.clone(),
+        idempotency_key: pending_action.idempotency_key.clone(),
+        session_id: loaded_ticket
+            .remote_session
+            .session_id
+            .clone()
+            .expect("sid"),
+        session_generation: loaded_ticket.remote_session.generation,
+        action_fingerprint: compute_action_fingerprint(
+            ActionKind::WriteBackground,
+            "control_service",
+            &write_args,
+        ),
+        source: ApprovalSource::AuthenticatedHumanChannel {
+            channel_id: "worker_test".to_owned(),
+        },
+        approver_id: Some("ops-test".to_owned()),
+        external_ref: None,
+        issued_at: clock.now(),
+        expires_at: clock.now() + ChronoDuration::seconds(300),
+        consumed_at: None,
+    };
+    engine
+        .submit_approval(&ticket.ticket_id, approval)
+        .await
+        .expect("approve");
+
+    // 唤醒 worker 开始执行 4 秒慢写动作。
+    handle.wake_ticket(ticket.ticket_id.clone());
+
+    let wait_exec = Instant::now();
+    while remote.execute_calls.load(Ordering::SeqCst) == 0 {
+        assert!(
+            wait_exec.elapsed() < Duration::from_secs(3),
+            "慢写动作应在后台开始执行"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // 慢写执行中途立即调用 worker.takeover：必须远短于 4 秒立即生效、不释放会话、标 Unknown。
+    let started = Instant::now();
+    let taken = handle
+        .takeover(&ticket.ticket_id, "人工立即抢占接管")
+        .await
+        .expect("takeover");
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "takeover 必须立即抢占，绝不能苦等 4 秒慢写步骤，实际耗时 {elapsed:?}"
+    );
+    assert_eq!(
+        taken.status,
+        TicketStatus::Waiting(WaitingReason::HumanTakeover)
+    );
+    assert_eq!(
+        taken.remote_session.status,
+        RemoteSessionStatus::Active,
+        "takeover 绝不得释放远端会话"
+    );
+    assert_eq!(
+        remote.release_calls.load(Ordering::SeqCst),
+        0,
+        "takeover 绝不得调用 remote.release"
+    );
+
+    let actions_after = adapter
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions");
+    assert_eq!(actions_after[0].status, ActionStatus::Unknown);
+
+    // 等待片刻确认晚返回的慢步骤绝不得覆盖 Waiting(HumanTakeover) 或 Unknown。
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let persisted = adapter
+        .load_ticket(&ticket.ticket_id)
+        .await
+        .expect("load")
+        .expect("exists");
+    assert_eq!(
+        persisted.status,
+        TicketStatus::Waiting(WaitingReason::HumanTakeover)
+    );
+    assert_eq!(persisted.remote_session.status, RemoteSessionStatus::Active);
+    let persisted_actions = adapter
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions");
+    assert_eq!(persisted_actions[0].status, ActionStatus::Unknown);
 }

@@ -435,6 +435,7 @@ impl M3aHarness {
             server_global_rules: opts.server_global_rules,
             default_circuit_breaker_limits: opts.limits,
             relay_configured,
+            allow_controlled_writes: false,
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
@@ -1791,6 +1792,7 @@ async fn m3a_e2e_06_zero_leak_audit_across_debug_http_sse_and_sqlite() {
         attachments_dir: kb_temp.path().join("att"),
         listen_addr: "127.0.0.1:8787".to_owned(),
         allow_non_loopback: false,
+        allow_controlled_writes: false,
         api_token: TEST_API_TOKEN.to_owned(),
         model: None,
         models: vec![ModelServerConfig {
