@@ -6,10 +6,10 @@ use remoteops_autopilot_core::{
     ActionExecutionContext, ActionRecord, ApprovalId, ApprovalRecord, Checkpoint, Clock,
     CommitStepRequest, CommitStepResult, ContextBootstrap, ContextError, ContextProvider,
     ContextScope, ContextSourceDescriptor, ContextSourceId, ControlConfirmation, CostEstimate,
-    DeviceId, EventSeq, IdempotencyKey, ModelCallOutcome, ModelCapabilities, ModelDataScope,
-    ModelError, ModelProfileId, ModelProvider, ModelRequest, ModelResponse, ModelUsage,
-    NotificationError, NotificationEvent, Notifier, PairResult, ReadChunk, ReasoningEffort,
-    RemoteAccessCode, RemoteActionRequest, RemoteActionResult, RemoteCapabilities,
+    DeviceId, EventSeq, ExecutionGrant, IdempotencyKey, ModelCallOutcome, ModelCapabilities,
+    ModelDataScope, ModelError, ModelProfileId, ModelProvider, ModelRequest, ModelResponse,
+    ModelUsage, NotificationError, NotificationEvent, Notifier, PairResult, ReadChunk,
+    ReasoningEffort, RemoteAccessCode, RemoteActionRequest, RemoteActionResult, RemoteCapabilities,
     RemoteChannelKind, RemoteError, RemoteExecutor, RemoteInteractionState, RemoteSessionRecord,
     SearchHit, SearchPage, SessionGeneration, SessionId, StoreError, TicketEvent, TicketId,
     TicketRecord, TicketStore, ToolCallRequest,
@@ -529,6 +529,7 @@ impl ModelProvider for MockModelProvider {
 struct RemoteInner {
     pair_calls: usize,
     execute_calls: Vec<(ActionExecutionContext, RemoteActionRequest)>,
+    execute_grants: Vec<Option<ExecutionGrant>>,
     release_calls: usize,
     emergency_stop_calls: usize,
     pair_results: VecDeque<Result<PairResult, RemoteError>>,
@@ -556,6 +557,7 @@ impl MockRemoteExecutor {
             inner: Mutex::new(RemoteInner {
                 pair_calls: 0,
                 execute_calls: Vec::new(),
+                execute_grants: Vec::new(),
                 release_calls: 0,
                 emergency_stop_calls: 0,
                 pair_results: VecDeque::new(),
@@ -631,6 +633,15 @@ impl MockRemoteExecutor {
     #[must_use]
     pub fn execute_call_count(&self) -> usize {
         self.inner.lock().expect("lock remote").execute_calls.len()
+    }
+
+    #[must_use]
+    pub fn executed_grants(&self) -> Vec<Option<ExecutionGrant>> {
+        self.inner
+            .lock()
+            .expect("lock remote")
+            .execute_grants
+            .clone()
     }
 
     #[must_use]
@@ -749,6 +760,20 @@ impl RemoteExecutor for MockRemoteExecutor {
             summary: format!("已执行 {}", request.tool_name),
             attachments: Vec::new(),
         })
+    }
+
+    async fn execute_authorized(
+        &self,
+        ctx: ActionExecutionContext,
+        request: RemoteActionRequest,
+        grant: Option<ExecutionGrant>,
+    ) -> Result<RemoteActionResult, RemoteError> {
+        self.inner
+            .lock()
+            .expect("lock remote")
+            .execute_grants
+            .push(grant);
+        self.execute(ctx, request).await
     }
 
     async fn cancel(

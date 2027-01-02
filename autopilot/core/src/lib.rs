@@ -24,7 +24,7 @@ pub use action::{
 };
 pub use approval::{
     ApprovalRecord, ApprovalSource, ApprovalValidationContext, ApprovalValidationError,
-    validate_approval,
+    ExecutionGrant, ExecutionGrantBasis, validate_approval,
 };
 pub use checkpoint::{
     BudgetSpent, CHECKPOINT_SCHEMA_VERSION, Checkpoint, ContextRef, PendingActionSnapshot,

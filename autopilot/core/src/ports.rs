@@ -7,7 +7,7 @@
 //! 5. [`Notifier`]：完全可选、best-effort 的外部事件通知通道。
 
 use crate::action::{ActionKind, ActionRecord};
-use crate::approval::ApprovalRecord;
+use crate::approval::{ApprovalRecord, ExecutionGrant};
 use crate::checkpoint::Checkpoint;
 use crate::credentials::RemoteAccessCode;
 use crate::ids::{
@@ -584,6 +584,25 @@ pub trait RemoteExecutor: Send + Sync {
         ctx: ActionExecutionContext,
         request: RemoteActionRequest,
     ) -> Result<RemoteActionResult, RemoteError>;
+
+    /// 在强绑定上下文与可选一次性执行授权凭证下执行单个远端动作。
+    ///
+    /// 默认实现向后兼容旧只读执行器且严格 fail-closed：
+    /// 仅放行 [`ActionKind::ReadOnly`]，其余写操作/GUI 输入一律返回 [`RemoteError::PermissionDenied`]。
+    async fn execute_authorized(
+        &self,
+        ctx: ActionExecutionContext,
+        request: RemoteActionRequest,
+        _grant: Option<ExecutionGrant>,
+    ) -> Result<RemoteActionResult, RemoteError> {
+        if request.kind == ActionKind::ReadOnly {
+            self.execute(ctx, request).await
+        } else {
+            Err(RemoteError::PermissionDenied(
+                "当前远端执行器不支持受控写或授权执行".to_owned(),
+            ))
+        }
+    }
 
     /// 取消正在执行中的指定动作，显式返回 `Confirmed` 或 `Uncertain`。
     async fn cancel(

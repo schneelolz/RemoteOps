@@ -14,17 +14,21 @@ use chrono::{Duration, Utc};
 use common::{LoopbackTestRelay, MockAgentEntry};
 use remoteops_ai::{AiClient, AiClientConfig, AiProtocol, ImageDetail, ImageInput};
 use remoteops_autopilot_core::{
-    ActionStatus, AttachmentRef, AutopilotEngine, CircuitBreakerLimits, CloseOutcome,
-    CreateTicketRequest, EphemeralAccessCode, ModelCapabilities, ModelDataScope, ModelProfileId,
-    ModelProvider, PermissionLevel, PolicyRuleSet, ReasoningEffort, ReleaseOutcome,
-    RemoteAccessCode, RemoteExecutor, RemoteSessionStatus, StepOutcome, SystemClock, TicketStatus,
-    TicketStore,
+    ActionKind, ActionStatus, ApprovalId as CoreApprovalId, ApprovalRecord, ApprovalSource,
+    AttachmentRef, AutopilotEngine, CircuitBreakerLimits, CloseOutcome, CreateTicketRequest,
+    EphemeralAccessCode, ModelCapabilities, ModelDataScope, ModelProfileId, ModelProvider,
+    PermissionLevel, PolicyRuleSet, ReasoningEffort, ReleaseOutcome, RemoteAccessCode,
+    RemoteExecutor, RemoteSessionStatus, StepOutcome, SystemClock, TOOL_FINISH_TICKET,
+    TOOL_RECONCILE_UNKNOWN_ACTION, TOOL_REMOTE_ACTION, TicketStatus, TicketStore, WaitingReason,
+    compute_action_fingerprint,
 };
 use remoteops_autopilot_remoteops::{
-    InMemoryAttachmentLoader, ModelPricing, RemoteOpsExecutor, RemoteOpsModelProvider,
-    RemoteOpsModelProviderConfig,
+    InMemoryAttachmentLoader, ModelPricing, RemoteOpsExecutor, RemoteOpsExecutorConfig,
+    RemoteOpsModelProvider, RemoteOpsModelProviderConfig,
 };
 use remoteops_autopilot_sqlite::SqliteTicketStore;
+use remoteops_domain::ApprovalId as RemoteApprovalId;
+use remoteops_protocol::ControllerControlMode;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
@@ -341,6 +345,338 @@ async fn verify_persisted_e2e_sqlite(
         assert!(
             !haystack.contains(raw_access_code) && !haystack.contains("K7M2P9X4Q"),
             "磁盘持久化记录绝不得包含远端控制码明文"
+        );
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn e2e_controlled_write_timeout_unknown_blocks_new_writes_until_readonly_reconcile_and_zero_leak()
+ {
+    let relay = LoopbackTestRelay::start(55).await;
+    relay
+        .state
+        .set_control_mode(ControllerControlMode::ExternalApproval);
+    let agent = MockAgentEntry::online("store-write-timeout-01");
+    let raw_access_code = "H4J-6K8-M2N";
+    relay.state.register_code(raw_access_code, agent.clone());
+
+    let relay_client = relay.connect_client_controlled().await;
+    let executor = Arc::new(RemoteOpsExecutor::with_config(
+        relay_client,
+        RemoteOpsExecutorConfig {
+            allow_controlled_writes: true,
+            ..RemoteOpsExecutorConfig::default()
+        },
+    ));
+
+    let temp_dir = tempfile::tempdir().expect("创建临时 SQLite 目录");
+    let db_path = temp_dir.path().join("autopilot_write_timeout_e2e.sqlite3");
+    let store = Arc::new(SqliteTicketStore::open(&db_path).expect("打开磁盘 SQLite"));
+
+    let captured_unknown_action_id = Arc::new(Mutex::new(Option::<String>::None));
+    let captured_reconcile_action_id = Arc::new(Mutex::new(Option::<String>::None));
+    let turn_counter = Arc::new(AtomicUsize::new(0));
+    let unknown_id_for_mock = Arc::clone(&captured_unknown_action_id);
+    let reconcile_id_for_mock = Arc::clone(&captured_reconcile_action_id);
+    let turns_for_mock = Arc::clone(&turn_counter);
+
+    let router = Router::new().route(
+        "/v1/responses",
+        post(move |Json(_body): Json<Value>| {
+            let turns = Arc::clone(&turns_for_mock);
+            let unknown_id_slot = Arc::clone(&unknown_id_for_mock);
+            let reconcile_id_slot = Arc::clone(&reconcile_id_for_mock);
+            async move {
+                let round = turns.fetch_add(1, Ordering::SeqCst) + 1;
+                let call = match round {
+                    // 第 1 轮：发起受控写操作 control_service（注入超时 -> Unknown）。
+                    1 => json!({
+                        "type": "function_call",
+                        "call_id": "w-call-1",
+                        "name": TOOL_REMOTE_ACTION,
+                        "arguments": serde_json::to_string(&json!({
+                            "kind": "write_background",
+                            "tool_name": "control_service",
+                            "arguments": { "service_name": "Spooler", "action": "restart" },
+                            "summary": "受控重启打印服务",
+                            "timeout_ms": 80
+                        })).unwrap()
+                    }),
+                    // 第 2 轮：在未核对 Unknown 写动作前尝试发起新写操作 -> 必须被引擎拦截。
+                    2 => json!({
+                        "type": "function_call",
+                        "call_id": "w-call-2",
+                        "name": TOOL_REMOTE_ACTION,
+                        "arguments": serde_json::to_string(&json!({
+                            "kind": "write_background",
+                            "tool_name": "terminate_process",
+                            "arguments": { "process_id": 4242 },
+                            "summary": "未核对前尝试新写操作"
+                        })).unwrap()
+                    }),
+                    // 第 3 轮：执行只读核对工具 list_services 确认服务真实状态。
+                    3 => json!({
+                        "type": "function_call",
+                        "call_id": "w-call-3",
+                        "name": TOOL_REMOTE_ACTION,
+                        "arguments": serde_json::to_string(&json!({
+                            "kind": "read_only",
+                            "tool_name": "list_services",
+                            "arguments": {},
+                            "summary": "只读核对服务运行状态"
+                        })).unwrap()
+                    }),
+                    // 第 4 轮：使用 list_services 只读核对动作将 Unknown 写动作收敛为 Succeeded。
+                    4 => {
+                        let target_unknown_id = unknown_id_slot
+                            .lock()
+                            .expect("锁不应中毒")
+                            .clone()
+                            .expect("应已记录 Unknown 写动作 ID");
+                        let reconciled_by_id = reconcile_id_slot
+                            .lock()
+                            .expect("锁不应中毒")
+                            .clone()
+                            .expect("应已记录只读核对动作 ID");
+                        json!({
+                            "type": "function_call",
+                            "call_id": "w-call-4",
+                            "name": TOOL_RECONCILE_UNKNOWN_ACTION,
+                            "arguments": serde_json::to_string(&json!({
+                                "unknown_action_id": target_unknown_id,
+                                "reconciled_by_action_id": reconciled_by_id,
+                                "final_status": "succeeded",
+                                "summary": "通过 list_services 核对确认服务已恢复运行"
+                            })).unwrap()
+                        })
+                    }
+                    // 第 5 轮：结案并自动释放远端会话。
+                    _ => json!({
+                        "type": "function_call",
+                        "call_id": "w-call-5",
+                        "name": TOOL_FINISH_TICKET,
+                        "arguments": serde_json::to_string(&json!({
+                            "outcome": "resolved",
+                            "summary": "写操作超时核对后已确认服务恢复运行"
+                        })).unwrap()
+                    }),
+                };
+                Json(json!({
+                    "status": "completed",
+                    "output": [call],
+                    "usage": {
+                        "input_tokens": 500,
+                        "output_tokens": 60,
+                        "input_tokens_details": { "cached_tokens": 0 }
+                    }
+                }))
+            }
+        }),
+    );
+
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("绑定本地端口");
+    let addr = listener.local_addr().expect("读取本地地址");
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+
+    let model_profile_id = ModelProfileId::new("e2e-write-model").expect("profile id");
+    let ai_client = Arc::new(
+        AiClient::new(AiClientConfig {
+            base_url: format!("http://{addr}/v1"),
+            model: "gpt-4.1-write-e2e".to_owned(),
+            bearer_token: "e2e-write-test-token".to_owned(),
+            protocol: AiProtocol::Responses,
+        })
+        .expect("AiClient"),
+    );
+    let model_provider = Arc::new(RemoteOpsModelProvider::without_attachments(
+        ai_client,
+        RemoteOpsModelProviderConfig::new(
+            model_profile_id.clone(),
+            ModelCapabilities {
+                supports_vision: false,
+                reasoning_efforts: vec![ReasoningEffort::Low],
+                context_window_tokens: 64_000,
+                data_scope: ModelDataScope::PrivateCloud,
+            },
+            ModelPricing {
+                input_micros_per_million: 1_000_000,
+                cached_input_micros_per_million: 250_000,
+                cache_creation_input_micros_per_million: None,
+                output_micros_per_million: 4_000_000,
+            },
+        ),
+    ));
+
+    let engine = AutopilotEngine::new(
+        Arc::clone(&store) as Arc<dyn TicketStore>,
+        Arc::clone(&executor) as Arc<dyn RemoteExecutor>,
+        Arc::new(SystemClock),
+        None,
+    );
+    engine.register_model(model_provider as Arc<dyn ModelProvider>);
+
+    let ticket = engine
+        .create_ticket(CreateTicketRequest {
+            ticket_id: None,
+            initial_prompt: "门店打印服务异常，需要经外部审批重启 Spooler 并在超时后执行只读核对"
+                .to_owned(),
+            attachments: Vec::new(),
+            model_profile_id,
+            reasoning_effort: Some(ReasoningEffort::Low),
+            global_rules: PolicyRuleSet {
+                max_permission: PermissionLevel::ExternalApproval,
+                ..PolicyRuleSet::default()
+            },
+            project_rules: Vec::new(),
+            selected_context_sources: Vec::new(),
+            candidate_context_sources: Vec::new(),
+            candidate_identification_mode: false,
+            requested_permission: PermissionLevel::ExternalApproval,
+            circuit_breaker_limits: CircuitBreakerLimits::new(10, 60_000, 10_000_000),
+            access_code: Some(EphemeralAccessCode::new(
+                RemoteAccessCode::parse(raw_access_code).expect("code"),
+                Utc::now() + Duration::minutes(10),
+                3,
+            )),
+        })
+        .await
+        .expect("创建工单");
+
+    // 第 1 步：配对并在写操作前暂停等待审批。
+    let wait_appr = engine.step(&ticket.ticket_id).await.expect("等待审批");
+    assert!(matches!(
+        wait_appr,
+        StepOutcome::Waiting {
+            reason: WaitingReason::NeedApproval,
+            ..
+        }
+    ));
+
+    let pending_write = store
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions")[0]
+        .clone();
+    let real_relay_approval_id = RemoteApprovalId::new();
+    let real_relay_approval_str = real_relay_approval_id.to_string();
+    let write_fp = compute_action_fingerprint(
+        ActionKind::WriteBackground,
+        "control_service",
+        &json!({ "service_name": "Spooler", "action": "restart" }),
+    );
+    let approval = ApprovalRecord {
+        approval_id: CoreApprovalId::new("appr-e2e-timeout-01").expect("appr id"),
+        action_id: pending_write.action_id.clone(),
+        idempotency_key: pending_write.idempotency_key.clone(),
+        session_id: pending_write.session_id.clone().expect("sess"),
+        session_generation: pending_write.session_generation.expect("gen"),
+        action_fingerprint: write_fp,
+        source: ApprovalSource::DesktopHuman,
+        approver_id: Some("desktop-operator-01".to_owned()),
+        external_ref: Some(real_relay_approval_str.clone()),
+        issued_at: Utc::now() - Duration::seconds(2),
+        expires_at: Utc::now() + Duration::minutes(5),
+        consumed_at: None,
+    };
+    engine
+        .submit_approval(&ticket.ticket_id, approval)
+        .await
+        .expect("提交外部审批");
+
+    // 第 2 步：注入远端卡死超时 -> 返回 TimeoutOutcomeUnknown -> 磁盘写入 ActionStatus::Unknown。
+    relay
+        .state
+        .stall_remote_request
+        .store(true, Ordering::SeqCst);
+    let timeout_step = engine.step(&ticket.ticket_id).await.expect("超时步推进");
+    assert!(matches!(timeout_step, StepOutcome::Progressed { .. }));
+    relay
+        .state
+        .stall_remote_request
+        .store(false, Ordering::SeqCst);
+
+    let after_timeout = store
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions");
+    assert_eq!(after_timeout[0].status, ActionStatus::Unknown);
+    *captured_unknown_action_id.lock().expect("锁不应中毒") =
+        Some(after_timeout[0].action_id.to_string());
+
+    // 第 3 步：模型尝试直接发新写操作 terminate_process -> 引擎拦截，绝不发往 Relay。
+    let execute_count_before_blocked = relay.state.execute_count.load(Ordering::SeqCst);
+    let blocked_step = engine.step(&ticket.ticket_id).await.expect("拦截新写操作");
+    assert!(matches!(blocked_step, StepOutcome::Progressed { .. }));
+    assert_eq!(
+        relay.state.execute_count.load(Ordering::SeqCst),
+        execute_count_before_blocked,
+        "存在未核对 Unknown 写动作时绝不允许发往 Relay 执行新写操作"
+    );
+
+    // 第 4 步：执行只读核对 list_services -> 成功。
+    let reconcile_read = engine.step(&ticket.ticket_id).await.expect("执行只读核对");
+    assert!(matches!(reconcile_read, StepOutcome::Progressed { .. }));
+    let after_read = store
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions");
+    let list_services_act = after_read
+        .iter()
+        .find(|a| a.tool_name == "list_services")
+        .expect("应已落盘 list_services 只读核对动作");
+    *captured_reconcile_action_id.lock().expect("锁不应中毒") =
+        Some(list_services_act.action_id.to_string());
+
+    // 第 5 步：收敛 Unknown 写动作 -> Succeeded。
+    let reconcile_converge = engine.step(&ticket.ticket_id).await.expect("收敛 Unknown");
+    assert!(matches!(reconcile_converge, StepOutcome::Progressed { .. }));
+
+    // 第 6 步：结案并释放远端会话。
+    let final_step = engine.step(&ticket.ticket_id).await.expect("结案");
+    assert!(matches!(
+        final_step,
+        StepOutcome::Closed {
+            outcome: CloseOutcome::Resolved,
+            ..
+        }
+    ));
+
+    // 重开磁盘 SQLite 核验最终状态与零泄露。
+    let reopened = SqliteTicketStore::open(&db_path).expect("重开 SQLite");
+    let final_actions = reopened
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("final actions");
+    assert_eq!(final_actions.len(), 2);
+    assert_eq!(final_actions[0].status, ActionStatus::Succeeded);
+    assert!(final_actions[0].reconciled_by_action_id.is_some());
+    assert_eq!(final_actions[1].tool_name, "list_services");
+    assert_eq!(final_actions[1].status, ActionStatus::Succeeded);
+
+    let events = reopened
+        .list_events(&ticket.ticket_id, None, 200)
+        .await
+        .expect("events");
+    let cp = reopened
+        .load_checkpoint(&ticket.ticket_id)
+        .await
+        .expect("cp")
+        .expect("cp exists");
+    let events_json = serde_json::to_string(&events).expect("events json");
+    let cp_json = serde_json::to_string(&cp).expect("cp json");
+    for haystack in [&events_json, &cp_json] {
+        assert!(
+            !haystack.contains(&real_relay_approval_str),
+            "事件流与 Checkpoint 绝不得泄露原始外部审批引用"
+        );
+        assert!(
+            !haystack.contains(raw_access_code) && !haystack.contains("H4J6K8M2N"),
+            "事件流与 Checkpoint 绝不得泄露控制码明文"
         );
     }
 }

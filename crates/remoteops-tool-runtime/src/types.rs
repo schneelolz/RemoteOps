@@ -4,7 +4,8 @@ use std::path::PathBuf;
 
 use remoteops_application::{ApplicationError, OperationResult};
 use remoteops_domain::{
-    Capability, ConnectionDescriptor, ConnectionState, SessionId, ShellKind, TargetContext,
+    Capability, ConnectionDescriptor, ConnectionState, ServiceAction, SessionId, ShellKind,
+    TargetContext,
 };
 use remoteops_protocol::{ControlSource, ControllerControlMode, SessionControlState};
 use serde::{Deserialize, Serialize};
@@ -108,6 +109,88 @@ pub struct TestPortInput {
     pub host: String,
     /// TCP 端口。
     pub port: u16,
+}
+
+// 远端只读文件路径查询输入（用于 get_file_metadata，保持与 MCP Schema 完全一致）。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub struct RemotePathInput {
+    pub session_id: String,
+    /// Agent 自己的 `transfer-root` 内的相对文件路径；不能传绝对路径或 `..`。
+    pub remote_path: String,
+}
+
+// 系统服务控制动作白名单（保持与 MCP Schema 中 `ServiceActionInput` 完全一致）。
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(feature = "json-schema", derive(schemars::JsonSchema))]
+pub enum ServiceActionInput {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl From<ServiceActionInput> for ServiceAction {
+    fn from(value: ServiceActionInput) -> Self {
+        match value {
+            ServiceActionInput::Start => Self::Start,
+            ServiceActionInput::Stop => Self::Stop,
+            ServiceActionInput::Restart => Self::Restart,
+        }
+    }
+}
+
+// 共享无头运行时的一次性受控命令输入（不含授权字段，且显式拦截持久 shell_id）。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct RunControlledCommandInput {
+    /// `list_connections` 返回的不可变 `session_id`。
+    pub session_id: String,
+    /// 持久 Shell 标识；共享无头运行时一律拒绝携带该字段。
+    #[serde(default)]
+    pub shell_id: Option<String>,
+    /// 本次一次性命令使用的 Shell 类型。
+    #[serde(default)]
+    pub shell: Option<ShellOption>,
+    /// 经审批或授权后待执行的非只读命令。
+    pub command: String,
+    /// 单次命令执行超时（秒），默认 120 秒，合法范围 `1..=600`。
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+// 共享无头运行时的系统服务控制输入（不含授权字段）。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ControlServiceInput {
+    /// `list_connections` 返回的不可变 `session_id`。
+    pub session_id: String,
+    /// 目标系统服务名称（不得为空）。
+    pub service_name: String,
+    /// 白名单服务控制动作（`start` / `stop` / `restart`）。
+    pub action: ServiceActionInput,
+}
+
+// 共享无头运行时的进程终止输入（不含授权字段）。
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+pub struct TerminateProcessInput {
+    /// `list_connections` 返回的不可变 `session_id`。
+    pub session_id: String,
+    /// 目标进程 PID（不得为 0）。
+    pub process_id: u32,
+}
+
+/// 校验单次命令执行超时（秒），允许缺省或 `1..=600` 秒。
+///
+/// # Errors
+///
+/// 当超时值不在 `1..=600` 范围内时返回中文错误描述。
+pub fn validate_command_timeout_secs(timeout_secs: Option<u64>) -> Result<Option<u64>, String> {
+    match timeout_secs {
+        None => Ok(None),
+        Some(seconds @ 1..=600) => Ok(Some(seconds)),
+        Some(seconds) => Err(format!(
+            "timeout_secs 无效（收到 {seconds}）：单次命令超时必须在 1..=600 秒之间"
+        )),
+    }
 }
 
 // 控制模式快照输出。

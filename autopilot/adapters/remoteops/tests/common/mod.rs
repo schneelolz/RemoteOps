@@ -16,14 +16,15 @@ use chrono::Utc;
 use rcgen::{CertificateParams, DnType, KeyPair, SanType};
 use remoteops_application::{ControllerKind, RelayClient, RelayClientConfig};
 use remoteops_domain::{
-    AccessCode, AgentInstanceId, Capability, CapabilitySet, ConnectionDescriptor, ConnectionState,
-    ControllerInstanceId, ControllerOwnerId, EnvironmentProfile, PermissionMode, RemoteOperation,
-    SessionId, SessionRole,
+    AccessCode, AgentInstanceId, ApprovalId, Capability, CapabilitySet, ConnectionDescriptor,
+    ConnectionState, ControllerInstanceId, ControllerOwnerId, EnvironmentProfile, EventSource,
+    PermissionMode, RemoteOperation, SessionId, SessionRole,
 };
 use remoteops_protocol::{
-    BRIDGE_PROTOCOL_VERSION, ClientHello, ControlSource, ControlStateResult, ControllerControlMode,
-    PROTOCOL_VERSION, PairResult, PairingErrorCode, ReleaseSessionResult, RemoteResponse,
-    SessionControlState, TlsServerConfig, WireMessage, accept_tls, read_frame, write_frame,
+    BRIDGE_PROTOCOL_VERSION, ClientHello, ControlProof, ControlSource, ControlStateResult,
+    ControllerControlMode, PROTOCOL_VERSION, PairResult, PairingErrorCode, ReleaseSessionResult,
+    RemoteResponse, SessionControlState, TlsServerConfig, WireMessage, accept_tls, read_frame,
+    write_frame,
 };
 use rustls::{
     ServerConfig,
@@ -87,14 +88,29 @@ impl MockAgentEntry {
     }
 }
 
+/// 环回测试 Relay 捕获的真实远端请求快照（用于断言 wire 层 `ControlProof` 与 `approval_id`）。
+#[derive(Clone, Debug)]
+pub struct CapturedRemoteRequest {
+    pub session_id: SessionId,
+    pub source: EventSource,
+    pub operation: RemoteOperation,
+    pub approval_id: Option<ApprovalId>,
+    pub control_proof: Option<ControlProof>,
+}
+
 /// 环回协议测试 Relay 共享可控状态（支持故障注入与主动推送）。
 pub struct MockRelayState {
     pub agents_by_code: Mutex<HashMap<AccessCode, MockAgentEntry>>,
     pub pair_error_override: Mutex<Option<(PairingErrorCode, String)>>,
     pub controller_generation: AtomicU64,
+    pub control_revision: AtomicU64,
+    pub control_mode: Mutex<ControllerControlMode>,
+    pub control_source: Mutex<Option<ControlSource>>,
+    pub initialization_pending: AtomicBool,
     pub control_state_fail: AtomicBool,
     pub stall_remote_request: AtomicBool,
     pub return_result_unknown: AtomicBool,
+    pub remote_error_override: Mutex<Option<(String, String)>>,
     pub stall_emergency_stop: AtomicBool,
     pub fail_emergency_stop: AtomicBool,
     pub stall_release: AtomicBool,
@@ -104,6 +120,7 @@ pub struct MockRelayState {
     pub emergency_stop_count: AtomicUsize,
     pub release_count: AtomicUsize,
     pub last_executed_operations: Mutex<Vec<RemoteOperation>>,
+    pub captured_requests: Mutex<Vec<CapturedRemoteRequest>>,
     push_sender: Mutex<Option<mpsc::UnboundedSender<WireMessage>>>,
 }
 
@@ -113,9 +130,14 @@ impl MockRelayState {
             agents_by_code: Mutex::new(HashMap::new()),
             pair_error_override: Mutex::new(None),
             controller_generation: AtomicU64::new(initial_generation),
+            control_revision: AtomicU64::new(1),
+            control_mode: Mutex::new(ControllerControlMode::StepByStep),
+            control_source: Mutex::new(Some(ControlSource::Local)),
+            initialization_pending: AtomicBool::new(false),
             control_state_fail: AtomicBool::new(false),
             stall_remote_request: AtomicBool::new(false),
             return_result_unknown: AtomicBool::new(false),
+            remote_error_override: Mutex::new(None),
             stall_emergency_stop: AtomicBool::new(false),
             fail_emergency_stop: AtomicBool::new(false),
             stall_release: AtomicBool::new(false),
@@ -125,8 +147,21 @@ impl MockRelayState {
             emergency_stop_count: AtomicUsize::new(0),
             release_count: AtomicUsize::new(0),
             last_executed_operations: Mutex::new(Vec::new()),
+            captured_requests: Mutex::new(Vec::new()),
             push_sender: Mutex::new(None),
         }
+    }
+
+    pub fn set_control_mode(&self, mode: ControllerControlMode) {
+        *self.control_mode.lock().expect("锁不应中毒") = mode;
+    }
+
+    pub fn set_remote_error(&self, error: Option<(String, String)>) {
+        *self.remote_error_override.lock().expect("锁不应中毒") = error;
+    }
+
+    pub fn take_captured_requests(&self) -> Vec<CapturedRemoteRequest> {
+        std::mem::take(&mut *self.captured_requests.lock().expect("锁不应中毒"))
     }
 
     pub fn register_code(&self, raw_code: &str, entry: MockAgentEntry) {
@@ -199,6 +234,19 @@ impl LoopbackTestRelay {
     }
 
     pub async fn connect_client(&self) -> Arc<RelayClient> {
+        self.connect_client_with_mode(PermissionMode::ReadOnly)
+            .await
+    }
+
+    pub async fn connect_client_controlled(&self) -> Arc<RelayClient> {
+        self.connect_client_with_mode(PermissionMode::ControllerApproved)
+            .await
+    }
+
+    pub async fn connect_client_with_mode(
+        &self,
+        permission_mode: PermissionMode,
+    ) -> Arc<RelayClient> {
         let config = RelayClientConfig {
             relay_address: self.addr.to_string(),
             server_name: "127.0.0.1".to_owned(),
@@ -207,7 +255,7 @@ impl LoopbackTestRelay {
             audit_log: None,
             controller_kind: ControllerKind::Ai,
             owner_id: ControllerOwnerId::new(),
-            permission_mode: PermissionMode::ReadOnly,
+            permission_mode,
             authentication_token: "test-autopilot-controller-auth-token-0123456789".to_owned(),
             reconnect_delay: Duration::from_millis(50),
         };
@@ -341,17 +389,21 @@ fn handle_control_state_request(
         };
     }
     let generation = state.controller_generation.load(Ordering::SeqCst);
+    let revision = state.control_revision.load(Ordering::SeqCst);
+    let mode = *state.control_mode.lock().expect("锁不应中毒");
+    let source = *state.control_source.lock().expect("锁不应中毒");
+    let initialization_pending = state.initialization_pending.load(Ordering::SeqCst);
     ControlStateResult {
         request_id: req.request_id,
         state: Some(SessionControlState {
-            initialization_pending: false,
+            initialization_pending,
             session_id: req.session_id,
             agent_generation: 1,
             controller_id,
             controller_generation: generation,
-            revision: 1,
-            mode: ControllerControlMode::ReadOnly,
-            source: Some(ControlSource::Local),
+            revision,
+            mode,
+            source,
             expires_at: None,
         }),
         error: None,
@@ -398,9 +450,37 @@ fn handle_remote_request(
         .lock()
         .expect("锁不应中毒")
         .push(req.operation.clone());
+    state
+        .captured_requests
+        .lock()
+        .expect("锁不应中毒")
+        .push(CapturedRemoteRequest {
+            session_id: req.session_id,
+            source: req.source,
+            operation: req.operation.clone(),
+            approval_id: req.approval_id,
+            control_proof: req.control_proof.clone(),
+        });
 
     if state.stall_remote_request.load(Ordering::SeqCst) {
         return None;
+    }
+    if let Some((code, message)) = state
+        .remote_error_override
+        .lock()
+        .expect("锁不应中毒")
+        .clone()
+    {
+        return Some(RemoteResponse {
+            request_id: req.request_id,
+            session_id: req.session_id,
+            exit_code: Some(1),
+            summary: message,
+            error_code: Some(code),
+            payload_base64: None,
+            sha256: None,
+            details: None,
+        });
     }
     if state.return_result_unknown.load(Ordering::SeqCst) {
         return Some(RemoteResponse {
@@ -415,7 +495,7 @@ fn handle_remote_request(
         });
     }
 
-    Some(build_readonly_response(req))
+    Some(build_remote_response(req))
 }
 
 fn handle_pair_request(state: &MockRelayState, req: remoteops_protocol::PairRequest) -> PairResult {
@@ -476,7 +556,8 @@ fn handle_pair_request(state: &MockRelayState, req: remoteops_protocol::PairRequ
     }
 }
 
-fn build_readonly_response(req: &remoteops_protocol::RemoteRequest) -> RemoteResponse {
+#[allow(clippy::too_many_lines)]
+fn build_remote_response(req: &remoteops_protocol::RemoteRequest) -> RemoteResponse {
     match &req.operation {
         RemoteOperation::DescribeHostCapabilities => RemoteResponse {
             request_id: req.request_id,
@@ -491,21 +572,144 @@ fn build_readonly_response(req: &remoteops_protocol::RemoteRequest) -> RemoteRes
                 "readonly_capabilities": ["health_snapshot", "service_status"]
             })),
         },
-        RemoteOperation::RunCommand {
-            command, readonly, ..
-        } => RemoteResponse {
+        RemoteOperation::ListProcesses => RemoteResponse {
             request_id: req.request_id,
             session_id: req.session_id,
             exit_code: Some(0),
-            summary: format!("只读命令执行成功：{command}"),
+            summary: "已列出进程".to_owned(),
             error_code: None,
             payload_base64: None,
             sha256: None,
             details: Some(serde_json::json!({
-                "readonly": readonly,
-                "stdout": format!("mock-output-for: {command}")
+                "processes": [
+                    { "pid": 4242, "name": "demo-worker.exe" }
+                ]
             })),
         },
+        RemoteOperation::ListServices => RemoteResponse {
+            request_id: req.request_id,
+            session_id: req.session_id,
+            exit_code: Some(0),
+            summary: "已列出服务".to_owned(),
+            error_code: None,
+            payload_base64: None,
+            sha256: None,
+            details: Some(serde_json::json!({
+                "services": [
+                    { "name": "Spooler", "status": "running" }
+                ]
+            })),
+        },
+        RemoteOperation::GetFileMetadata { remote_path, .. } => RemoteResponse {
+            request_id: req.request_id,
+            session_id: req.session_id,
+            exit_code: Some(0),
+            summary: format!("已读取文件元数据：{remote_path}"),
+            error_code: None,
+            payload_base64: None,
+            sha256: Some("a".repeat(64)),
+            details: Some(serde_json::json!({
+                "metadata": {
+                    "remote_path": remote_path,
+                    "size": 1024
+                }
+            })),
+        },
+        RemoteOperation::RunCommand {
+            command,
+            readonly,
+            timeout_secs,
+            ..
+        } => {
+            if !readonly && req.control_proof.is_none() {
+                return RemoteResponse {
+                    request_id: req.request_id,
+                    session_id: req.session_id,
+                    exit_code: Some(1),
+                    summary: "缺少实时 ControlProof".to_owned(),
+                    error_code: Some("control_authorization_required".to_owned()),
+                    payload_base64: None,
+                    sha256: None,
+                    details: None,
+                };
+            }
+            RemoteResponse {
+                request_id: req.request_id,
+                session_id: req.session_id,
+                exit_code: Some(0),
+                summary: if *readonly {
+                    format!("只读命令执行成功：{command}")
+                } else {
+                    format!("受控命令执行成功：{command}")
+                },
+                error_code: None,
+                payload_base64: None,
+                sha256: None,
+                details: Some(serde_json::json!({
+                    "readonly": readonly,
+                    "timeout_secs": timeout_secs,
+                    "stdout": format!("mock-output-for: {command}")
+                })),
+            }
+        }
+        RemoteOperation::ControlService {
+            service_name,
+            action,
+        } => {
+            if req.control_proof.is_none() {
+                return RemoteResponse {
+                    request_id: req.request_id,
+                    session_id: req.session_id,
+                    exit_code: Some(1),
+                    summary: "缺少实时 ControlProof".to_owned(),
+                    error_code: Some("control_authorization_required".to_owned()),
+                    payload_base64: None,
+                    sha256: None,
+                    details: None,
+                };
+            }
+            RemoteResponse {
+                request_id: req.request_id,
+                session_id: req.session_id,
+                exit_code: Some(0),
+                summary: format!("服务 {service_name} 执行 {action:?} 成功"),
+                error_code: None,
+                payload_base64: None,
+                sha256: None,
+                details: Some(serde_json::json!({
+                    "service_name": service_name,
+                    "action": action,
+                    "ok": true
+                })),
+            }
+        }
+        RemoteOperation::TerminateProcess { process_id } => {
+            if req.control_proof.is_none() {
+                return RemoteResponse {
+                    request_id: req.request_id,
+                    session_id: req.session_id,
+                    exit_code: Some(1),
+                    summary: "缺少实时 ControlProof".to_owned(),
+                    error_code: Some("control_authorization_required".to_owned()),
+                    payload_base64: None,
+                    sha256: None,
+                    details: None,
+                };
+            }
+            RemoteResponse {
+                request_id: req.request_id,
+                session_id: req.session_id,
+                exit_code: Some(0),
+                summary: format!("进程 {process_id} 已终止"),
+                error_code: None,
+                payload_base64: None,
+                sha256: None,
+                details: Some(serde_json::json!({
+                    "process_id": process_id,
+                    "terminated": true
+                })),
+            }
+        }
         RemoteOperation::TestPort { host, port } => RemoteResponse {
             request_id: req.request_id,
             session_id: req.session_id,
@@ -524,7 +728,7 @@ fn build_readonly_response(req: &remoteops_protocol::RemoteRequest) -> RemoteRes
             request_id: req.request_id,
             session_id: req.session_id,
             exit_code: Some(1),
-            summary: format!("测试 Relay 拒绝非只读操作：{other:?}"),
+            summary: format!("测试 Relay 拒绝未支持操作：{other:?}"),
             error_code: Some("policy_denied".to_owned()),
             payload_base64: None,
             sha256: None,

@@ -9,10 +9,12 @@ use remoteops_domain::{
 use remoteops_protocol::SessionControlState;
 
 use crate::{
-    ActionOutput, ConnectionOutput, ConnectionsOutput, ControlModeOutput, RunReadonlyCommandInput,
-    RuntimeContext, TargetInput, TestPortInput, ToolBackend, ToolRuntimeError, action_output,
-    connection_output, control_output, error_action_output, parse_session_id,
-    required_shell_capability, supports_target_context, unsynced_control_mode_output,
+    ActionOutput, ConnectionOutput, ConnectionsOutput, ControlModeOutput, ControlServiceInput,
+    RemotePathInput, RunControlledCommandInput, RunReadonlyCommandInput, RuntimeContext,
+    TargetInput, TerminateProcessInput, TestPortInput, ToolBackend, ToolRuntimeError,
+    WriteAuthorization, action_output, connection_output, control_output, error_action_output,
+    find_controlled_write_tool_descriptor, parse_session_id, required_shell_capability,
+    supports_target_context, unsynced_control_mode_output, validate_command_timeout_secs,
 };
 
 /// 控制状态初始化轮询默认最长等待时长（与原 MCP 行为一致）。
@@ -257,11 +259,178 @@ impl<B: ToolBackend> ToolRuntime<B> {
         Ok(action_output(session_id, result))
     }
 
-    /// 协议无关的统一动态分派入口，便于无头适配层按工具名与 JSON 参数调用。
+    /// 读取目标 Agent 当前进程列表（只读核对工具）。
     ///
     /// # Errors
     ///
-    /// 当工具名未注册、参数 JSON 反序列化失败或底层工具执行出错时返回 [`ToolRuntimeError`]。
+    /// 当 `session_id` 无效或后端执行失败时返回错误。
+    pub async fn list_processes(
+        &self,
+        input: TargetInput,
+    ) -> Result<ActionOutput, ToolRuntimeError> {
+        let session_id = parse_session_id(&input.session_id)?;
+        let result = self
+            .backend
+            .execute_operation(session_id, EventSource::Ai, RemoteOperation::ListProcesses)
+            .await?;
+        Ok(action_output(session_id, result))
+    }
+
+    /// 读取目标主机 Windows Service 或平台服务列表（只读核对工具）。
+    ///
+    /// # Errors
+    ///
+    /// 当 `session_id` 无效或后端执行失败时返回错误。
+    pub async fn list_services(
+        &self,
+        input: TargetInput,
+    ) -> Result<ActionOutput, ToolRuntimeError> {
+        let session_id = parse_session_id(&input.session_id)?;
+        let result = self
+            .backend
+            .execute_operation(session_id, EventSource::Ai, RemoteOperation::ListServices)
+            .await?;
+        Ok(action_output(session_id, result))
+    }
+
+    /// 读取目标 Agent `transfer-root` 内普通文件的大小、修改时间和小文件 SHA-256（只读核对工具）。
+    ///
+    /// # Errors
+    ///
+    /// 当 `session_id` 无效、`remote_path` 为空或后端执行失败时返回错误。
+    pub async fn get_file_metadata(
+        &self,
+        input: RemotePathInput,
+    ) -> Result<ActionOutput, ToolRuntimeError> {
+        let session_id = parse_session_id(&input.session_id)?;
+        if input.remote_path.trim().is_empty() {
+            return Err(ToolRuntimeError::InvalidArguments(
+                "remote_path 不能为空".to_owned(),
+            ));
+        }
+        let result = self
+            .backend
+            .execute_operation(
+                session_id,
+                EventSource::Ai,
+                RemoteOperation::GetFileMetadata {
+                    remote_path: input.remote_path,
+                    include_sha256: true,
+                },
+            )
+            .await?;
+        Ok(action_output(session_id, result))
+    }
+
+    /// 在精确 `session_id` 上通过一次性 Shell 执行受控非只读命令。
+    ///
+    /// 共享无头入口强制校验：
+    /// - 显式拒绝携带持久 `shell_id`；
+    /// - `shell` 必须指定且目标 Agent 声明支持该 Shell 能力；
+    /// - `command` 不得为空白；
+    /// - `timeout_secs` 若提供必须在 `1..=600` 秒范围内。
+    ///
+    /// # Errors
+    ///
+    /// 当参数不合法、携带持久 `shell_id`、目标不支持该 Shell 或后端执行失败时返回错误。
+    pub async fn run_command(
+        &self,
+        input: RunControlledCommandInput,
+        authorization: WriteAuthorization,
+    ) -> Result<ActionOutput, ToolRuntimeError> {
+        let session_id = parse_session_id(&input.session_id)?;
+        if input.shell_id.is_some() {
+            return Err(ToolRuntimeError::InvalidArguments(
+                "共享无头入口不支持持久 shell_id，请改用一次性 shell 参数".to_owned(),
+            ));
+        }
+        let Some(shell_option) = input.shell else {
+            return Err(ToolRuntimeError::InvalidArguments(
+                "run_command 必须指定一次性 shell 类型".to_owned(),
+            ));
+        };
+        if input.command.trim().is_empty() {
+            return Err(ToolRuntimeError::InvalidArguments(
+                "command 不能为空".to_owned(),
+            ));
+        }
+        let timeout_secs = validate_command_timeout_secs(input.timeout_secs)
+            .map_err(ToolRuntimeError::InvalidArguments)?;
+        let shell: ShellKind = shell_option.into();
+        self.ensure_shell_capability(session_id, shell).await?;
+        let operation = RemoteOperation::RunCommand {
+            shell,
+            command: input.command,
+            readonly: false,
+            timeout_secs,
+        };
+        let result = self
+            .backend
+            .execute_controlled_operation(session_id, EventSource::Ai, operation, authorization)
+            .await?;
+        Ok(action_output(session_id, result))
+    }
+
+    /// 启动、停止或重启指定系统服务（受控高风险后台写工具）。
+    ///
+    /// # Errors
+    ///
+    /// 当 `session_id` 无效、`service_name` 为空或后端执行失败时返回错误。
+    pub async fn control_service(
+        &self,
+        input: ControlServiceInput,
+        authorization: WriteAuthorization,
+    ) -> Result<ActionOutput, ToolRuntimeError> {
+        let session_id = parse_session_id(&input.session_id)?;
+        if input.service_name.trim().is_empty() {
+            return Err(ToolRuntimeError::InvalidArguments(
+                "service_name 不能为空".to_owned(),
+            ));
+        }
+        let operation = RemoteOperation::ControlService {
+            service_name: input.service_name,
+            action: input.action.into(),
+        };
+        let result = self
+            .backend
+            .execute_controlled_operation(session_id, EventSource::Ai, operation, authorization)
+            .await?;
+        Ok(action_output(session_id, result))
+    }
+
+    /// 终止指定 PID 的进程树（受控高风险后台写工具）。
+    ///
+    /// # Errors
+    ///
+    /// 当 `session_id` 无效、`process_id == 0` 或后端执行失败时返回错误。
+    pub async fn terminate_process(
+        &self,
+        input: TerminateProcessInput,
+        authorization: WriteAuthorization,
+    ) -> Result<ActionOutput, ToolRuntimeError> {
+        let session_id = parse_session_id(&input.session_id)?;
+        if input.process_id == 0 {
+            return Err(ToolRuntimeError::InvalidArguments(
+                "process_id 不能为 0".to_owned(),
+            ));
+        }
+        let operation = RemoteOperation::TerminateProcess {
+            process_id: input.process_id,
+        };
+        let result = self
+            .backend
+            .execute_controlled_operation(session_id, EventSource::Ai, operation, authorization)
+            .await?;
+        Ok(action_output(session_id, result))
+    }
+
+    /// 协议无关的统一只读动态分派入口，仅允许调用已注册的只读诊断/核对工具。
+    ///
+    /// 若调用方尝试通过此只读入口调用受控写工具，一律返回 [`ToolRuntimeError::AuthorizationRequired`]。
+    ///
+    /// # Errors
+    ///
+    /// 当工具名未注册、属于受控写工具、参数 JSON 反序列化失败或底层工具执行出错时返回 [`ToolRuntimeError`]。
     pub async fn invoke(
         &self,
         tool_name: &str,
@@ -306,6 +475,61 @@ impl<B: ToolBackend> ToolRuntime<B> {
                 let input: TestPortInput = serde_json::from_value(arguments)
                     .map_err(|error| ToolRuntimeError::InvalidArguments(error.to_string()))?;
                 Ok(serde_json::to_value(self.test_port(input).await?)?)
+            }
+            "list_processes" => {
+                let input: TargetInput = serde_json::from_value(arguments)
+                    .map_err(|error| ToolRuntimeError::InvalidArguments(error.to_string()))?;
+                Ok(serde_json::to_value(self.list_processes(input).await?)?)
+            }
+            "list_services" => {
+                let input: TargetInput = serde_json::from_value(arguments)
+                    .map_err(|error| ToolRuntimeError::InvalidArguments(error.to_string()))?;
+                Ok(serde_json::to_value(self.list_services(input).await?)?)
+            }
+            "get_file_metadata" => {
+                let input: RemotePathInput = serde_json::from_value(arguments)
+                    .map_err(|error| ToolRuntimeError::InvalidArguments(error.to_string()))?;
+                Ok(serde_json::to_value(self.get_file_metadata(input).await?)?)
+            }
+            other if find_controlled_write_tool_descriptor(other).is_some() => {
+                Err(ToolRuntimeError::AuthorizationRequired(other.to_owned()))
+            }
+            other => Err(ToolRuntimeError::UnknownTool(other.to_owned())),
+        }
+    }
+
+    /// 协议无关的受控后台写工具动态分派入口，显式要求带外传入 [`WriteAuthorization`]。
+    ///
+    /// # Errors
+    ///
+    /// 当工具名不在受控写清单内、参数 JSON 校验失败或底层执行出错时返回 [`ToolRuntimeError`]。
+    pub async fn invoke_controlled(
+        &self,
+        tool_name: &str,
+        arguments: serde_json::Value,
+        authorization: WriteAuthorization,
+    ) -> Result<serde_json::Value, ToolRuntimeError> {
+        match tool_name {
+            "run_command" => {
+                let input: RunControlledCommandInput = serde_json::from_value(arguments)
+                    .map_err(|error| ToolRuntimeError::InvalidArguments(error.to_string()))?;
+                Ok(serde_json::to_value(
+                    self.run_command(input, authorization).await?,
+                )?)
+            }
+            "control_service" => {
+                let input: ControlServiceInput = serde_json::from_value(arguments)
+                    .map_err(|error| ToolRuntimeError::InvalidArguments(error.to_string()))?;
+                Ok(serde_json::to_value(
+                    self.control_service(input, authorization).await?,
+                )?)
+            }
+            "terminate_process" => {
+                let input: TerminateProcessInput = serde_json::from_value(arguments)
+                    .map_err(|error| ToolRuntimeError::InvalidArguments(error.to_string()))?;
+                Ok(serde_json::to_value(
+                    self.terminate_process(input, authorization).await?,
+                )?)
             }
             other => Err(ToolRuntimeError::UnknownTool(other.to_owned())),
         }
