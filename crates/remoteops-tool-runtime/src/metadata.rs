@@ -27,7 +27,7 @@ pub struct ToolDescriptor {
     pub safety: ToolSafety,
 }
 
-/// 首批迁移到共享运行时的 5 个纯只读诊断工具元信息清单。
+/// 迁移到共享运行时的纯只读诊断与核对工具元信息清单（共 8 个）。
 pub const READONLY_DIAGNOSTIC_TOOLS: &[ToolDescriptor] = &[
     ToolDescriptor {
         name: "list_connections",
@@ -84,12 +84,96 @@ pub const READONLY_DIAGNOSTIC_TOOLS: &[ToolDescriptor] = &[
             open_world: true,
         },
     },
+    ToolDescriptor {
+        name: "list_processes",
+        title: Some("列出进程"),
+        summary: "读取 Agent 当前进程列表。",
+        safety: ToolSafety {
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+    },
+    ToolDescriptor {
+        name: "list_services",
+        title: Some("列出系统服务"),
+        summary: "读取 Windows Service 或平台服务列表。",
+        safety: ToolSafety {
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+    },
+    ToolDescriptor {
+        name: "get_file_metadata",
+        title: Some("读取文件元数据"),
+        summary: "读取 Agent transfer-root 内普通文件的大小、修改时间和小文件 SHA-256。",
+        safety: ToolSafety {
+            read_only: true,
+            destructive: false,
+            idempotent: true,
+            open_world: false,
+        },
+    },
+];
+
+/// 首批迁入共享运行时的受控后台写工具元信息清单（共 3 个，与只读清单严格隔离）。
+pub const CONTROLLED_WRITE_TOOLS: &[ToolDescriptor] = &[
+    ToolDescriptor {
+        name: "run_command",
+        title: Some("执行审批命令"),
+        summary: "通过一次性 Shell 执行受控非只读命令（共享无头入口禁止持久 shell_id）。",
+        safety: ToolSafety {
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+        },
+    },
+    ToolDescriptor {
+        name: "control_service",
+        title: Some("控制系统服务"),
+        summary: "启动、停止或重启指定系统服务；受控高风险写操作必须携带有效授权凭证。",
+        safety: ToolSafety {
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: false,
+        },
+    },
+    ToolDescriptor {
+        name: "terminate_process",
+        title: Some("终止进程"),
+        summary: "终止指定 PID 的进程树；拒绝非法 PID 且必须携带有效授权凭证。",
+        safety: ToolSafety {
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: false,
+        },
+    },
 ];
 
 /// 按规范工具名查找已注册的只读诊断工具元信息。
 #[must_use]
-pub fn find_tool_descriptor(name: &str) -> Option<&'static ToolDescriptor> {
+pub fn find_readonly_tool_descriptor(name: &str) -> Option<&'static ToolDescriptor> {
     READONLY_DIAGNOSTIC_TOOLS
         .iter()
         .find(|descriptor| descriptor.name == name)
+}
+
+/// 按规范工具名查找已注册的受控写工具元信息。
+#[must_use]
+pub fn find_controlled_write_tool_descriptor(name: &str) -> Option<&'static ToolDescriptor> {
+    CONTROLLED_WRITE_TOOLS
+        .iter()
+        .find(|descriptor| descriptor.name == name)
+}
+
+/// 按规范工具名查找已注册的高层工具元信息（包含只读诊断工具与受控后台写工具）。
+#[must_use]
+pub fn find_tool_descriptor(name: &str) -> Option<&'static ToolDescriptor> {
+    find_readonly_tool_descriptor(name).or_else(|| find_controlled_write_tool_descriptor(name))
 }

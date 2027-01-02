@@ -10,17 +10,20 @@ use async_trait::async_trait;
 use chrono::Utc;
 use remoteops_application::{ApplicationError, RelayClient};
 use remoteops_autopilot_core::{
-    ActionExecutionContext, ActionKind, ControlConfirmation, DeviceId, PairResult,
-    RemoteAccessCode, RemoteActionRequest, RemoteActionResult, RemoteCapabilities,
-    RemoteChannelKind, RemoteError, RemoteExecutor, RemoteInteractionState, SessionGeneration,
-    SessionId,
+    ActionExecutionContext, ActionKind, ControlConfirmation, DeviceId, ExecutionGrant,
+    ExecutionGrantBasis, PairResult, RemoteAccessCode, RemoteActionRequest, RemoteActionResult,
+    RemoteCapabilities, RemoteChannelKind, RemoteError, RemoteExecutor, RemoteInteractionState,
+    SessionGeneration, SessionId, compute_action_fingerprint,
 };
 use remoteops_domain::{
     AccessCode, AgentInstanceId, Capability, ConnectionDescriptor, ConnectionState, DomainError,
     SessionRole, TargetContext,
 };
+use remoteops_protocol::{ControlBasis, ControlProof, ControllerControlMode, SessionControlState};
 use remoteops_tool_runtime::{
-    READONLY_DIAGNOSTIC_TOOLS, RuntimeContext, ToolRuntime, ToolRuntimeError, find_tool_descriptor,
+    CONTROLLED_WRITE_TOOLS, READONLY_DIAGNOSTIC_TOOLS, RuntimeContext, ToolRuntime,
+    ToolRuntimeError, WriteAuthorization, find_controlled_write_tool_descriptor,
+    find_readonly_tool_descriptor,
 };
 use serde_json::{Map, Value};
 
@@ -37,6 +40,8 @@ pub struct RemoteOpsExecutorConfig {
     pub control_state_poll_interval: Duration,
     /// 可选急停与释放控制命令本地超时上限（`None` 表示遵循底层 `RelayClient` 默认超时）。
     pub control_timeout: Option<Duration>,
+    /// 是否显式开启受控后台写工具能力（默认 `false`，保持 fail-closed 只读安全默认）。
+    pub allow_controlled_writes: bool,
 }
 
 impl Default for RemoteOpsExecutorConfig {
@@ -49,6 +54,7 @@ impl Default for RemoteOpsExecutorConfig {
             control_state_poll_interval:
                 remoteops_tool_runtime::DEFAULT_CONTROL_STATE_POLL_INTERVAL,
             control_timeout: None,
+            allow_controlled_writes: false,
         }
     }
 }
@@ -62,13 +68,15 @@ struct BoundSession {
     agent_instance_id: AgentInstanceId,
     // 配对及最近一次权威控制状态查询确认的控制端代际号。
     generation: SessionGeneration,
+    // 配对成功（或显式刷新基线）时记录的权威控制状态修订号，用于写前漂移守卫。
+    baseline_control_revision: u64,
 }
 
 /// 封装真实 `RelayClient` 与共享 `ToolRuntime` 的远端执行器适配器。
 pub struct RemoteOpsExecutor {
     // 底层真实 Relay 连接客户端。
     relay: Arc<RelayClient>,
-    // 协议无关的共享只读诊断工具运行时。
+    // 协议无关的共享诊断与受控写工具运行时。
     runtime: ToolRuntime<RelayClient>,
     // 受保护的本地活跃会话绑定追踪表（SessionId -> BoundSession）。
     bindings: Mutex<HashMap<SessionId, BoundSession>>,
@@ -76,6 +84,8 @@ pub struct RemoteOpsExecutor {
     channel_kind: RemoteChannelKind,
     // 可选控制命令（急停/释放）本地超时边界。
     control_timeout: Option<Duration>,
+    // 是否允许在满足全部硬门禁与 ExecutionGrant 校验后执行受控后台写工具。
+    allow_controlled_writes: bool,
 }
 
 impl RemoteOpsExecutor {
@@ -99,6 +109,7 @@ impl RemoteOpsExecutor {
             bindings: Mutex::new(HashMap::new()),
             channel_kind: config.channel_kind,
             control_timeout: config.control_timeout,
+            allow_controlled_writes: config.allow_controlled_writes,
         }
     }
 
@@ -106,6 +117,32 @@ impl RemoteOpsExecutor {
     #[must_use]
     pub fn active_binding_count(&self) -> usize {
         self.lock_bindings().len()
+    }
+
+    /// 显式刷新指定会话的权威控制状态基线修订号（用于人工或调用方重新核对控制状态后解除修订漂移拦截）。
+    ///
+    /// # Errors
+    ///
+    /// 当会话已失效、代际不匹配、现场权限仍在初始化或 Relay 查询失败时返回 [`RemoteError`]。
+    pub async fn refresh_control_baseline(
+        &self,
+        session_id: &SessionId,
+        session_generation: SessionGeneration,
+    ) -> Result<u64, RemoteError> {
+        let bound = self.lookup_binding(session_id, session_generation)?;
+        let _conn = self.resolve_live_connection(session_id, &bound).await?;
+        let state = self
+            .fetch_authoritative_control_state(session_id, &bound, session_generation)
+            .await?;
+        if state.initialization_pending {
+            return Err(RemoteError::PermissionDenied(
+                "现场默认控制权限仍在初始化中，无法刷新控制状态基线".to_owned(),
+            ));
+        }
+        if let Some(entry) = self.lock_bindings().get_mut(session_id) {
+            entry.baseline_control_revision = state.revision;
+        }
+        Ok(state.revision)
     }
 
     fn lock_bindings(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, BoundSession>> {
@@ -167,12 +204,12 @@ impl RemoteOpsExecutor {
         Ok(conn)
     }
 
-    async fn verify_authoritative_generation(
+    async fn fetch_authoritative_control_state(
         &self,
         session_id: &SessionId,
         bound: &BoundSession,
         expected_generation: SessionGeneration,
-    ) -> Result<(), RemoteError> {
+    ) -> Result<SessionControlState, RemoteError> {
         let state = self
             .relay
             .query_control_state(bound.remote_session_id)
@@ -196,7 +233,284 @@ impl RemoteOpsExecutor {
                 actual: expected_generation,
             });
         }
-        Ok(())
+        Ok(state)
+    }
+
+    async fn execute_readonly(
+        &self,
+        ctx: ActionExecutionContext,
+        request: RemoteActionRequest,
+    ) -> Result<RemoteActionResult, RemoteError> {
+        let bound = self.lookup_binding(&ctx.session_id, ctx.session_generation)?;
+        let actual_device = bound.agent_instance_id.to_string();
+        if actual_device != ctx.target_device_id.as_str() {
+            return Err(RemoteError::TargetMismatch {
+                expected: ctx.target_device_id.as_str().to_owned(),
+                actual: actual_device,
+            });
+        }
+
+        let Some(descriptor) = find_readonly_tool_descriptor(&request.tool_name) else {
+            return Err(RemoteError::PermissionDenied(format!(
+                "工具 {} 不在允许的只读诊断/核对白名单内",
+                request.tool_name
+            )));
+        };
+        if !descriptor.safety.read_only {
+            return Err(RemoteError::PermissionDenied(format!(
+                "工具 {} 非只读工具，已拒绝执行",
+                request.tool_name
+            )));
+        }
+
+        let _conn = self
+            .resolve_live_connection(&ctx.session_id, &bound)
+            .await?;
+        let _state = self
+            .fetch_authoritative_control_state(&ctx.session_id, &bound, ctx.session_generation)
+            .await?;
+
+        let prepared_args = prepare_readonly_tool_arguments(
+            &request.tool_name,
+            request.arguments,
+            bound.remote_session_id,
+        )?;
+
+        let invoke_future = self.runtime.invoke(&request.tool_name, prepared_args);
+        let outcome = if let Some(timeout_ms) = request.timeout_ms {
+            let duration = Duration::from_millis(timeout_ms.max(1));
+            match tokio::time::timeout(duration, invoke_future).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(RemoteError::TimeoutOutcomeUnknown {
+                        reason: format!(
+                            "远端工具 {} 执行超过超时预算 {timeout_ms} ms，远端执行状态未知",
+                            request.tool_name
+                        ),
+                    });
+                }
+            }
+        } else {
+            invoke_future.await
+        };
+
+        let output = outcome.map_err(|error| {
+            let mapped = map_tool_runtime_error(error);
+            if matches!(mapped, RemoteError::SessionReplaced) {
+                self.remove_binding(&ctx.session_id);
+            }
+            mapped
+        })?;
+
+        check_unknown_output(&output)?;
+        let summary = summarize_tool_output(&request.tool_name, &output);
+        Ok(RemoteActionResult {
+            output,
+            summary,
+            attachments: Vec::new(),
+        })
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn execute_controlled_write(
+        &self,
+        ctx: ActionExecutionContext,
+        request: RemoteActionRequest,
+        grant: Option<ExecutionGrant>,
+    ) -> Result<RemoteActionResult, RemoteError> {
+        // 门禁 1：显式开关 allow_controlled_writes 必须为 true（fail-closed 默认 false）。
+        if !self.allow_controlled_writes {
+            return Err(RemoteError::PermissionDenied(
+                "当前远端执行器未开启受控后台写能力（allow_controlled_writes = false）".to_owned(),
+            ));
+        }
+
+        // 门禁 2：工具名必须在 3 工具受控写白名单内，且 run_command 严禁携带持久 shell_id。
+        if find_controlled_write_tool_descriptor(&request.tool_name).is_none() {
+            return Err(RemoteError::PermissionDenied(format!(
+                "工具 {} 不在 M3-B1 允许的受控后台写白名单内",
+                request.tool_name
+            )));
+        }
+        if request.tool_name == "run_command" && has_non_null_shell_id(&request.arguments) {
+            return Err(RemoteError::PermissionDenied(
+                "受控无头写入口严禁携带持久 shell_id".to_owned(),
+            ));
+        }
+
+        // 门禁 3：必须携带一次性 ExecutionGrant（严禁无凭证或 FullAccess 放行）。
+        let Some(grant) = grant else {
+            return Err(RemoteError::PermissionDenied(
+                "受控写操作缺少一次性 ExecutionGrant，已硬拒绝（不允许 FullAccess 直通）"
+                    .to_owned(),
+            ));
+        };
+
+        // 门禁 4：复核 ExecutionGrant 不变量、会话绑定、代际、有效期与动作参数指纹。
+        grant.validate_invariants().map_err(|_| {
+            RemoteError::PermissionDenied("ExecutionGrant 授权依据与外部审批引用不合法".to_owned())
+        })?;
+        if grant.session_id != ctx.session_id {
+            return Err(RemoteError::PermissionDenied(
+                "ExecutionGrant 绑定的会话 ID 与当前执行上下文不一致".to_owned(),
+            ));
+        }
+        if grant.session_generation != ctx.session_generation {
+            return Err(RemoteError::PermissionDenied(
+                "ExecutionGrant 绑定的会话代际与当前执行上下文不一致".to_owned(),
+            ));
+        }
+        if grant.expires_at <= Utc::now() {
+            return Err(RemoteError::PermissionDenied(
+                "ExecutionGrant 已过期，禁止执行写操作".to_owned(),
+            ));
+        }
+        let actual_fingerprint =
+            compute_action_fingerprint(request.kind, &request.tool_name, &request.arguments);
+        if grant.action_fingerprint != actual_fingerprint {
+            return Err(RemoteError::PermissionDenied(
+                "ExecutionGrant 动作参数指纹与待执行参数不匹配，已拦截疑似篡改".to_owned(),
+            ));
+        }
+
+        // 门禁 5：验证本地活跃绑定、目标设备匹配且连接在线。
+        let bound = self.lookup_binding(&ctx.session_id, ctx.session_generation)?;
+        let actual_device = bound.agent_instance_id.to_string();
+        if actual_device != ctx.target_device_id.as_str() {
+            return Err(RemoteError::TargetMismatch {
+                expected: ctx.target_device_id.as_str().to_owned(),
+                actual: actual_device,
+            });
+        }
+        let _conn = self
+            .resolve_live_connection(&ctx.session_id, &bound)
+            .await?;
+
+        // 门禁 6：实时重新拉取 Relay 权威 SessionControlState（绝不缓存旧 ControlProof）。
+        let state = self
+            .fetch_authoritative_control_state(&ctx.session_id, &bound, ctx.session_generation)
+            .await?;
+        if let Some(drift_reason) =
+            detect_control_state_drift(&state, bound.baseline_control_revision)
+        {
+            return Err(RemoteError::PermissionDenied(drift_reason));
+        }
+
+        // 门禁 7：严格双轨映射（SingleApproval <-> StepByStep，ExternalApproval <-> ExternalApproval）。
+        let authorization = match grant.basis {
+            ExecutionGrantBasis::SingleApproval => {
+                if grant.external_ref.is_some() {
+                    return Err(RemoteError::PermissionDenied(
+                        "SingleApproval 授权凭证严禁携带 external_ref".to_owned(),
+                    ));
+                }
+                if state.mode != ControllerControlMode::StepByStep {
+                    return Err(RemoteError::PermissionDenied(format!(
+                        "SingleApproval 仅允许在 StepByStep 模式下执行，当前远端模式为 {:?}，已硬拒绝",
+                        state.mode
+                    )));
+                }
+                WriteAuthorization {
+                    approval_id: None,
+                    proof: Some(ControlProof {
+                        state,
+                        basis: ControlBasis::SingleApproval,
+                    }),
+                }
+            }
+            ExecutionGrantBasis::ExternalApproval => {
+                let Some(raw_ref) = grant.external_ref.as_deref() else {
+                    return Err(RemoteError::PermissionDenied(
+                        "ExternalApproval 授权凭证缺少外部审批引用".to_owned(),
+                    ));
+                };
+                let parsed_approval_id =
+                    raw_ref
+                        .parse::<remoteops_domain::ApprovalId>()
+                        .map_err(|_| {
+                            RemoteError::PermissionDenied(
+                                "ExternalApproval 外部审批引用格式无效（须为合法 ApprovalId UUID）"
+                                    .to_owned(),
+                            )
+                        })?;
+                if state.mode != ControllerControlMode::ExternalApproval {
+                    return Err(RemoteError::PermissionDenied(format!(
+                        "ExternalApproval 仅允许在 ExternalApproval 模式下执行，当前远端模式为 {:?}，已硬拒绝",
+                        state.mode
+                    )));
+                }
+                WriteAuthorization {
+                    approval_id: Some(parsed_approval_id),
+                    proof: Some(ControlProof {
+                        state,
+                        basis: ControlBasis::ExternalApproval,
+                    }),
+                }
+            }
+        };
+
+        let raw_command_for_redaction = if request.tool_name == "run_command" {
+            request
+                .arguments
+                .get("command")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let raw_ref_for_redaction = grant.external_ref.as_deref();
+
+        let prepared_args = prepare_controlled_write_arguments(
+            &request.tool_name,
+            request.arguments,
+            bound.remote_session_id,
+        )?;
+
+        // 门禁 8：执行受控写操作并严格映射超时/未知/权限拒绝与脱敏输出。
+        let invoke_future =
+            self.runtime
+                .invoke_controlled(&request.tool_name, prepared_args, authorization);
+        let outcome = if let Some(timeout_ms) = request.timeout_ms {
+            let duration = Duration::from_millis(timeout_ms.max(1));
+            match tokio::time::timeout(duration, invoke_future).await {
+                Ok(result) => result,
+                Err(_) => {
+                    return Err(RemoteError::TimeoutOutcomeUnknown {
+                        reason: format!(
+                            "受控写工具 {} 执行超过超时预算 {timeout_ms} ms，远端执行状态未知且禁止自动重放",
+                            request.tool_name
+                        ),
+                    });
+                }
+            }
+        } else {
+            invoke_future.await
+        };
+
+        let mut output = outcome.map_err(|error| {
+            let mapped = map_tool_runtime_error(error);
+            if matches!(mapped, RemoteError::SessionReplaced) {
+                self.remove_binding(&ctx.session_id);
+            }
+            redact_remote_error(
+                mapped,
+                raw_ref_for_redaction,
+                raw_command_for_redaction.as_deref(),
+            )
+        })?;
+
+        check_unknown_output(&output)?;
+        sanitize_controlled_write_output(
+            &mut output,
+            raw_ref_for_redaction,
+            raw_command_for_redaction.as_deref(),
+        );
+        let summary = summarize_controlled_write_output(&request.tool_name, &output);
+        Ok(RemoteActionResult {
+            output,
+            summary,
+            attachments: Vec::new(),
+        })
     }
 }
 
@@ -289,6 +603,7 @@ impl RemoteExecutor for RemoteOpsExecutor {
                 remote_session_id: descriptor.session_id,
                 agent_instance_id: descriptor.agent_instance_id,
                 generation,
+                baseline_control_revision: control_state.revision,
             },
         );
 
@@ -319,17 +634,26 @@ impl RemoteExecutor for RemoteOpsExecutor {
                 .as_ref()
                 .is_some_and(TargetContext::visual_allowed);
 
+        let mut supported_tools: Vec<String> = READONLY_DIAGNOSTIC_TOOLS
+            .iter()
+            .map(|descriptor| descriptor.name.to_owned())
+            .collect();
+        if self.allow_controlled_writes {
+            supported_tools.extend(
+                CONTROLLED_WRITE_TOOLS
+                    .iter()
+                    .map(|descriptor| descriptor.name.to_owned()),
+            );
+        }
+
         Ok(RemoteCapabilities {
             supports_shell,
             supports_file_transfer,
             supports_gui_vision,
-            // M2-A2 阶段严格关闭交互式 GUI 输入能力。
+            // M3-B1 阶段继续严格关闭交互式 GUI 输入能力。
             supports_gui_input: false,
             supports_emergency_stop: true,
-            supported_tools: READONLY_DIAGNOSTIC_TOOLS
-                .iter()
-                .map(|descriptor| descriptor.name.to_owned())
-                .collect(),
+            supported_tools,
         })
     }
 
@@ -340,12 +664,16 @@ impl RemoteExecutor for RemoteOpsExecutor {
     ) -> Result<RemoteInteractionState, RemoteError> {
         let bound = self.lookup_binding(session_id, session_generation)?;
         let conn = self.resolve_live_connection(session_id, &bound).await?;
-        self.verify_authoritative_generation(session_id, &bound, session_generation)
+        let state = self
+            .fetch_authoritative_control_state(session_id, &bound, session_generation)
             .await?;
 
         Ok(RemoteInteractionState {
             gui_human_active: conn.role == SessionRole::HumanControl,
-            external_state_drift: None,
+            external_state_drift: detect_control_state_drift(
+                &state,
+                bound.baseline_control_revision,
+            ),
         })
     }
 
@@ -354,94 +682,30 @@ impl RemoteExecutor for RemoteOpsExecutor {
         ctx: ActionExecutionContext,
         request: RemoteActionRequest,
     ) -> Result<RemoteActionResult, RemoteError> {
-        let bound = self.lookup_binding(&ctx.session_id, ctx.session_generation)?;
-        let actual_device = bound.agent_instance_id.to_string();
-        if actual_device != ctx.target_device_id.as_str() {
-            return Err(RemoteError::TargetMismatch {
-                expected: ctx.target_device_id.as_str().to_owned(),
-                actual: actual_device,
-            });
-        }
-
-        // M2-A2 只读边界硬守卫：拒绝一切后台写与 GUI 输入，且仅放行首批 5 个只读诊断工具。
+        // execute 入口保持严格只读收口，严禁绕过 ExecutionGrant 执行任何非只读动作。
         if request.kind != ActionKind::ReadOnly {
             return Err(RemoteError::PermissionDenied(format!(
-                "M2-A2 阶段仅允许 ReadOnly 只读诊断动作，已拒绝 {:?} 动作 {}",
+                "execute 入口仅允许 ReadOnly 只读诊断动作，受控写必须携带 ExecutionGrant 调用 execute_authorized（已拒绝 {:?} 动作 {}）",
                 request.kind, request.tool_name
             )));
         }
-        let Some(descriptor) = find_tool_descriptor(&request.tool_name) else {
-            return Err(RemoteError::PermissionDenied(format!(
-                "工具 {} 不在 M2-A2 允许的只读诊断白名单内",
+        self.execute_readonly(ctx, request).await
+    }
+
+    async fn execute_authorized(
+        &self,
+        ctx: ActionExecutionContext,
+        request: RemoteActionRequest,
+        grant: Option<ExecutionGrant>,
+    ) -> Result<RemoteActionResult, RemoteError> {
+        match request.kind {
+            ActionKind::ReadOnly => self.execute_readonly(ctx, request).await,
+            ActionKind::GuiInput => Err(RemoteError::PermissionDenied(format!(
+                "M3-B1 阶段严格禁止 GuiInput 交互式桌面输入动作（已拒绝 {}）",
                 request.tool_name
-            )));
-        };
-        if !descriptor.safety.read_only {
-            return Err(RemoteError::PermissionDenied(format!(
-                "工具 {} 非只读工具，已拒绝执行",
-                request.tool_name
-            )));
+            ))),
+            ActionKind::WriteBackground => self.execute_controlled_write(ctx, request, grant).await,
         }
-
-        let _conn = self
-            .resolve_live_connection(&ctx.session_id, &bound)
-            .await?;
-        self.verify_authoritative_generation(&ctx.session_id, &bound, ctx.session_generation)
-            .await?;
-
-        let prepared_args = prepare_readonly_tool_arguments(
-            &request.tool_name,
-            request.arguments,
-            bound.remote_session_id,
-        )?;
-
-        let invoke_future = self.runtime.invoke(&request.tool_name, prepared_args);
-        let outcome = if let Some(timeout_ms) = request.timeout_ms {
-            let duration = Duration::from_millis(timeout_ms.max(1));
-            match tokio::time::timeout(duration, invoke_future).await {
-                Ok(result) => result,
-                Err(_) => {
-                    return Err(RemoteError::TimeoutOutcomeUnknown {
-                        reason: format!(
-                            "远端工具 {} 执行超过超时预算 {timeout_ms} ms，远端执行状态未知",
-                            request.tool_name
-                        ),
-                    });
-                }
-            }
-        } else {
-            invoke_future.await
-        };
-
-        let output = outcome.map_err(|error| {
-            let mapped = map_tool_runtime_error(error);
-            if matches!(mapped, RemoteError::SessionReplaced) {
-                self.remove_binding(&ctx.session_id);
-            }
-            mapped
-        })?;
-
-        // 兜底检查 ToolRuntime 内部将超时或 result_unknown 转为结构化 ActionOutput 的场景（例如 describe_host_capabilities）。
-        let output_status = output.get("status").and_then(Value::as_str);
-        let output_summary = output.get("summary").and_then(Value::as_str).unwrap_or("");
-        if output_status == Some("unknown")
-            || output_summary.contains("[result_unknown]")
-            || output_summary.contains("[remote_operation_timeout]")
-        {
-            let reason = if output_summary.trim().is_empty() {
-                "远端执行超时或结果未知".to_owned()
-            } else {
-                output_summary.to_owned()
-            };
-            return Err(RemoteError::TimeoutOutcomeUnknown { reason });
-        }
-
-        let summary = summarize_tool_output(&request.tool_name, &output);
-        Ok(RemoteActionResult {
-            output,
-            summary,
-            attachments: Vec::new(),
-        })
     }
 
     async fn cancel(
@@ -536,6 +800,149 @@ impl RemoteExecutor for RemoteOpsExecutor {
                 reason: format!("释放远端会话未获 Relay 明确确认：{error}"),
             }),
         }
+    }
+}
+
+fn detect_control_state_drift(
+    state: &SessionControlState,
+    baseline_revision: u64,
+) -> Option<String> {
+    if state.initialization_pending {
+        return Some("现场默认控制权限仍在初始化中，尚未允许提交写操作".to_owned());
+    }
+    if state.mode == ControllerControlMode::ReadOnly {
+        return Some(
+            "远端会话当前处于只读模式（Desktop 人工已接管或现场已降权），已中止写操作".to_owned(),
+        );
+    }
+    if state.revision != baseline_revision {
+        return Some(format!(
+            "远端控制状态修订号已发生外部变更（基准 {baseline_revision} -> 当前 {}），须重新确认后再执行写操作",
+            state.revision
+        ));
+    }
+    None
+}
+
+fn has_non_null_shell_id(arguments: &Value) -> bool {
+    arguments
+        .as_object()
+        .and_then(|obj| obj.get("shell_id"))
+        .is_some_and(|val| !val.is_null())
+}
+
+fn check_unknown_output(output: &Value) -> Result<(), RemoteError> {
+    let output_status = output.get("status").and_then(Value::as_str);
+    let output_summary = output.get("summary").and_then(Value::as_str).unwrap_or("");
+    if output_status == Some("unknown")
+        || output_summary.contains("[result_unknown]")
+        || output_summary.contains("[remote_operation_timeout]")
+    {
+        let reason = if output_summary.trim().is_empty() {
+            "远端执行超时或结果未知".to_owned()
+        } else {
+            output_summary.to_owned()
+        };
+        return Err(RemoteError::TimeoutOutcomeUnknown { reason });
+    }
+    Ok(())
+}
+
+fn prepare_controlled_write_arguments(
+    tool_name: &str,
+    arguments: Value,
+    session_id: remoteops_domain::SessionId,
+) -> Result<Value, RemoteError> {
+    let Value::Object(mut obj) = arguments else {
+        return Err(RemoteError::Transport(format!(
+            "受控写工具 {tool_name} 的参数必须为 JSON 对象"
+        )));
+    };
+
+    let bound_session_str = session_id.to_string();
+    if let Some(provided) = obj.get("session_id").and_then(Value::as_str)
+        && !provided.trim().is_empty()
+        && provided.trim() != bound_session_str
+    {
+        return Err(RemoteError::PermissionDenied(format!(
+            "受控写工具 {tool_name} 参数中的 session_id 与当前已绑定会话不一致，已拒绝跨会话调用"
+        )));
+    }
+    if tool_name == "run_command" && obj.get("shell_id").is_some_and(|val| !val.is_null()) {
+        return Err(RemoteError::PermissionDenied(
+            "受控无头写入口严禁携带持久 shell_id".to_owned(),
+        ));
+    }
+    obj.insert("session_id".to_owned(), Value::String(bound_session_str));
+    Ok(Value::Object(obj))
+}
+
+fn redact_sensitive_text(
+    input: &str,
+    external_ref: Option<&str>,
+    raw_command: Option<&str>,
+) -> String {
+    let mut text = input.to_owned();
+    if let Some(secret_ref) = external_ref
+        && !secret_ref.trim().is_empty()
+    {
+        text = text.replace(secret_ref, "[REDACTED]");
+    }
+    if let Some(cmd) = raw_command
+        && !cmd.trim().is_empty()
+    {
+        text = text.replace(cmd, "[REDACTED_COMMAND]");
+    }
+    text
+}
+
+fn redact_remote_error(
+    error: RemoteError,
+    external_ref: Option<&str>,
+    raw_command: Option<&str>,
+) -> RemoteError {
+    match error {
+        RemoteError::PermissionDenied(msg) => {
+            RemoteError::PermissionDenied(redact_sensitive_text(&msg, external_ref, raw_command))
+        }
+        RemoteError::TimeoutOutcomeUnknown { reason } => RemoteError::TimeoutOutcomeUnknown {
+            reason: redact_sensitive_text(&reason, external_ref, raw_command),
+        },
+        RemoteError::Transport(msg) => {
+            RemoteError::Transport(redact_sensitive_text(&msg, external_ref, raw_command))
+        }
+        other => other,
+    }
+}
+
+fn sanitize_controlled_write_output(
+    output: &mut Value,
+    external_ref: Option<&str>,
+    raw_command: Option<&str>,
+) {
+    let Some(obj) = output.as_object_mut() else {
+        return;
+    };
+    if obj.get("approval_id").is_some_and(|v| !v.is_null()) {
+        obj.insert(
+            "approval_id".to_owned(),
+            Value::String("[REDACTED]".to_owned()),
+        );
+    }
+    if let Some(summary) = obj.get("summary").and_then(Value::as_str) {
+        let sanitized = redact_sensitive_text(summary, external_ref, raw_command);
+        obj.insert("summary".to_owned(), Value::String(sanitized));
+    }
+}
+
+fn summarize_controlled_write_output(tool_name: &str, output: &Value) -> String {
+    let status = output
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("completed");
+    match output.get("exit_code").and_then(Value::as_i64) {
+        Some(code) => format!("已执行受控写工具 {tool_name}（status={status}, exit_code={code}）"),
+        None => format!("已执行受控写工具 {tool_name}（status={status}）"),
     }
 }
 
@@ -710,6 +1117,9 @@ pub(crate) fn map_tool_runtime_error(error: ToolRuntimeError) -> RemoteError {
         ToolRuntimeError::UnsupportedShell(shell) => {
             RemoteError::PermissionDenied(format!("目标主机不支持所选 Shell：{shell:?}"))
         }
+        ToolRuntimeError::AuthorizationRequired(tool) => RemoteError::PermissionDenied(format!(
+            "受控写工具 {tool} 必须通过授权入口携带 ExecutionGrant 执行"
+        )),
         ToolRuntimeError::InvalidSessionId(msg)
         | ToolRuntimeError::InvalidArguments(msg)
         | ToolRuntimeError::UnknownTool(msg) => RemoteError::Transport(msg),
@@ -748,6 +1158,10 @@ pub(crate) fn map_application_execute_error(error: ApplicationError) -> RemoteEr
             } else if lower == "permission_denied"
                 || lower == "policy_denied"
                 || lower == "readonly_violation"
+                || lower == "ai_write_suspended"
+                || lower == "approval_required"
+                || lower == "approval_not_granted"
+                || lower == "control_authorization_required"
             {
                 RemoteError::PermissionDenied(message)
             } else {

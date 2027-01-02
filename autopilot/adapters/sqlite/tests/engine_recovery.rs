@@ -4,13 +4,13 @@ use remoteops_autopilot_core::{
     ActionExecutionContext, ActionKind, ActionStatus, ApprovalId, ApprovalRecord, ApprovalSource,
     ApprovalValidationContext, ApprovalValidationError, AutopilotEngine, CircuitBreakerLimits,
     Clock, CloseOutcome, ControlConfirmation, CostEstimate, CreateTicketRequest, DeviceId,
-    EngineError, EphemeralAccessCode, ModelCallOutcome, ModelCapabilities, ModelDataScope,
-    ModelError, ModelProfileId, ModelProvider, ModelRequest, ModelResponse, ModelUsage, PairResult,
-    PermissionLevel, PolicyRuleSet, ReasoningEffort, RemoteAccessCode, RemoteActionRequest,
-    RemoteActionResult, RemoteCapabilities, RemoteChannelKind, RemoteError, RemoteExecutor,
-    RemoteInteractionState, RemoteSessionStatus, SessionGeneration, SessionId, StepOutcome,
-    TOOL_FINISH_TICKET, TOOL_REMOTE_ACTION, TicketStatus, TicketStore, ToolCallRequest,
-    WaitingReason, compute_action_fingerprint, validate_approval,
+    EngineError, EphemeralAccessCode, ExecutionGrant, ModelCallOutcome, ModelCapabilities,
+    ModelDataScope, ModelError, ModelProfileId, ModelProvider, ModelRequest, ModelResponse,
+    ModelUsage, PairResult, PermissionLevel, PolicyRuleSet, ReasoningEffort, RemoteAccessCode,
+    RemoteActionRequest, RemoteActionResult, RemoteCapabilities, RemoteChannelKind, RemoteError,
+    RemoteExecutor, RemoteInteractionState, RemoteSessionStatus, SessionGeneration, SessionId,
+    StepOutcome, TOOL_FINISH_TICKET, TOOL_REMOTE_ACTION, TicketStatus, TicketStore,
+    ToolCallRequest, WaitingReason, compute_action_fingerprint, validate_approval,
 };
 use remoteops_autopilot_sqlite::SqliteTicketStore;
 use serde_json::json;
@@ -243,6 +243,15 @@ impl RemoteExecutor for MockRemote {
             summary: format!("已执行 {}", request.tool_name),
             attachments: Vec::new(),
         })
+    }
+
+    async fn execute_authorized(
+        &self,
+        ctx: ActionExecutionContext,
+        request: RemoteActionRequest,
+        _grant: Option<ExecutionGrant>,
+    ) -> Result<RemoteActionResult, RemoteError> {
+        self.execute(ctx, request).await
     }
 
     async fn cancel(
@@ -629,6 +638,7 @@ async fn scenario_b_phase1_crash_after_consuming_approval(
         action_fingerprint: fingerprint,
         source: ApprovalSource::DesktopHuman,
         approver_id: Some("lead-ops".to_owned()),
+        external_ref: None,
         issued_at: clock.now() - Duration::seconds(2),
         expires_at: clock.now() + Duration::seconds(300),
         consumed_at: None,

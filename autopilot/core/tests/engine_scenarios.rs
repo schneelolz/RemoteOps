@@ -796,6 +796,7 @@ fn build_approval(
         action_fingerprint: fp.clone(),
         source: ApprovalSource::DesktopHuman,
         approver_id: Some("alice".to_owned()),
+        external_ref: None,
         issued_at: now - Duration::seconds(5),
         expires_at: now + Duration::seconds(120),
         consumed_at: None,
@@ -2597,4 +2598,190 @@ async fn scenario_22_confirm_context_selection_enforces_candidate_boundary() {
             ..
         }
     ));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn scenario_phase1_consume_passes_verified_execution_grant_and_redacts_events() {
+    let h = TestHarness::new();
+    let m1 = Arc::new(MockModelProvider::new(
+        "m1",
+        false,
+        ModelDataScope::PrivateCloud,
+        None,
+    ));
+    h.engine
+        .register_model(Arc::clone(&m1) as Arc<dyn remoteops_autopilot_core::ModelProvider>);
+    h.remote.bind_code_to_device("CODE-GRANT-01", "dev-grant");
+
+    let write_args = json!({
+        "service_name": "Spooler",
+        "action": "restart"
+    });
+    m1.push_tool_call(
+        tool_call(
+            "call-write-ext",
+            TOOL_REMOTE_ACTION,
+            json!({
+                "kind": "write_background",
+                "tool_name": "control_service",
+                "arguments": write_args,
+                "summary": "受控重启打印服务"
+            }),
+        ),
+        500,
+        0,
+    );
+    m1.push_tool_call(
+        tool_call(
+            "call-write-single",
+            TOOL_REMOTE_ACTION,
+            json!({
+                "kind": "write_background",
+                "tool_name": "terminate_process",
+                "arguments": { "process_id": 4242 },
+                "summary": "受控终止异常进程"
+            }),
+        ),
+        500,
+        0,
+    );
+
+    let ticket = h
+        .engine
+        .create_ticket(base_ticket_request("m1", PermissionLevel::ExternalApproval))
+        .await
+        .expect("create");
+    h.engine
+        .submit_access_code(
+            &ticket.ticket_id,
+            EphemeralAccessCode::new(
+                RemoteAccessCode::parse("CODE-GRANT-01").expect("code"),
+                h.clock.now() + Duration::seconds(600),
+                3,
+            ),
+        )
+        .await
+        .expect("submit code");
+
+    // 第 1 个写操作：等待审批 -> 提交带 external_ref 的 DesktopHuman 审批 -> 核验传入 ExternalApproval grant。
+    let wait1 = h.engine.step(&ticket.ticket_id).await.expect("wait1");
+    assert!(matches!(
+        wait1,
+        StepOutcome::Waiting {
+            reason: WaitingReason::NeedApproval,
+            ..
+        }
+    ));
+    let act1 = h
+        .store
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions")[0]
+        .clone();
+    let fp1 =
+        compute_action_fingerprint(ActionKind::WriteBackground, "control_service", &write_args);
+    let raw_ext_ref = "relay-ext-approval-ref-0001";
+    let mut appr1 = build_approval(
+        "appr-ext-01",
+        &act1,
+        act1.session_id.as_ref().expect("sess"),
+        act1.session_generation.expect("gen"),
+        &fp1,
+        h.clock.now(),
+    );
+    appr1.source = ApprovalSource::DesktopHuman;
+    appr1.external_ref = Some(raw_ext_ref.to_owned());
+    h.engine
+        .submit_approval(&ticket.ticket_id, appr1)
+        .await
+        .expect("submit ext approval");
+
+    let step1 = h.engine.step(&ticket.ticket_id).await.expect("exec1");
+    assert!(matches!(step1, StepOutcome::Progressed { .. }));
+
+    // 第 2 个写操作：提交 AuthenticatedHumanChannel 无 external_ref -> 核验传入 SingleApproval grant。
+    let wait2 = h.engine.step(&ticket.ticket_id).await.expect("wait2");
+    assert!(matches!(
+        wait2,
+        StepOutcome::Waiting {
+            reason: WaitingReason::NeedApproval,
+            ..
+        }
+    ));
+    let act2 = h
+        .store
+        .list_actions(&ticket.ticket_id)
+        .await
+        .expect("actions")[1]
+        .clone();
+    let fp2 = compute_action_fingerprint(
+        ActionKind::WriteBackground,
+        "terminate_process",
+        &json!({ "process_id": 4242 }),
+    );
+    let mut appr2 = build_approval(
+        "appr-single-02",
+        &act2,
+        act2.session_id.as_ref().expect("sess"),
+        act2.session_generation.expect("gen"),
+        &fp2,
+        h.clock.now(),
+    );
+    appr2.source = ApprovalSource::AuthenticatedHumanChannel {
+        channel_id: "ops-im".to_owned(),
+    };
+    appr2.external_ref = None;
+    h.engine
+        .submit_approval(&ticket.ticket_id, appr2)
+        .await
+        .expect("submit single approval");
+
+    let step2 = h.engine.step(&ticket.ticket_id).await.expect("exec2");
+    assert!(matches!(step2, StepOutcome::Progressed { .. }));
+
+    let grants = h.remote.executed_grants();
+    assert_eq!(grants.len(), 2);
+    let g1 = grants[0]
+        .as_ref()
+        .expect("第 1 次写执行必须携带 ExternalApproval grant");
+    assert_eq!(
+        g1.basis,
+        remoteops_autopilot_core::ExecutionGrantBasis::ExternalApproval
+    );
+    assert_eq!(g1.external_ref.as_deref(), Some(raw_ext_ref));
+    assert_eq!(g1.action_fingerprint, fp1);
+
+    let g2 = grants[1]
+        .as_ref()
+        .expect("第 2 次写执行必须携带 SingleApproval grant");
+    assert_eq!(
+        g2.basis,
+        remoteops_autopilot_core::ExecutionGrantBasis::SingleApproval
+    );
+    assert_eq!(g2.external_ref, None);
+    assert_eq!(g2.action_fingerprint, fp2);
+
+    // 核验所有事件与 Checkpoint 绝不泄露原始 external_ref 明文。
+    let events = h
+        .store
+        .list_events(&ticket.ticket_id, None, 200)
+        .await
+        .expect("events");
+    let events_json = serde_json::to_string(&events).expect("serialize events");
+    assert!(
+        !events_json.contains(raw_ext_ref),
+        "工单事件流绝不得泄露 external_ref 明文"
+    );
+    let cp = h
+        .store
+        .load_checkpoint(&ticket.ticket_id)
+        .await
+        .expect("cp")
+        .expect("exists");
+    let cp_json = serde_json::to_string(&cp).expect("serialize cp");
+    assert!(
+        !cp_json.contains(raw_ext_ref),
+        "Checkpoint 绝不得泄露 external_ref 明文"
+    );
 }

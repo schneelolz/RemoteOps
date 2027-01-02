@@ -16,6 +16,9 @@ pub enum ToolRuntimeError {
     /// 通用分派入口收到了未注册的工具名称。
     #[error("未注册的工具：{0}")]
     UnknownTool(String),
+    /// 受控写工具未通过授权入口调用。
+    #[error("受控写工具 {0} 必须携带显式授权凭证并通过受控入口调用")]
+    AuthorizationRequired(String),
     /// 当前连接列表中找不到指定的 `session_id`。
     #[error("未找到 session_id")]
     SessionNotFound,

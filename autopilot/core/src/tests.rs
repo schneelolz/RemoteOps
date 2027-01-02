@@ -5,16 +5,18 @@ use crate::{
     AttachmentRef, BudgetSpent, CHECKPOINT_SCHEMA_VERSION, Checkpoint, CircuitBreakerDecision,
     CircuitBreakerLimits, CloseOutcome, CommitStepRequest, CommitStepResult, ContextProvider,
     ContextRef, ControlConfirmation, CostEstimate, DEFAULT_MAX_CONSECUTIVE_SAME_ERRORS, DeviceId,
-    EphemeralAccessCode, EventSeq, HardStopReason, HumanResolutionConfirmation, IdError,
-    IdempotencyKey, MAX_REMOTE_ACCESS_CODE_BYTES, ModelCallOutcome, ModelCapabilities,
-    ModelDataScope, ModelProfileId, ModelProvider, ModelResponse, ModelUsage, Notifier,
-    PendingActionSnapshot, PermissionLevel, PolicyDecision, PolicyDenyReason, PolicyRuleSet,
-    ReasoningEffort, ReleaseOutcome, RemoteAccessCode, RemoteChannelKind, RemoteError,
-    RemoteExecutor, RemoteSessionRecord, RemoteSessionStatus, Revision, RunId, SessionGeneration,
-    SessionId, StoreError, TicketId, TicketRecord, TicketStatus, TicketStore, TopUpReason,
-    VerifiedFact, WaitingReason, apply_round_top_up, evaluate_action_permission,
-    evaluate_circuit_breakers, has_unreconciled_unknown_write, merge_effective_policy,
-    record_error_observation, unreconciled_unknown_writes, validate_approval,
+    EphemeralAccessCode, EventSeq, ExecutionGrant, ExecutionGrantBasis, HardStopReason,
+    HumanResolutionConfirmation, IdError, IdempotencyKey, MAX_REMOTE_ACCESS_CODE_BYTES,
+    ModelCallOutcome, ModelCapabilities, ModelDataScope, ModelProfileId, ModelProvider,
+    ModelResponse, ModelUsage, Notifier, PairResult, PendingActionSnapshot, PermissionLevel,
+    PolicyDecision, PolicyDenyReason, PolicyRuleSet, ReasoningEffort, ReleaseOutcome,
+    RemoteAccessCode, RemoteActionRequest, RemoteActionResult, RemoteCapabilities,
+    RemoteChannelKind, RemoteError, RemoteExecutor, RemoteInteractionState, RemoteSessionRecord,
+    RemoteSessionStatus, Revision, RunId, SessionGeneration, SessionId, StoreError, TicketId,
+    TicketRecord, TicketStatus, TicketStore, TopUpReason, VerifiedFact, WaitingReason,
+    apply_round_top_up, evaluate_action_permission, evaluate_circuit_breakers,
+    has_unreconciled_unknown_write, merge_effective_policy, record_error_observation,
+    unreconciled_unknown_writes, validate_approval,
 };
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use serde_json::json;
@@ -69,6 +71,7 @@ fn make_approval_and_ctx(now: DateTime<Utc>) -> (ApprovalRecord, ApprovalValidat
         action_fingerprint: fingerprint.clone(),
         source: ApprovalSource::DesktopHuman,
         approver_id: Some("operator-alice".to_owned()),
+        external_ref: None,
         issued_at: now - Duration::seconds(10),
         expires_at: now + Duration::seconds(300),
         consumed_at: None,
@@ -1236,4 +1239,252 @@ fn remote_and_store_port_contracts_cover_errors_and_atomic_commit_boundary() {
 
     let clock = crate::SystemClock;
     let _now = crate::Clock::now(&clock);
+}
+
+// ============================================================================
+// 8. ExecutionGrant 与 ApprovalRecord.external_ref 边界核验
+// ============================================================================
+
+#[test]
+fn execution_grant_debug_redacts_external_ref_and_enforces_basis_invariants() {
+    let now = fixed_time();
+    let (mut record, ctx) = make_approval_and_ctx(now);
+
+    // 1. 历史不含 external_ref 字段的旧 JSON 100% 向后兼容反序列化。
+    let legacy_json = json!({
+        "approval_id": "appr-legacy-01",
+        "action_id": record.action_id,
+        "idempotency_key": record.idempotency_key,
+        "session_id": record.session_id,
+        "session_generation": record.session_generation,
+        "action_fingerprint": record.action_fingerprint,
+        "source": { "type": "desktop_human" },
+        "approver_id": "ops-user",
+        "issued_at": record.issued_at,
+        "expires_at": record.expires_at,
+        "consumed_at": null
+    });
+    let deserialized: ApprovalRecord =
+        serde_json::from_value(legacy_json).expect("历史 JSON 缺少 external_ref 必须可反序列化");
+    assert_eq!(deserialized.external_ref, None);
+    let legacy_grant = deserialized
+        .to_execution_grant(None)
+        .expect("历史记录无 external_ref 应映射为 SingleApproval");
+    assert_eq!(legacy_grant.basis, ExecutionGrantBasis::SingleApproval);
+    assert_eq!(legacy_grant.external_ref, None);
+    assert!(format!("{legacy_grant:?}").contains("external_ref: None"));
+
+    // 2. DesktopHuman + 非空 external_ref -> ExternalApproval，且 Debug 必须脱敏。
+    let raw_ref = "relay-approval-ref-demo-0001";
+    record.source = ApprovalSource::DesktopHuman;
+    record.external_ref = Some(format!("  {raw_ref}  "));
+    validate_approval(&record, &ctx).expect("非空 external_ref 应通过审批校验");
+
+    let ext_grant = record
+        .to_execution_grant(None)
+        .expect("DesktopHuman + external_ref 应映射为 ExternalApproval");
+    assert_eq!(ext_grant.basis, ExecutionGrantBasis::ExternalApproval);
+    assert_eq!(ext_grant.external_ref.as_deref(), Some(raw_ref));
+
+    let grant_debug = format!("{ext_grant:?}");
+    assert!(grant_debug.contains("Some(\"[REDACTED]\")"));
+    assert!(!grant_debug.contains(raw_ref));
+
+    let record_debug = format!("{record:?}");
+    assert!(record_debug.contains("Some(\"[REDACTED]\")"));
+    assert!(!record_debug.contains(raw_ref));
+
+    // 3. AuthenticatedHumanChannel / ExternalSystem 无 external_ref -> SingleApproval。
+    record.external_ref = None;
+    for source in [
+        ApprovalSource::AuthenticatedHumanChannel {
+            channel_id: "im-ops-room".to_owned(),
+        },
+        ApprovalSource::ExternalSystem {
+            system_id: "ticket-center".to_owned(),
+        },
+    ] {
+        record.source = source;
+        let single_grant = record
+            .to_execution_grant(None)
+            .expect("无 external_ref 应映射为 SingleApproval");
+        assert_eq!(single_grant.basis, ExecutionGrantBasis::SingleApproval);
+        assert_eq!(single_grant.external_ref, None);
+        // 显式要求 ExternalApproval 但缺少 external_ref -> 硬拒绝。
+        assert!(matches!(
+            record.to_execution_grant(Some(ExecutionGrantBasis::ExternalApproval)),
+            Err(ApprovalValidationError::InvalidExternalRef { .. })
+        ));
+    }
+
+    // 4. 严禁 SingleApproval 携带伪造 external_ref，也严禁 ExternalApproval 缺少或空白 external_ref。
+    assert!(matches!(
+        ExecutionGrant::new(
+            record.approval_id.clone(),
+            ExecutionGrantBasis::SingleApproval,
+            Some(raw_ref.to_owned()),
+            record.action_fingerprint.clone(),
+            record.session_id.clone(),
+            record.session_generation,
+            record.expires_at,
+        ),
+        Err(ApprovalValidationError::InvalidExternalRef { .. })
+    ));
+    assert!(matches!(
+        ExecutionGrant::new(
+            record.approval_id.clone(),
+            ExecutionGrantBasis::ExternalApproval,
+            None,
+            record.action_fingerprint.clone(),
+            record.session_id.clone(),
+            record.session_generation,
+            record.expires_at,
+        ),
+        Err(ApprovalValidationError::InvalidExternalRef { .. })
+    ));
+    assert!(matches!(
+        ExecutionGrant::new(
+            record.approval_id.clone(),
+            ExecutionGrantBasis::ExternalApproval,
+            Some("   ".to_owned()),
+            record.action_fingerprint.clone(),
+            record.session_id.clone(),
+            record.session_generation,
+            record.expires_at,
+        ),
+        Err(ApprovalValidationError::InvalidExternalRef { .. })
+    ));
+
+    // 5. validate_approval 也拦截空白 external_ref。
+    record.external_ref = Some("   ".to_owned());
+    assert!(matches!(
+        validate_approval(&record, &ctx),
+        Err(ApprovalValidationError::InvalidExternalRef { .. })
+    ));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn default_execute_authorized_allows_readonly_and_fail_closes_writes() {
+    struct ReadonlyOnlyStub;
+
+    #[async_trait::async_trait]
+    impl RemoteExecutor for ReadonlyOnlyStub {
+        fn validate_access_code(&self, _: &RemoteAccessCode) -> Result<(), RemoteError> {
+            Ok(())
+        }
+        async fn pair(
+            &self,
+            _: &RemoteAccessCode,
+            _: Option<&str>,
+        ) -> Result<PairResult, RemoteError> {
+            Err(RemoteError::Transport("unused".to_owned()))
+        }
+        async fn capabilities(
+            &self,
+            _: &SessionId,
+            _: SessionGeneration,
+        ) -> Result<RemoteCapabilities, RemoteError> {
+            Err(RemoteError::Transport("unused".to_owned()))
+        }
+        async fn interaction_state(
+            &self,
+            _: &SessionId,
+            _: SessionGeneration,
+        ) -> Result<RemoteInteractionState, RemoteError> {
+            Ok(RemoteInteractionState::default())
+        }
+        async fn execute(
+            &self,
+            _: ActionExecutionContext,
+            request: RemoteActionRequest,
+        ) -> Result<RemoteActionResult, RemoteError> {
+            Ok(RemoteActionResult {
+                output: json!({ "tool": request.tool_name }),
+                summary: "ok".to_owned(),
+                attachments: Vec::new(),
+            })
+        }
+        async fn cancel(
+            &self,
+            _: &ActionExecutionContext,
+        ) -> Result<ControlConfirmation, RemoteError> {
+            Ok(ControlConfirmation::Uncertain {
+                reason: "unused".to_owned(),
+            })
+        }
+        async fn emergency_stop(
+            &self,
+            _: &SessionId,
+            _: SessionGeneration,
+            _: &str,
+        ) -> Result<ControlConfirmation, RemoteError> {
+            Ok(ControlConfirmation::Uncertain {
+                reason: "unused".to_owned(),
+            })
+        }
+        async fn release(
+            &self,
+            _: &SessionId,
+            _: SessionGeneration,
+        ) -> Result<ControlConfirmation, RemoteError> {
+            Ok(ControlConfirmation::Uncertain {
+                reason: "unused".to_owned(),
+            })
+        }
+    }
+
+    let stub = ReadonlyOnlyStub;
+    let ctx = ActionExecutionContext {
+        action_id: ActionId::new("act-1").expect("id"),
+        idempotency_key: IdempotencyKey::new("idem-1").expect("id"),
+        target_device_id: DeviceId::new("dev-1").expect("id"),
+        session_id: SessionId::new("sess-1").expect("id"),
+        session_generation: SessionGeneration::new(1),
+    };
+
+    let ro = stub
+        .execute_authorized(
+            ctx.clone(),
+            RemoteActionRequest {
+                kind: ActionKind::ReadOnly,
+                tool_name: "list_services".to_owned(),
+                arguments: json!({}),
+                timeout_ms: None,
+            },
+            None,
+        )
+        .await
+        .expect("默认 execute_authorized 必须兼容只读动作");
+    assert_eq!(ro.output["tool"], "list_services");
+
+    let write_err = stub
+        .execute_authorized(
+            ctx.clone(),
+            RemoteActionRequest {
+                kind: ActionKind::WriteBackground,
+                tool_name: "control_service".to_owned(),
+                arguments: json!({}),
+                timeout_ms: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("默认 execute_authorized 对写操作必须 fail-closed");
+    assert!(matches!(write_err, RemoteError::PermissionDenied(_)));
+
+    let gui_err = stub
+        .execute_authorized(
+            ctx,
+            RemoteActionRequest {
+                kind: ActionKind::GuiInput,
+                tool_name: "type_text".to_owned(),
+                arguments: json!({}),
+                timeout_ms: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("默认 execute_authorized 对 GUI 输入必须 fail-closed");
+    assert!(matches!(gui_err, RemoteError::PermissionDenied(_)));
 }

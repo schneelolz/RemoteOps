@@ -1,7 +1,7 @@
 //! 远端按需配对、两阶段原子提交执行、崩溃恢复与人机并行防呆子模块。
 
 use crate::action::{ActionKind, ActionRecord, ActionStatus};
-use crate::approval::{ApprovalRecord, ApprovalValidationContext};
+use crate::approval::{ApprovalRecord, ApprovalValidationContext, ExecutionGrant};
 use crate::checkpoint::VerifiedFact;
 use crate::engine::events::{
     ActionStateChangedPayload, EVENT_ACTION_PLANNED, EVENT_ACTION_STATE_CHANGED,
@@ -466,9 +466,15 @@ impl AutopilotEngine {
             return Ok(outcome);
         }
 
-        self.phase1_commit_executing(loaded, &mut action, &session, consumed_approval, now)
-            .await?;
-        self.phase2_execute_and_converge(loaded, action, planned, session)
+        self.phase1_commit_executing(
+            loaded,
+            &mut action,
+            &session,
+            consumed_approval.as_ref(),
+            now,
+        )
+        .await?;
+        self.phase2_execute_and_converge(loaded, action, planned, session, consumed_approval)
             .await
     }
 
@@ -961,7 +967,7 @@ impl AutopilotEngine {
         loaded: &mut LoadedTicketState,
         action: &mut ActionRecord,
         session: &ActiveSessionHandle,
-        consumed_approval: Option<ApprovalRecord>,
+        consumed_approval: Option<&ApprovalRecord>,
         now: DateTime<Utc>,
     ) -> Result<(), EngineError> {
         let prev_status = action.status;
@@ -1000,7 +1006,7 @@ impl AutopilotEngine {
                 }),
                 now,
             )?);
-            approvals_to_commit.push(consumed);
+            approvals_to_commit.push(consumed.clone());
         }
 
         let _ = self
@@ -1024,6 +1030,7 @@ impl AutopilotEngine {
         action: ActionRecord,
         planned: PlannedActionPayload,
         session: ActiveSessionHandle,
+        consumed_approval: Option<ApprovalRecord>,
     ) -> Result<StepOutcome, EngineError> {
         let exec_ctx = ActionExecutionContext {
             action_id: action.action_id.clone(),
@@ -1033,7 +1040,29 @@ impl AutopilotEngine {
             session_generation: session.session_generation,
         };
         let exec_start = self.clock.now();
-        let exec_res = self.remote.execute(exec_ctx, planned.remote_request).await;
+        let exec_res = if planned.remote_request.kind == ActionKind::ReadOnly {
+            self.remote
+                .execute_authorized(exec_ctx, planned.remote_request, None)
+                .await
+        } else if let Some(consumed) = consumed_approval {
+            match build_verified_execution_grant(
+                &consumed,
+                &planned.remote_request,
+                &exec_ctx,
+                exec_start,
+            ) {
+                Ok(grant) => {
+                    self.remote
+                        .execute_authorized(exec_ctx, planned.remote_request, Some(grant))
+                        .await
+                }
+                Err(err) => Err(err),
+            }
+        } else {
+            self.remote
+                .execute_authorized(exec_ctx, planned.remote_request, None)
+                .await
+        };
         let exec_end = self.clock.now();
         let elapsed = elapsed_ms_between(exec_start, exec_end);
         loaded.checkpoint.budget_spent.round_elapsed_ms = loaded
@@ -1753,6 +1782,39 @@ fn collect_lingering_executing(
     }
 
     Ok((recovered_writes, updated_actions))
+}
+
+fn build_verified_execution_grant(
+    consumed: &ApprovalRecord,
+    request: &RemoteActionRequest,
+    exec_ctx: &ActionExecutionContext,
+    now: DateTime<Utc>,
+) -> Result<ExecutionGrant, RemoteError> {
+    let actual_fingerprint =
+        compute_action_fingerprint(request.kind, &request.tool_name, &request.arguments);
+    if consumed.action_fingerprint != actual_fingerprint {
+        return Err(RemoteError::PermissionDenied(
+            "执行前二次校验失败：审批动作指纹与待执行参数不匹配".to_owned(),
+        ));
+    }
+    if consumed.session_id != exec_ctx.session_id {
+        return Err(RemoteError::PermissionDenied(
+            "执行前二次校验失败：审批绑定的会话 ID 与当前执行上下文不一致".to_owned(),
+        ));
+    }
+    if consumed.session_generation != exec_ctx.session_generation {
+        return Err(RemoteError::PermissionDenied(
+            "执行前二次校验失败：审批绑定的会话代际与当前执行上下文不一致".to_owned(),
+        ));
+    }
+    if now >= consumed.expires_at {
+        return Err(RemoteError::PermissionDenied(
+            "执行前二次校验失败：一次性执行授权凭证已过期".to_owned(),
+        ));
+    }
+    consumed
+        .to_execution_grant(None)
+        .map_err(|err| RemoteError::PermissionDenied(format!("构造执行授权凭证失败：{err}")))
 }
 
 fn extract_active_session(loaded: &LoadedTicketState) -> Result<ActiveSessionHandle, EngineError> {

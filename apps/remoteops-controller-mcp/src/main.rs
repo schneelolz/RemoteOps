@@ -29,18 +29,19 @@ use remoteops_domain::{
     AccessCode, ApprovalId, ControllerInstanceId, ControllerOwnerId, EventPayload, EventSource,
     FileTransferId, PermissionMode, PowerAction, RemoteOperation, RequestId, SerialDataBits,
     SerialExpectRule, SerialFlowControl, SerialLineEnding, SerialParity, SerialSettings,
-    SerialStopBits, SerialTerminalProfile, ServiceAction, SessionId, ShellId, ShellKind,
-    VisualTarget,
+    SerialStopBits, SerialTerminalProfile, SessionId, ShellId, ShellKind, VisualTarget,
 };
 use remoteops_protocol::{
     ControlBasis, ControlProof, ControlSource, ControlStateRequest, ControllerControlMode,
     CredentialEncryptionContext, PROTOCOL_VERSION, SessionControlState, seal_credential,
 };
 use remoteops_tool_runtime::{
-    ActionOutput, ConnectionOutput, ConnectionsOutput, ControlModeOutput, RunReadonlyCommandInput,
-    RuntimeContext, ShellOption as McpShell, TargetInput, TestPortInput as PortInput, ToolRuntime,
-    action_output, connection_output, control_output, error_action_output, is_visual_probe_pending,
-    supports_target_context, unsynced_control_mode_output,
+    ActionOutput, ConnectionOutput, ConnectionsOutput, ControlModeOutput, ControlServiceInput,
+    RemotePathInput, RunControlledCommandInput, RunReadonlyCommandInput, RuntimeContext,
+    ServiceActionInput, ShellOption as McpShell, TargetInput, TerminateProcessInput,
+    TestPortInput as PortInput, ToolRuntime, ToolRuntimeError, WriteAuthorization, action_output,
+    connection_output, control_output, error_action_output, is_visual_probe_pending,
+    supports_target_context, unsynced_control_mode_output, validate_command_timeout_secs,
 };
 use rmcp::{
     Json, RoleServer, ServerHandler, ServiceExt,
@@ -660,12 +661,6 @@ const FILE_CHUNK_BYTES: usize = 1024 * 1024;
 const LARGE_TRANSFER_CONFIRM_BYTES: u64 = 1024 * 1024 * 1024;
 const MAX_TRANSFER_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 
-#[derive(Clone, Debug, Default)]
-struct WriteAuthorization {
-    approval_id: Option<ApprovalId>,
-    proof: Option<ControlProof>,
-}
-
 /// 判定是否已有可复用授权；None 明确表示仍需本次逐项确认。
 fn authorization_without_prompt(
     command_mode: CommandMode,
@@ -989,13 +984,6 @@ struct CloseShellInput {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
-struct RemotePathInput {
-    session_id: String,
-    /// Agent 自己的 `transfer-root` 内的相对文件路径；不能传绝对路径或 `..`。
-    remote_path: String,
-}
-
-#[derive(Debug, Deserialize, JsonSchema)]
 struct MutatingRemotePathInput {
     session_id: String,
     /// Agent 自己的 `transfer-root` 内的相对文件路径；不能传绝对路径或 `..`。
@@ -1083,24 +1071,6 @@ struct ProcessInput {
     session_id: String,
     process_id: u32,
     approval_id: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-enum ServiceActionInput {
-    Start,
-    Stop,
-    Restart,
-}
-
-impl From<ServiceActionInput> for ServiceAction {
-    fn from(value: ServiceActionInput) -> Self {
-        match value {
-            ServiceActionInput::Start => Self::Start,
-            ServiceActionInput::Stop => Self::Stop,
-            ServiceActionInput::Restart => Self::Restart,
-        }
-    }
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -3065,6 +3035,27 @@ impl RemoteOpsMcp {
         let authorization = self
             .authorize_mutation(&context, session_id, &action, input.approval_id)
             .await?;
+        if let ResolvedShell::OneShot(_) = shell {
+            let output = self
+                .tool_runtime()
+                .await?
+                .run_command(
+                    RunControlledCommandInput {
+                        session_id: input.session_id,
+                        shell_id: None,
+                        shell: input.shell,
+                        command: input.command,
+                        timeout_secs,
+                    },
+                    authorization,
+                )
+                .await
+                .map_err(|error| match error {
+                    ToolRuntimeError::Application(app_error) => application_error(app_error),
+                    other => other.to_string(),
+                })?;
+            return Ok(Json(output));
+        }
         let persistent_shell_id = match shell {
             ResolvedShell::Persistent(shell_id, _) => Some(shell_id),
             ResolvedShell::OneShot(_) => None,
@@ -3542,16 +3533,9 @@ impl RemoteOpsMcp {
         &self,
         Parameters(input): Parameters<RemotePathInput>,
     ) -> Result<Json<ActionOutput>, String> {
-        self.execute_simple(
-            input.session_id,
-            RemoteOperation::GetFileMetadata {
-                remote_path: input.remote_path,
-                include_sha256: true,
-            },
-            None,
-            None,
-        )
-        .await
+        let session_id = parse_session_id(&input.session_id)?;
+        let runtime = self.tool_runtime().await?;
+        map_runtime_action_result(session_id, runtime.get_file_metadata(input).await)
     }
 
     #[tool(
@@ -3633,8 +3617,9 @@ impl RemoteOpsMcp {
         &self,
         Parameters(input): Parameters<TargetInput>,
     ) -> Result<Json<ActionOutput>, String> {
-        self.execute_simple(input.session_id, RemoteOperation::ListProcesses, None, None)
-            .await
+        let session_id = parse_session_id(&input.session_id)?;
+        let runtime = self.tool_runtime().await?;
+        map_runtime_action_result(session_id, runtime.list_processes(input).await)
     }
 
     #[tool(
@@ -3657,15 +3642,19 @@ impl RemoteOpsMcp {
         let authorization = self
             .authorize_mutation(&context, session_id, "终止进程", input.approval_id)
             .await?;
-        self.execute_authorized(
+        let runtime = self.tool_runtime().await?;
+        map_runtime_action_result(
             session_id,
-            RemoteOperation::TerminateProcess {
-                process_id: input.process_id,
-            },
-            authorization,
-            None,
+            runtime
+                .terminate_process(
+                    TerminateProcessInput {
+                        session_id: input.session_id,
+                        process_id: input.process_id,
+                    },
+                    authorization,
+                )
+                .await,
         )
-        .await
     }
 
     #[tool(
@@ -3683,8 +3672,9 @@ impl RemoteOpsMcp {
         &self,
         Parameters(input): Parameters<TargetInput>,
     ) -> Result<Json<ActionOutput>, String> {
-        self.execute_simple(input.session_id, RemoteOperation::ListServices, None, None)
-            .await
+        let session_id = parse_session_id(&input.session_id)?;
+        let runtime = self.tool_runtime().await?;
+        map_runtime_action_result(session_id, runtime.list_services(input).await)
     }
 
     #[tool(
@@ -3707,16 +3697,20 @@ impl RemoteOpsMcp {
         let authorization = self
             .authorize_mutation(&context, session_id, "服务控制", input.approval_id)
             .await?;
-        self.execute_authorized(
+        let runtime = self.tool_runtime().await?;
+        map_runtime_action_result(
             session_id,
-            RemoteOperation::ControlService {
-                service_name: input.service_name,
-                action: input.action.into(),
-            },
-            authorization,
-            None,
+            runtime
+                .control_service(
+                    ControlServiceInput {
+                        session_id: input.session_id,
+                        service_name: input.service_name,
+                        action: input.action,
+                    },
+                    authorization,
+                )
+                .await,
         )
-        .await
     }
 
     #[tool(
@@ -5441,13 +5435,16 @@ enum ResolvedShell {
     OneShot(ShellKind),
 }
 
-fn validate_command_timeout_secs(timeout_secs: Option<u64>) -> Result<Option<u64>, String> {
-    match timeout_secs {
-        None => Ok(None),
-        Some(seconds @ 1..=600) => Ok(Some(seconds)),
-        Some(seconds) => Err(format!(
-            "timeout_secs 无效（收到 {seconds}）：单次命令超时必须在 1..=600 秒之间"
-        )),
+fn map_runtime_action_result(
+    session_id: SessionId,
+    result: Result<ActionOutput, ToolRuntimeError>,
+) -> Result<Json<ActionOutput>, String> {
+    match result {
+        Ok(output) => Ok(Json(output)),
+        Err(ToolRuntimeError::Application(error)) => {
+            Ok(Json(error_action_output(session_id, error)))
+        }
+        Err(other) => Err(other.to_string()),
     }
 }
 

@@ -99,6 +99,7 @@ fn make_approval(
         action_fingerprint: action.fingerprint.clone(),
         source: ApprovalSource::DesktopHuman,
         approver_id: Some("operator-1".to_owned()),
+        external_ref: None,
         issued_at,
         expires_at: issued_at + Duration::seconds(300),
         consumed_at,
