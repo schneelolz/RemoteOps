@@ -1,19 +1,19 @@
-//! `SQLite` 连接参数初始化、9 张核心表与 `step_commits` Schema 迁移定义。
+//! `SQLite` 连接参数初始化、核心表、`step_commits` 与通知外发 Schema 迁移定义。
 //!
-//! 结构红线：所有表结构严禁包含任何远端控制码明文列。
+//! 结构红线：所有表结构严禁包含任何远端控制码明文列或外部推送密钥/URL 列。
 
 use crate::error::SqliteStoreError;
-use rusqlite::{Connection, OptionalExtension as _, TransactionBehavior};
+use rusqlite::{Connection, OptionalExtension as _, Transaction, TransactionBehavior, params};
 use std::time::Duration;
 
 /// 当前 `SQLite` Schema 版本号（存入 `PRAGMA user_version`）。
-pub const SCHEMA_VERSION: u32 = 1;
+pub const SCHEMA_VERSION: u32 = 2;
 
 /// 默认 `SQLite` 写锁等待超时（毫秒），与 `PRAGMA busy_timeout = 5000` 对齐。
 pub const DEFAULT_BUSY_TIMEOUT_MS: u64 = 5_000;
 
-/// M2-A1 建齐的 9 张主表与 1 张幂等提交索引表名称清单。
-pub const ALL_TABLE_NAMES: [&str; 10] = [
+/// Autopilot `SQLite` 持久化建齐的 11 张表名称清单。
+pub const ALL_TABLE_NAMES: [&str; 11] = [
     "tickets",
     "ticket_events",
     "checkpoints",
@@ -24,6 +24,7 @@ pub const ALL_TABLE_NAMES: [&str; 10] = [
     "models",
     "context_sources",
     "notification_outbox",
+    "ticket_notification_policies",
 ];
 
 const SCHEMA_V1_DDL: &str = r"
@@ -192,6 +193,17 @@ CREATE INDEX IF NOT EXISTS idx_notification_outbox_ticket
     ON notification_outbox (ticket_id, created_at);
 ";
 
+const SCHEMA_V2_POLICY_DDL: &str = r"
+-- 10. 工单级通知订阅与静音策略表（M3-C 新增，仅保存通道 ID 列表与静音标记，绝不含密钥或 URL）
+CREATE TABLE IF NOT EXISTS ticket_notification_policies (
+    ticket_id TEXT PRIMARY KEY NOT NULL,
+    muted INTEGER NOT NULL DEFAULT 0 CHECK (muted IN (0, 1)),
+    channels_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    FOREIGN KEY (ticket_id) REFERENCES tickets(ticket_id) ON DELETE CASCADE
+);
+";
+
 /// 配置 `SQLite` 连接运行参数（`busy_timeout`、`foreign_keys`、`journal_mode`、`synchronous`）。
 pub(crate) fn configure_connection(
     conn: &Connection,
@@ -214,7 +226,7 @@ pub(crate) fn configure_connection(
     Ok(())
 }
 
-/// 基于 `PRAGMA user_version` 在 `BEGIN IMMEDIATE` 事务内执行幂等 Schema 迁移。
+/// 基于 `PRAGMA user_version` 在 `BEGIN IMMEDIATE` 事务内执行幂等 Schema 迁移（兼容 `v0 -> v2` 与 `v1 -> v2`）。
 pub(crate) fn migrate(conn: &mut Connection) -> Result<(), SqliteStoreError> {
     let current = read_user_version(conn)?;
     if current > SCHEMA_VERSION {
@@ -238,10 +250,61 @@ pub(crate) fn migrate(conn: &mut Connection) -> Result<(), SqliteStoreError> {
     }
     if in_tx_version == 0 {
         tx.execute_batch(SCHEMA_V1_DDL)?;
+        apply_v1_to_v2_tx(&tx)?;
+        tx.pragma_update(None, "user_version", i64::from(SCHEMA_VERSION))?;
+    } else if in_tx_version == 1 {
+        tx.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_tickets_updated_id ON tickets (updated_at DESC, ticket_id DESC);",
+        )?;
+        apply_v1_to_v2_tx(&tx)?;
         tx.pragma_update(None, "user_version", i64::from(SCHEMA_VERSION))?;
     }
     tx.commit()?;
     Ok(())
+}
+
+fn apply_v1_to_v2_tx(tx: &Transaction<'_>) -> Result<(), SqliteStoreError> {
+    tx.execute_batch(SCHEMA_V2_POLICY_DDL)?;
+
+    if !table_has_column(tx, "notification_outbox", "delivery_id")? {
+        tx.execute_batch(
+            "ALTER TABLE notification_outbox ADD COLUMN delivery_id TEXT NOT NULL DEFAULT '';",
+        )?;
+    }
+
+    let missing_ids: Vec<i64> = {
+        let mut stmt =
+            tx.prepare("SELECT outbox_id FROM notification_outbox WHERE delivery_id = ''")?;
+        stmt.query_map([], |row| row.get::<_, i64>(0))?
+            .collect::<Result<Vec<_>, _>>()?
+    };
+    for outbox_id in missing_ids {
+        let stable_delivery_id = format!("dlv-migrated-{outbox_id}");
+        tx.execute(
+            "UPDATE notification_outbox SET delivery_id = ?2 WHERE outbox_id = ?1",
+            params![outbox_id, stable_delivery_id],
+        )?;
+    }
+
+    tx.execute_batch(
+        "CREATE UNIQUE INDEX IF NOT EXISTS idx_notification_outbox_delivery_id
+            ON notification_outbox (delivery_id)
+            WHERE delivery_id != '';",
+    )?;
+    Ok(())
+}
+
+fn table_has_column(
+    conn: &Connection,
+    table_name: &str,
+    column_name: &str,
+) -> Result<bool, SqliteStoreError> {
+    let sql = format!("PRAGMA table_info({table_name})");
+    let mut stmt = conn.prepare(&sql)?;
+    let cols = stmt
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(cols.iter().any(|col| col == column_name))
 }
 
 fn ensure_v1_additive_indexes(conn: &mut Connection) -> Result<(), SqliteStoreError> {

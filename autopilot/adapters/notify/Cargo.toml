@@ -1,0 +1,34 @@
+[package]
+name = "remoteops-autopilot-notify"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Autopilot 可选外部通知适配器：SQLite Outbox、防 SSRF/DNS-Rebinding 安全投递、HMAC Webhook 与 Telegram 通道"
+
+[dependencies]
+remoteops-autopilot-core = { path = "../../core" }
+remoteops-autopilot-sqlite = { path = "../sqlite" }
+async-trait.workspace = true
+chrono.workspace = true
+hex.workspace = true
+hmac.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

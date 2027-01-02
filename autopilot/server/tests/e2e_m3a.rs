@@ -33,6 +33,7 @@ use remoteops_autopilot_core::{
     PermissionLevel, PolicyRuleSet, ReasoningEffort, RemoteExecutor, RemoteSessionStatus,
     SystemClock, TicketCatalog, TicketStatus, TicketStore, WaitingReason,
 };
+use remoteops_autopilot_notify::NotificationRegistry;
 use remoteops_autopilot_remoteops::{
     AttachmentLoader, ModelPricing, RemoteOpsExecutor, RemoteOpsModelProvider,
     RemoteOpsModelProviderConfig,
@@ -436,6 +437,8 @@ impl M3aHarness {
             default_circuit_breaker_limits: opts.limits,
             relay_configured,
             allow_controlled_writes: false,
+            notification_store: None,
+            notification_registry: Arc::new(NotificationRegistry::new()),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");
@@ -1812,6 +1815,7 @@ async fn m3a_e2e_06_zero_leak_audit_across_debug_http_sse_and_sqlite() {
         default_reasoning_effort: Some(ReasoningEffort::Low),
         relay: None,
         context_sources: Vec::new(),
+        notifications: remoteops_autopilot_server::NotificationsConfig::default(),
     };
     let cfg_debug = format!("{cfg:?}");
     assert!(!cfg_debug.contains(secret_api_key));

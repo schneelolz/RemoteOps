@@ -4,9 +4,9 @@
 
 ## 核心特性
 
-- **SQLite WAL 与幂等迁移**：文件模式自动启用 `PRAGMA foreign_keys = ON`、`PRAGMA journal_mode = WAL`、`PRAGMA synchronous = NORMAL` 与 `PRAGMA busy_timeout = 5000`，基于 `PRAGMA user_version` 进行幂等 Schema 初始化。
-- **9 张核心表 + 幂等提交索引表**：落盘运转核心表（`tickets`、`ticket_events`、`checkpoints`、`actions_and_approvals`、`remote_sessions`）与轻量索引表 `step_commits`，同时预建 4 张配置/外发表（`users`、`models`、`context_sources`、`notification_outbox`），表结构严禁包含任何远端控制码明文列。
-- **崩溃一致性与零部分写入**：`create_ticket` 与 `commit_step` 均采用 `BEGIN IMMEDIATE` 单事务边界，任一不变量校验失败自动整事务回滚。
+- **SQLite WAL 与幂等迁移**：文件模式自动启用 `PRAGMA foreign_keys = ON`、`PRAGMA journal_mode = WAL`、`PRAGMA synchronous = NORMAL` 与 `PRAGMA busy_timeout = 5000`，基于 `PRAGMA user_version` 进行幂等 Schema 初始化（支持 `v0 -> v2` 与 `v1 -> v2` 平滑升级）。
+- **11 张核心与通知外发表**：落盘运转核心表（`tickets`、`ticket_events`、`checkpoints`、`actions_and_approvals`、`remote_sessions`）、幂等提交索引表 `step_commits`、配置表（`users`、`models`、`context_sources`）以及通知持久化表（`notification_outbox`、`ticket_notification_policies`），表结构严禁包含任何远端控制码明文列或外部推送密钥/URL 列。
+- **崩溃一致性与零部分写入**：`create_ticket`、`commit_step` 与通知发件箱入队/状态迁移均采用 `BEGIN IMMEDIATE` 单事务边界，任一不变量校验失败自动整事务回滚。
 
 ## 许可证与零 AGPL 依赖边界
 

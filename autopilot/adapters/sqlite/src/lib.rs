@@ -13,6 +13,7 @@
 
 mod codec;
 mod error;
+mod notifications;
 mod schema;
 mod store;
 
@@ -20,6 +21,10 @@ mod store;
 mod tests;
 
 pub use error::SqliteStoreError;
+pub use notifications::{
+    MAX_TICKET_NOTIFICATION_LIMIT, NewNotificationOutboxEntry, NotificationOutboxEntry,
+    OutboxStatus, TicketNotificationPolicy,
+};
 pub use schema::{ALL_TABLE_NAMES, DEFAULT_BUSY_TIMEOUT_MS, SCHEMA_VERSION};
 
 use async_trait::async_trait;
@@ -113,6 +118,120 @@ impl SqliteTicketStore {
         ticket_id: &TicketId,
     ) -> Result<Vec<RemoteSessionHistoryEntry>, StoreError> {
         self.with_conn(|conn| store::list_remote_session_history_tx(conn, ticket_id))
+    }
+
+    /// 持久化写入或更新单工单通知订阅策略（校验目标工单存在，防孤立写入）。
+    ///
+    /// # Errors
+    ///
+    /// 当目标工单不存在、通道 ID 非法或底层 `SQLite` 写入失败时返回 [`StoreError`]。
+    pub fn set_ticket_notification_policy(
+        &self,
+        policy: &TicketNotificationPolicy,
+    ) -> Result<(), StoreError> {
+        self.with_conn(|conn| notifications::set_ticket_notification_policy_tx(conn, policy))
+    }
+
+    /// 读取单工单持久化通知订阅策略（未显式配置时返回 `Ok(None)`）。
+    ///
+    /// # Errors
+    ///
+    /// 当底层 `SQLite` 查询或 JSON 反序列化失败时返回 [`StoreError`]。
+    pub fn get_ticket_notification_policy(
+        &self,
+        ticket_id: &TicketId,
+    ) -> Result<Option<TicketNotificationPolicy>, StoreError> {
+        self.with_conn(|conn| notifications::get_ticket_notification_policy_tx(conn, ticket_id))
+    }
+
+    /// 在 `BEGIN IMMEDIATE` 事务内向 `notification_outbox` 写入一条脱敏通知并返回含稳定 `delivery_id` 的完整条目。
+    ///
+    /// # Errors
+    ///
+    /// 当目标工单不存在、载荷非合法 JSON、`delivery_id` 冲突或底层 `SQLite` 写入失败时返回 [`StoreError`]。
+    pub fn enqueue_notification(
+        &self,
+        entry: &NewNotificationOutboxEntry,
+    ) -> Result<NotificationOutboxEntry, StoreError> {
+        self.with_conn(|conn| notifications::enqueue_notification_tx(conn, entry))
+    }
+
+    /// 查询所有到期应投递的通知记录（`status IN ('pending', 'failed') AND next_attempt_at <= now`）。
+    ///
+    /// # Errors
+    ///
+    /// 当底层 `SQLite` 查询或字段解码失败时返回 [`StoreError`]。
+    pub fn list_due_notifications(
+        &self,
+        now: DateTime<Utc>,
+        limit: usize,
+    ) -> Result<Vec<NotificationOutboxEntry>, StoreError> {
+        self.with_conn(|conn| notifications::list_due_notifications_tx(conn, now, limit))
+    }
+
+    /// 按 `outbox_id DESC` 查询单工单的脱敏通知投递历史（条数自动钳制在 `1..=100`）。
+    ///
+    /// # Errors
+    ///
+    /// 当底层 `SQLite` 查询或字段解码失败时返回 [`StoreError`]。
+    pub fn list_ticket_notifications(
+        &self,
+        ticket_id: &TicketId,
+        limit: usize,
+    ) -> Result<Vec<NotificationOutboxEntry>, StoreError> {
+        self.with_conn(|conn| notifications::list_ticket_notifications_tx(conn, ticket_id, limit))
+    }
+
+    /// 标记指定 `outbox_id` 投递成功（`status = 'sent'`、`attempt_count += 1`、`last_error = NULL`）。
+    ///
+    /// # Errors
+    ///
+    /// 当目标 `outbox_id` 不存在或底层 `SQLite` 更新失败时返回 [`StoreError`]。
+    pub fn mark_notification_sent(
+        &self,
+        outbox_id: i64,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.with_conn(|conn| notifications::mark_notification_sent_tx(conn, outbox_id, now))
+    }
+
+    /// 标记指定 `outbox_id` 临时失败待退避重试（`status = 'failed'`、`attempt_count += 1`）。
+    ///
+    /// # Errors
+    ///
+    /// 当目标 `outbox_id` 不存在或底层 `SQLite` 更新失败时返回 [`StoreError`]。
+    pub fn mark_notification_retry(
+        &self,
+        outbox_id: i64,
+        next_attempt_at: DateTime<Utc>,
+        redacted_error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.with_conn(|conn| {
+            notifications::mark_notification_retry_tx(
+                conn,
+                outbox_id,
+                next_attempt_at,
+                redacted_error,
+                now,
+            )
+        })
+    }
+
+    /// 标记指定 `outbox_id` 进入死信状态（`status = 'dead_letter'`、`attempt_count += 1`）。
+    ///
+    /// # Errors
+    ///
+    /// 当目标 `outbox_id` 不存在或底层 `SQLite` 更新失败时返回 [`StoreError`]。
+    pub fn mark_notification_dead_letter(
+        &self,
+        outbox_id: i64,
+        redacted_error: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        self.with_conn(|conn| {
+            notifications::mark_notification_dead_letter_tx(conn, outbox_id, redacted_error, now)
+        })
     }
 
     fn with_conn<T>(
