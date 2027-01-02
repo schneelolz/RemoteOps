@@ -4,15 +4,26 @@ use std::{
     collections::HashSet,
     net::SocketAddr,
     path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
 };
 
 use remoteops_ai::AiProtocol;
 use remoteops_autopilot_core::{
-    ContextScope, ModelDataScope, ModelProfileId, PolicyRuleSet, ReasoningEffort,
+    Clock, ContextScope, ModelDataScope, ModelProfileId, PolicyRuleSet, ReasoningEffort,
+};
+use remoteops_autopilot_notify::{
+    DEFAULT_MAX_ATTEMPTS, DEFAULT_MAX_IN_FLIGHT, DEFAULT_POLL_INTERVAL_MS,
+    DEFAULT_REQUEST_TIMEOUT_SECS, DEFAULT_TELEGRAM_API_BASE_URL, DispatcherConfig,
+    MIN_WEBHOOK_SIGNING_SECRET_BYTES, NotificationChannelKind, NotificationChannelSender,
+    NotificationChannelSummary, NotificationRegistry, OutboundSecurityPolicy,
+    TelegramChannelConfig, TelegramChannelSender, WebhookChannelConfig, WebhookChannelSender,
+    validate_static_url,
 };
 use remoteops_autopilot_remoteops::ModelPricing;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroize as _;
 
 use crate::auth::BearerTokenAuth;
 
@@ -222,6 +233,237 @@ pub struct ContextSourceConfig {
     pub max_total_bytes: Option<u64>,
 }
 
+/// 单个外部通知通道配置（支持 `webhook` 与 `telegram`，敏感字段自动 `Zeroize` + 严格脱敏 `Debug`）。
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum NotificationChannelConfig {
+    /// HMAC-SHA256 签名通用企业 Webhook 回调通道。
+    Webhook {
+        /// 通道唯一 ID（仅允许 ASCII 字母、数字、`.`、`_`、`-`，长度 `1..=64`）。
+        id: String,
+        /// 面向展示的名称。
+        display_name: String,
+        /// 是否启用该通道（默认 `true`）。
+        #[serde(default = "default_true")]
+        enabled: bool,
+        /// 是否作为未显式指定订阅的工单的默认通道（默认 `false`，严守默认静默）。
+        #[serde(default)]
+        default_enabled: bool,
+        /// 目标回调 URL（生产仅允许 `https://` 且无内嵌凭据、无私网/回环字面 IP）。
+        url: String,
+        /// HMAC-SHA256 签名密钥（至少 16 字节，自动擦除与脱敏）。
+        signing_secret: String,
+    },
+    /// Telegram Bot API `sendMessage` 通知通道。
+    Telegram {
+        /// 通道唯一 ID（仅允许 ASCII 字母、数字、`.`、`_`、`-`，长度 `1..=64`）。
+        id: String,
+        /// 面向展示的名称。
+        display_name: String,
+        /// 是否启用该通道（默认 `true`）。
+        #[serde(default = "default_true")]
+        enabled: bool,
+        /// 是否作为未显式指定订阅的工单的默认通道（默认 `false`）。
+        #[serde(default)]
+        default_enabled: bool,
+        /// 可选自定义 Telegram Bot API 基础地址（缺省 `https://api.telegram.org`）。
+        #[serde(default)]
+        api_base_url: Option<String>,
+        /// Telegram Bot Token（必填，自动擦除与脱敏）。
+        bot_token: String,
+        /// 目标会话 `chat_id`（必填，自动擦除与脱敏）。
+        chat_id: String,
+    },
+}
+
+impl Drop for NotificationChannelConfig {
+    fn drop(&mut self) {
+        match self {
+            Self::Webhook {
+                url,
+                signing_secret,
+                ..
+            } => {
+                url.zeroize();
+                signing_secret.zeroize();
+            }
+            Self::Telegram {
+                api_base_url,
+                bot_token,
+                chat_id,
+                ..
+            } => {
+                if let Some(base) = api_base_url.as_mut() {
+                    base.zeroize();
+                }
+                bot_token.zeroize();
+                chat_id.zeroize();
+            }
+        }
+    }
+}
+
+impl std::fmt::Debug for NotificationChannelConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Webhook {
+                id,
+                display_name,
+                enabled,
+                default_enabled,
+                ..
+            } => f
+                .debug_struct("NotificationChannelConfig::Webhook")
+                .field("id", id)
+                .field("display_name", display_name)
+                .field("enabled", enabled)
+                .field("default_enabled", default_enabled)
+                .field("url", &"[REDACTED]")
+                .field("signing_secret", &"[REDACTED]")
+                .finish(),
+            Self::Telegram {
+                id,
+                display_name,
+                enabled,
+                default_enabled,
+                ..
+            } => f
+                .debug_struct("NotificationChannelConfig::Telegram")
+                .field("id", id)
+                .field("display_name", display_name)
+                .field("enabled", enabled)
+                .field("default_enabled", default_enabled)
+                .field("api_base_url", &"[REDACTED]")
+                .field("bot_token", &"[REDACTED]")
+                .field("chat_id", &"[REDACTED]")
+                .finish(),
+        }
+    }
+}
+
+impl NotificationChannelConfig {
+    /// 返回通道 ID 引用。
+    #[must_use]
+    pub fn id(&self) -> &str {
+        match self {
+            Self::Webhook { id, .. } | Self::Telegram { id, .. } => id,
+        }
+    }
+}
+
+/// 可选外部通知配置（默认空且静默，100% 向后兼容旧版配置 JSON）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NotificationsConfig {
+    /// 已配置的外部通知通道列表（默认空列表）。
+    #[serde(default)]
+    pub channels: Vec<NotificationChannelConfig>,
+    /// 后台 Outbox 兜底轮询间隔（毫秒，默认 `2000`，钳制 `100..=60000`）。
+    #[serde(default)]
+    pub poll_interval_ms: Option<u64>,
+    /// 单次外发 HTTP 请求总超时（秒，默认 `10`，钳制 `1..=30`）。
+    #[serde(default)]
+    pub request_timeout_secs: Option<u64>,
+    /// 单条通知最大投递尝试次数（默认 `5`，钳制 `1..=10`）。
+    #[serde(default)]
+    pub max_attempts: Option<u32>,
+    /// 最大并发外发请求数（默认 `4`，钳制 `1..=16`）。
+    #[serde(default)]
+    pub max_in_flight: Option<usize>,
+}
+
+impl NotificationsConfig {
+    /// 根据已校验配置构建通道注册表与单进程 `NotificationDispatcher` 参数。
+    #[must_use]
+    pub fn build_registry_and_dispatcher(
+        &self,
+        clock: &Arc<dyn Clock>,
+        policy: OutboundSecurityPolicy,
+    ) -> (NotificationRegistry, DispatcherConfig) {
+        let timeout_secs = self
+            .request_timeout_secs
+            .unwrap_or(DEFAULT_REQUEST_TIMEOUT_SECS);
+        let effective_policy = policy.with_request_timeout_secs(timeout_secs);
+        let mut registry = NotificationRegistry::new();
+
+        for item in &self.channels {
+            match item {
+                NotificationChannelConfig::Webhook {
+                    id,
+                    display_name,
+                    enabled,
+                    default_enabled,
+                    url,
+                    signing_secret,
+                } => {
+                    let summary = NotificationChannelSummary {
+                        id: id.trim().to_owned(),
+                        kind: NotificationChannelKind::Webhook,
+                        display_name: display_name.trim().to_owned(),
+                        enabled: *enabled,
+                        default_enabled: *default_enabled,
+                    };
+                    let sender: Option<Arc<dyn NotificationChannelSender>> = enabled.then(|| {
+                        Arc::new(WebhookChannelSender::new(
+                            WebhookChannelConfig::new(url.clone(), signing_secret.clone()),
+                            effective_policy.clone(),
+                            Arc::clone(clock),
+                        )) as Arc<dyn NotificationChannelSender>
+                    });
+                    registry.register_channel(
+                        summary,
+                        sender,
+                        vec![signing_secret.clone(), url.clone()],
+                    );
+                }
+                NotificationChannelConfig::Telegram {
+                    id,
+                    display_name,
+                    enabled,
+                    default_enabled,
+                    api_base_url,
+                    bot_token,
+                    chat_id,
+                } => {
+                    let summary = NotificationChannelSummary {
+                        id: id.trim().to_owned(),
+                        kind: NotificationChannelKind::Telegram,
+                        display_name: display_name.trim().to_owned(),
+                        enabled: *enabled,
+                        default_enabled: *default_enabled,
+                    };
+                    let mut secrets = vec![bot_token.clone(), chat_id.clone()];
+                    if let Some(base) = api_base_url {
+                        secrets.push(base.clone());
+                    }
+                    let sender: Option<Arc<dyn NotificationChannelSender>> = enabled.then(|| {
+                        Arc::new(TelegramChannelSender::new(
+                            TelegramChannelConfig::new(
+                                api_base_url.clone(),
+                                bot_token.clone(),
+                                chat_id.clone(),
+                            ),
+                            effective_policy.clone(),
+                        )) as Arc<dyn NotificationChannelSender>
+                    });
+                    registry.register_channel(summary, sender, secrets);
+                }
+            }
+        }
+
+        let dispatcher_cfg = DispatcherConfig {
+            poll_interval: Duration::from_millis(
+                self.poll_interval_ms.unwrap_or(DEFAULT_POLL_INTERVAL_MS),
+            ),
+            max_attempts: self.max_attempts.unwrap_or(DEFAULT_MAX_ATTEMPTS),
+            max_in_flight: self.max_in_flight.unwrap_or(DEFAULT_MAX_IN_FLIGHT),
+            ..DispatcherConfig::default()
+        }
+        .normalized();
+
+        (registry, dispatcher_cfg)
+    }
+}
+
 /// Autopilot 无头服务端完整配置。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ServerConfig {
@@ -261,6 +503,9 @@ pub struct ServerConfig {
     /// 可选本地只读背景来源列表。
     #[serde(default)]
     pub context_sources: Vec<ContextSourceConfig>,
+    /// 可选外部通知推送配置（默认空且静默，100% 向后兼容旧版配置）。
+    #[serde(default)]
+    pub notifications: NotificationsConfig,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -278,6 +523,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("default_reasoning_effort", &self.default_reasoning_effort)
             .field("relay", &self.relay)
             .field("context_sources", &self.context_sources)
+            .field("notifications", &self.notifications)
             .finish()
     }
 }
@@ -318,7 +564,97 @@ impl ServerConfig {
                 "已开启 allow_controlled_writes = true 且配置了 relay，但 relay.permission_mode 为 read_only（配置自相矛盾，请显式设置为 controller_approved 或 approval_required）".to_owned(),
             ));
         }
+        self.validate_notifications()?;
         Ok((addr, auth))
+    }
+
+    /// 校验外部通知通道配置（生产强制严格 SSRF 策略：仅 `https://`、无内嵌凭据、无私网/回环字面 IP）。
+    ///
+    /// # Errors
+    ///
+    /// 当通道 ID 非法/重复、URL 不符合生产安全策略、Webhook 签名密钥短于 16 字节或 Telegram 必填项为空时报错拒绝。
+    pub fn validate_notifications(&self) -> Result<(), ConfigError> {
+        let strict = OutboundSecurityPolicy::strict();
+        let mut seen_ids = HashSet::with_capacity(self.notifications.channels.len());
+
+        for channel in &self.notifications.channels {
+            let id = channel.id().trim();
+            if id.is_empty()
+                || id.len() > 64
+                || !id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+            {
+                return Err(ConfigError::Validation(format!(
+                    "无效通知通道 ID `{}`（须为 1..=64 位 ASCII 字母/数字/./_/-）",
+                    channel.id()
+                )));
+            }
+            if !seen_ids.insert(id.to_owned()) {
+                return Err(ConfigError::Validation(format!(
+                    "通知配置存在重复的通道 ID：`{id}`"
+                )));
+            }
+
+            match channel {
+                NotificationChannelConfig::Webhook {
+                    display_name,
+                    url,
+                    signing_secret,
+                    ..
+                } => {
+                    if display_name.trim().is_empty() {
+                        return Err(ConfigError::Validation(format!(
+                            "通知通道 `{id}` 的 display_name 不能为空"
+                        )));
+                    }
+                    validate_static_url(url, &strict).map_err(|reason| {
+                        ConfigError::Validation(format!(
+                            "Webhook 通道 `{id}` 的目标地址未通过生产安全校验：{reason}"
+                        ))
+                    })?;
+                    if signing_secret.len() < MIN_WEBHOOK_SIGNING_SECRET_BYTES {
+                        return Err(ConfigError::Validation(format!(
+                            "Webhook 通道 `{id}` 的 signing_secret 长度必须至少为 {MIN_WEBHOOK_SIGNING_SECRET_BYTES} 字节"
+                        )));
+                    }
+                }
+                NotificationChannelConfig::Telegram {
+                    display_name,
+                    api_base_url,
+                    bot_token,
+                    chat_id,
+                    ..
+                } => {
+                    if display_name.trim().is_empty() {
+                        return Err(ConfigError::Validation(format!(
+                            "通知通道 `{id}` 的 display_name 不能为空"
+                        )));
+                    }
+                    let base = api_base_url
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(DEFAULT_TELEGRAM_API_BASE_URL);
+                    validate_static_url(base, &strict).map_err(|reason| {
+                        ConfigError::Validation(format!(
+                            "Telegram 通道 `{id}` 的 api_base_url 未通过生产安全校验：{reason}"
+                        ))
+                    })?;
+                    if bot_token.trim().is_empty() {
+                        return Err(ConfigError::Validation(format!(
+                            "Telegram 通道 `{id}` 的 bot_token 不能为空"
+                        )));
+                    }
+                    if chat_id.trim().is_empty() {
+                        return Err(ConfigError::Validation(format!(
+                            "Telegram 通道 `{id}` 的 chat_id 不能为空"
+                        )));
+                    }
+                }
+            }
+        }
+
+        Ok(())
     }
 
     /// 校验并解析多模型池配置（兼容 M2-B 单 `model` 与 M3-A 多 `models`）。
@@ -468,6 +804,7 @@ mod tests {
             default_reasoning_effort: None,
             relay: None,
             context_sources: Vec::new(),
+            notifications: NotificationsConfig::default(),
         }
     }
 
@@ -607,5 +944,100 @@ mod tests {
         // 4. 严禁反序列化 full_access 枚举值。
         let bad_mode = serde_json::from_str::<RelayPermissionModeConfig>(r#""full_access""#);
         assert!(bad_mode.is_err());
+    }
+
+    #[test]
+    fn notifications_config_validation_and_secret_redaction() {
+        let valid_token = "aaaaaaaaaaaaaaaaaaaa";
+        let secret = "s".repeat(24);
+        let bot_token = "00000000:aaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let chat_id = "222222222";
+
+        let mut cfg = sample_config("127.0.0.1:8787", false, valid_token);
+        cfg.notifications.channels = vec![
+            NotificationChannelConfig::Webhook {
+                id: "ops-hook".to_owned(),
+                display_name: "运维回调".to_owned(),
+                enabled: true,
+                default_enabled: false,
+                url: "https://hooks.example.com/autopilot".to_owned(),
+                signing_secret: secret.clone(),
+            },
+            NotificationChannelConfig::Telegram {
+                id: "tg-oncall".to_owned(),
+                display_name: "值班机器人".to_owned(),
+                enabled: true,
+                default_enabled: false,
+                api_base_url: None,
+                bot_token: bot_token.to_owned(),
+                chat_id: chat_id.to_owned(),
+            },
+        ];
+        assert!(cfg.validate_security_defaults().is_ok());
+
+        // Debug 必须彻底隐藏 url、signing_secret、bot_token 与 chat_id。
+        let debug_str = format!("{cfg:?}");
+        assert!(!debug_str.contains("hooks.example.com"));
+        assert!(!debug_str.contains(&secret));
+        assert!(!debug_str.contains(bot_token));
+        assert!(!debug_str.contains(chat_id));
+
+        // http:// 与回环/私网 IP 与短密钥均拒绝。
+        let mut bad_http = sample_config("127.0.0.1:8787", false, valid_token);
+        bad_http.notifications.channels = vec![NotificationChannelConfig::Webhook {
+            id: "bad-http".to_owned(),
+            display_name: "Bad".to_owned(),
+            enabled: true,
+            default_enabled: false,
+            url: "http://hooks.example.com/hook".to_owned(),
+            signing_secret: secret.clone(),
+        }];
+        assert!(bad_http.validate_notifications().is_err());
+
+        let mut bad_ip = sample_config("127.0.0.1:8787", false, valid_token);
+        bad_ip.notifications.channels = vec![NotificationChannelConfig::Webhook {
+            id: "bad-ip".to_owned(),
+            display_name: "Bad IP".to_owned(),
+            enabled: true,
+            default_enabled: false,
+            url: format!("https://{}.{}.{}.{}/hook", 192, 168, 1, 1),
+            signing_secret: secret.clone(),
+        }];
+        assert!(bad_ip.validate_notifications().is_err());
+
+        let mut short_secret = sample_config("127.0.0.1:8787", false, valid_token);
+        short_secret.notifications.channels = vec![NotificationChannelConfig::Webhook {
+            id: "short-sec".to_owned(),
+            display_name: "Short".to_owned(),
+            enabled: true,
+            default_enabled: false,
+            url: "https://hooks.example.com/hook".to_owned(),
+            signing_secret: "short".to_owned(),
+        }];
+        assert!(short_secret.validate_notifications().is_err());
+
+        // 重复 ID 拒绝。
+        let mut dup = sample_config("127.0.0.1:8787", false, valid_token);
+        dup.notifications.channels = vec![
+            NotificationChannelConfig::Telegram {
+                id: "dup-ch".to_owned(),
+                display_name: "A".to_owned(),
+                enabled: true,
+                default_enabled: false,
+                api_base_url: None,
+                bot_token: bot_token.to_owned(),
+                chat_id: chat_id.to_owned(),
+            },
+            NotificationChannelConfig::Telegram {
+                id: "dup-ch".to_owned(),
+                display_name: "B".to_owned(),
+                enabled: true,
+                default_enabled: false,
+                api_base_url: None,
+                bot_token: bot_token.to_owned(),
+                chat_id: chat_id.to_owned(),
+            },
+        ];
+        assert!(dup.validate_notifications().is_err());
     }
 }

@@ -34,6 +34,7 @@ use remoteops_autopilot_core::{
     RemoteSessionStatus, SessionGeneration, SessionId, SystemClock, TicketCatalog, TicketId,
     TicketStatus, TicketStore, WaitingReason,
 };
+use remoteops_autopilot_notify::NotificationRegistry;
 use remoteops_autopilot_remoteops::{
     AttachmentLoader, ModelPricing, RemoteOpsExecutor, RemoteOpsExecutorConfig,
     RemoteOpsModelProvider, RemoteOpsModelProviderConfig,
@@ -711,6 +712,8 @@ impl M3b2Harness {
             default_circuit_breaker_limits: CircuitBreakerLimits::new(20, 120_000, 10_000_000),
             relay_configured,
             allow_controlled_writes: opts.allow_controlled_writes,
+            notification_store: None,
+            notification_registry: Arc::new(NotificationRegistry::new()),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");

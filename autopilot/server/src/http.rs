@@ -30,12 +30,17 @@ use remoteops_autopilot_core::{
     Checkpoint, CircuitBreakerLimits, Clock, ContextRef, ContextSourceId, ControlConfirmation,
     CreateTicketRequest, DEFAULT_TICKET_LIST_LIMIT, DeviceId, EngineError, EphemeralAccessCode,
     EventSeq, ExecutionGrantBasis, HumanResolutionConfirmation, IdempotencyKey, ModelCapabilities,
-    ModelDataScope, ModelError, ModelProfileId, PendingActionSnapshot, PermissionLevel,
-    PolicyRuleSet, ReasoningEffort, RemoteAccessCode, RemoteSessionRecord, RemoteSessionStatus,
-    Revision, SessionGeneration, SessionId, StoreError, TicketCatalog, TicketId, TicketListQuery,
-    TicketRecord, TicketStateGroup, TicketStatus, TicketStatusFilter, TicketStore, VerifiedFact,
+    ModelDataScope, ModelError, ModelProfileId, NotificationSeverity, PendingActionSnapshot,
+    PermissionLevel, PolicyRuleSet, ReasoningEffort, RemoteAccessCode, RemoteSessionRecord,
+    RemoteSessionStatus, Revision, SessionGeneration, SessionId, StoreError, TicketCatalog,
+    TicketId, TicketListQuery, TicketRecord, TicketStateGroup, TicketStatus, TicketStatusFilter,
+    TicketStore, VerifiedFact,
 };
+use remoteops_autopilot_notify::{NotificationChannelSummary, NotificationRegistry};
 use remoteops_autopilot_remoteops::ModelPricing;
+use remoteops_autopilot_sqlite::{
+    NotificationOutboxEntry, OutboxStatus, SqliteTicketStore, TicketNotificationPolicy,
+};
 use remoteops_autopilot_worker::WorkerHandle;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -113,6 +118,10 @@ pub struct AppState {
     pub relay_configured: bool,
     /// 当前服务端是否显式开启受控审批写能力（默认 `false`，fail-closed）。
     pub allow_controlled_writes: bool,
+    /// 可选 `SQLite` 存储句柄（用于读写 `ticket_notification_policies` 与 `notification_outbox`）。
+    pub notification_store: Option<Arc<SqliteTicketStore>>,
+    /// 外部通知通道脱敏注册表（默认空且静默）。
+    pub notification_registry: Arc<NotificationRegistry>,
 }
 
 impl AppState {
@@ -145,8 +154,13 @@ pub fn build_router(state: AppState) -> Router {
         .merge(attachment_upload_route)
         .route("/models", get(list_models))
         .route("/contexts", get(list_contexts))
+        .route("/notification-channels", get(list_notification_channels))
         .route("/tickets", post(create_ticket).get(list_tickets))
         .route("/tickets/{id}", get(get_ticket_detail))
+        .route(
+            "/tickets/{id}/notifications",
+            get(get_ticket_notifications).patch(update_ticket_notifications),
+        )
         .route("/tickets/{id}/events", get(stream_ticket_events))
         .route("/tickets/{id}/reply", post(submit_reply))
         .route("/tickets/{id}/access-code", post(submit_access_code))
@@ -210,6 +224,12 @@ pub struct CreateTicketHttpRequest {
     /// 可选远端接入控制码（仅入内存 `EphemeralAccessCode`，绝不落盘、不打日志、不回显）。
     #[serde(default)]
     pub access_code: Option<String>,
+    /// 可选工单级通知订阅通道 ID 列表（传入空数组 `[]` 表示该工单显式静音并落盘）。
+    #[serde(default)]
+    pub notify_channels: Option<Vec<String>>,
+    /// 可选工单级显式静音标记（`true` 表示持久化为静音，重启后仍保持静音）。
+    #[serde(default)]
+    pub notify_muted: Option<bool>,
 }
 
 impl Drop for CreateTicketHttpRequest {
@@ -231,6 +251,8 @@ impl std::fmt::Debug for CreateTicketHttpRequest {
             .field("reasoning_effort", &self.reasoning_effort)
             .field("requested_permission", &self.requested_permission)
             .field("has_access_code", &self.access_code.is_some())
+            .field("notify_channels", &self.notify_channels)
+            .field("notify_muted", &self.notify_muted)
             .finish()
     }
 }
@@ -264,6 +286,97 @@ pub struct ModelsCatalogResponse {
 pub struct ContextsCatalogResponse {
     /// 脱敏背景来源目录（绝不含本地文件路径）。
     pub contexts: Vec<ContextCatalogEntry>,
+}
+
+/// `GET /api/v1/notification-channels` 响应体（严禁包含 `url`、`signing_secret`、`bot_token` 或 `chat_id`）。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NotificationChannelsCatalogResponse {
+    /// 脱敏外部通知通道目录。
+    pub channels: Vec<NotificationChannelSummary>,
+}
+
+/// 工单当前生效的通知订阅策略脱敏视图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TicketNotificationPolicyView {
+    /// 是否静音。
+    pub muted: bool,
+    /// 当前生效的订阅通道 ID 列表。
+    pub channels: Vec<String>,
+    /// 持久化策略最近更新时间（若为继承服务端默认通道而尚未显式落盘，则为 `None`）。
+    pub updated_at: Option<DateTime<Utc>>,
+}
+
+/// 单条 `notification_outbox` 脱敏投递摘要（绝不含任何通道凭据、URL 或 Token）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxDeliverySummary {
+    /// `SQLite` 发件箱记录 ID。
+    pub outbox_id: i64,
+    /// 跨重试稳定的投递幂等 ID。
+    pub delivery_id: String,
+    /// 目标通道 ID。
+    pub channel: String,
+    /// 通知严重级别。
+    pub severity: NotificationSeverity,
+    /// 当前投递状态。
+    pub status: OutboxStatus,
+    /// 已尝试投递次数。
+    pub attempt_count: u32,
+    /// 下次允许重试时间。
+    pub next_attempt_at: DateTime<Utc>,
+    /// 脱敏后的最近一次错误信息。
+    pub last_error: Option<String>,
+    /// 创建时间。
+    pub created_at: DateTime<Utc>,
+    /// 最近更新时间。
+    pub updated_at: DateTime<Utc>,
+}
+
+impl From<NotificationOutboxEntry> for OutboxDeliverySummary {
+    fn from(entry: NotificationOutboxEntry) -> Self {
+        Self {
+            outbox_id: entry.outbox_id,
+            delivery_id: entry.delivery_id,
+            channel: entry.channel,
+            severity: entry.severity,
+            status: entry.status,
+            attempt_count: entry.attempt_count,
+            next_attempt_at: entry.next_attempt_at,
+            last_error: entry.last_error,
+            created_at: entry.created_at,
+            updated_at: entry.updated_at,
+        }
+    }
+}
+
+/// `GET /api/v1/tickets/{id}/notifications` 响应体。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TicketNotificationsResponse {
+    /// 目标工单 ID。
+    pub ticket_id: TicketId,
+    /// 当前生效的工单通知策略。
+    pub policy: TicketNotificationPolicyView,
+    /// 最近脱敏通知投递摘要列表（按 `outbox_id DESC` 排列）。
+    pub deliveries: Vec<OutboxDeliverySummary>,
+}
+
+/// `PATCH /api/v1/tickets/{id}/notifications` 请求体。
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateTicketNotificationsHttpRequest {
+    /// 可选修改静音开关。
+    #[serde(default)]
+    pub muted: Option<bool>,
+    /// 可选修改订阅通道 ID 列表（须全部已配置且已启用；空数组 `[]` 表示静音）。
+    #[serde(default)]
+    pub channels: Option<Vec<String>>,
+}
+
+/// `PATCH /api/v1/tickets/{id}/notifications` 响应体。
+#[derive(Debug, Serialize, Deserialize)]
+pub struct TicketNotificationPolicyResponse {
+    /// 目标工单 ID。
+    pub ticket_id: TicketId,
+    /// 更新并落盘后的工单通知策略。
+    pub policy: TicketNotificationPolicyView,
 }
 
 /// `POST /api/v1/tickets/{id}/reply` 请求体。
@@ -717,6 +830,18 @@ async fn list_contexts(State(state): State<AppState>) -> Json<ContextsCatalogRes
 }
 
 // ============================================================================
+// 路由 1D：GET /api/v1/notification-channels（脱敏通知通道目录，绝不含 URL/密钥/Token）
+// ============================================================================
+
+async fn list_notification_channels(
+    State(state): State<AppState>,
+) -> Json<NotificationChannelsCatalogResponse> {
+    Json(NotificationChannelsCatalogResponse {
+        channels: state.notification_registry.catalog(),
+    })
+}
+
+// ============================================================================
 // 路由 2：POST /api/v1/attachments
 // ============================================================================
 
@@ -797,6 +922,11 @@ async fn create_ticket(
     )?;
 
     let now = state.clock.now();
+    let explicit_notification_policy = resolve_create_ticket_notification_policy(
+        &state,
+        req.notify_channels.take(),
+        req.notify_muted,
+    )?;
     let access_code = parse_optional_access_code(req.access_code.take(), now)?;
 
     let ticket_id = TicketId::generate();
@@ -845,12 +975,76 @@ async fn create_ticket(
         }
     };
 
+    if let Some((muted, channels)) = explicit_notification_policy {
+        persist_ticket_notification_policy(&state, &ticket.ticket_id, muted, channels, now).await?;
+    }
+
     state
         .worker
         .notify_ticket_changed(&ticket.ticket_id, Some(ticket.revision));
     state.worker.wake_ticket(ticket.ticket_id.clone());
 
     Ok((StatusCode::CREATED, Json(TicketEnvelope { ticket })))
+}
+
+async fn persist_ticket_notification_policy(
+    state: &AppState,
+    ticket_id: &TicketId,
+    muted: bool,
+    channels: Vec<String>,
+    now: DateTime<Utc>,
+) -> Result<(), ApiError> {
+    let Some(sqlite) = state.notification_store.clone() else {
+        return Ok(());
+    };
+    let policy = TicketNotificationPolicy {
+        ticket_id: ticket_id.clone(),
+        muted,
+        channels,
+        updated_at: now,
+    };
+    tokio::task::spawn_blocking(move || sqlite.set_ticket_notification_policy(&policy))
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "持久化通知策略任务异常终止",
+            )
+        })?
+        .map_err(ApiError::from_store)
+}
+
+fn resolve_create_ticket_notification_policy(
+    state: &AppState,
+    notify_channels: Option<Vec<String>>,
+    notify_muted: Option<bool>,
+) -> Result<Option<(bool, Vec<String>)>, ApiError> {
+    let validated_channels = match notify_channels {
+        Some(raw) => Some(
+            state
+                .notification_registry
+                .validate_enabled_channels(&raw)
+                .map_err(|msg| {
+                    ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_notification_channel",
+                        msg,
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
+    match (notify_muted, validated_channels) {
+        (Some(true), maybe_channels) => Ok(Some((true, maybe_channels.unwrap_or_default()))),
+        (Some(false) | None, Some(channels)) => Ok(Some((channels.is_empty(), channels))),
+        (Some(false), None) => {
+            let defaults = state.notification_registry.default_enabled_channel_ids();
+            Ok(Some((defaults.is_empty(), defaults)))
+        }
+        (None, None) => Ok(None),
+    }
 }
 
 fn resolve_ticket_permission_and_global_rules(
@@ -1884,6 +2078,170 @@ async fn resume_ticket(
     }
 
     Ok(Json(TicketEnvelope { ticket }))
+}
+
+// ============================================================================
+// 路由 16：GET /api/v1/tickets/{id}/notifications（工单通知策略与脱敏 Outbox 历史）
+// ============================================================================
+
+async fn get_ticket_notifications(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+) -> Result<Json<TicketNotificationsResponse>, ApiError> {
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    if state
+        .store
+        .load_ticket(&ticket_id)
+        .await
+        .map_err(ApiError::from_store)?
+        .is_none()
+    {
+        return Err(ApiError::not_found(format!("未找到工单：{ticket_id}")));
+    }
+
+    let (persisted_policy, entries) = if let Some(sqlite) = state.notification_store.clone() {
+        let tid = ticket_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let policy = sqlite.get_ticket_notification_policy(&tid)?;
+            let deliveries = sqlite.list_ticket_notifications(&tid, 50)?;
+            Ok::<_, StoreError>((policy, deliveries))
+        })
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "读取工单通知记录任务异常终止",
+            )
+        })?
+        .map_err(ApiError::from_store)?
+    } else {
+        (None, Vec::new())
+    };
+
+    let policy = if let Some(p) = persisted_policy {
+        TicketNotificationPolicyView {
+            muted: p.muted,
+            channels: p.channels,
+            updated_at: Some(p.updated_at),
+        }
+    } else {
+        let defaults = state.notification_registry.default_enabled_channel_ids();
+        TicketNotificationPolicyView {
+            muted: defaults.is_empty(),
+            channels: defaults,
+            updated_at: None,
+        }
+    };
+
+    let deliveries = entries
+        .into_iter()
+        .map(OutboxDeliverySummary::from)
+        .collect();
+
+    Ok(Json(TicketNotificationsResponse {
+        ticket_id,
+        policy,
+        deliveries,
+    }))
+}
+
+// ============================================================================
+// 路由 17：PATCH /api/v1/tickets/{id}/notifications（动态更新工单持久化通知策略）
+// ============================================================================
+
+async fn update_ticket_notifications(
+    State(state): State<AppState>,
+    Path(raw_id): Path<String>,
+    Json(req): Json<UpdateTicketNotificationsHttpRequest>,
+) -> Result<Json<TicketNotificationPolicyResponse>, ApiError> {
+    if req.muted.is_none() && req.channels.is_none() {
+        return Err(ApiError::bad_request(
+            "更新通知策略至少需提供 muted 或 channels 字段之一",
+        ));
+    }
+
+    let ticket_id = parse_ticket_id(&raw_id)?;
+    if state
+        .store
+        .load_ticket(&ticket_id)
+        .await
+        .map_err(ApiError::from_store)?
+        .is_none()
+    {
+        return Err(ApiError::not_found(format!("未找到工单：{ticket_id}")));
+    }
+
+    let validated_channels = match req.channels.as_ref() {
+        Some(raw) => Some(
+            state
+                .notification_registry
+                .validate_enabled_channels(raw)
+                .map_err(|msg| {
+                    ApiError::new(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_notification_channel",
+                        msg,
+                    )
+                })?,
+        ),
+        None => None,
+    };
+
+    let sqlite = state.notification_store.clone().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "notification_store_unavailable",
+            "当前服务实例未挂载通知策略存储",
+        )
+    })?;
+
+    let default_channels = state.notification_registry.default_enabled_channel_ids();
+    let now = state.clock.now();
+    let tid = ticket_id.clone();
+
+    let saved =
+        tokio::task::spawn_blocking(move || -> Result<TicketNotificationPolicy, StoreError> {
+            let existing = sqlite.get_ticket_notification_policy(&tid)?;
+            let (prev_muted, prev_channels) = match existing {
+                Some(p) => (p.muted, p.channels),
+                None => (default_channels.is_empty(), default_channels),
+            };
+            let channels_provided = validated_channels.is_some();
+            let channels = validated_channels.unwrap_or(prev_channels);
+            let muted = req.muted.unwrap_or(if channels_provided {
+                channels.is_empty()
+            } else {
+                prev_muted
+            });
+
+            let policy = TicketNotificationPolicy {
+                ticket_id: tid,
+                muted,
+                channels,
+                updated_at: now,
+            };
+            sqlite.set_ticket_notification_policy(&policy)?;
+            Ok(policy)
+        })
+        .await
+        .map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "更新工单通知策略任务异常终止",
+            )
+        })?
+        .map_err(ApiError::from_store)?;
+
+    Ok(Json(TicketNotificationPolicyResponse {
+        ticket_id,
+        policy: TicketNotificationPolicyView {
+            muted: saved.muted,
+            channels: saved.channels,
+            updated_at: Some(saved.updated_at),
+        },
+    }))
 }
 
 fn parse_ticket_id(raw: &str) -> Result<TicketId, ApiError> {

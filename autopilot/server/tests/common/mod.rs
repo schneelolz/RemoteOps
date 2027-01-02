@@ -25,6 +25,7 @@ use remoteops_autopilot_core::{
     ModelDataScope, ModelProfileId, ModelProvider, PolicyRuleSet, ReasoningEffort, RemoteExecutor,
     SystemClock, TicketCatalog, TicketEvent, TicketStore,
 };
+use remoteops_autopilot_notify::NotificationRegistry;
 use remoteops_autopilot_remoteops::{
     AttachmentLoader, ModelPricing, RemoteOpsExecutor, RemoteOpsModelProvider,
     RemoteOpsModelProviderConfig,
@@ -569,12 +570,20 @@ impl TestServerHarness {
             (Some(td), db, att)
         };
 
+        let sqlite_opt = if custom_store.is_none() {
+            Some(Arc::new(
+                SqliteTicketStore::open(&db_path).expect("open sqlite"),
+            ))
+        } else {
+            None
+        };
         let (store, catalog): (Arc<dyn TicketStore>, Arc<dyn TicketCatalog>) =
             if let Some(pair) = custom_store {
                 pair
             } else {
-                let sqlite = Arc::new(SqliteTicketStore::open(&db_path).expect("open sqlite"));
-                let adapter = Arc::new(BlockingTicketStoreAdapter::new(sqlite));
+                let adapter = Arc::new(BlockingTicketStoreAdapter::new(Arc::clone(
+                    sqlite_opt.as_ref().expect("sqlite"),
+                )));
                 (
                     Arc::clone(&adapter) as Arc<dyn TicketStore>,
                     Arc::clone(&adapter) as Arc<dyn TicketCatalog>,
@@ -634,6 +643,8 @@ impl TestServerHarness {
             default_circuit_breaker_limits: CircuitBreakerLimits::new(15, 120_000, 10_000_000),
             relay_configured,
             allow_controlled_writes: false,
+            notification_store: sqlite_opt,
+            notification_registry: Arc::new(NotificationRegistry::new()),
         };
 
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind http");

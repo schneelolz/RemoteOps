@@ -12,6 +12,7 @@ description = "Autopilot 无头 HTTP/SSE 最小只读闭环服务端（含本地
 remoteops-autopilot-core = { path = "../core" }
 remoteops-autopilot-sqlite = { path = "../adapters/sqlite" }
 remoteops-autopilot-remoteops = { path = "../adapters/remoteops" }
+remoteops-autopilot-notify = { path = "../adapters/notify" }
 remoteops-autopilot-worker = { path = "../worker" }
 remoteops-ai = { path = "../../crates/remoteops-ai" }
 remoteops-application = { path = "../../crates/remoteops-application" }

@@ -10,8 +10,12 @@ use remoteops_ai::{AiClient, AiClientConfig, AiProtocol};
 use remoteops_application::{ControllerKind, RelayClient, RelayClientConfig};
 use remoteops_autopilot_core::{
     AutopilotEngine, CircuitBreakerLimits, ContextProvider, ContextSourceId, ModelCapabilities,
-    ModelDataScope, ModelProfileId, ModelProvider, RemoteExecutor, SystemClock, TicketCatalog,
-    TicketStore,
+    ModelDataScope, ModelProfileId, ModelProvider, Notifier, RemoteExecutor, SystemClock,
+    TicketCatalog, TicketStore,
+};
+use remoteops_autopilot_notify::{
+    DispatcherConfig, NotificationDispatcher, NotificationRegistry, OutboundSecurityPolicy,
+    OutboxNotifier,
 };
 use remoteops_autopilot_remoteops::{
     AttachmentLoader, ModelPricing, RemoteOpsExecutor, RemoteOpsExecutorConfig,
@@ -20,7 +24,8 @@ use remoteops_autopilot_remoteops::{
 use remoteops_autopilot_server::{
     AppState, ContextRegistry, ContextSourceConfig, ContextSourceKind, DirectoryContextLimits,
     DirectoryContextProvider, DiskAttachmentStore, MarkdownContextProvider, ModelCatalogEntry,
-    ModelServerConfig, ResolvedModelPool, ServerConfig, StructuredContextProvider, build_router,
+    ModelServerConfig, NotificationsConfig, ResolvedModelPool, ServerConfig,
+    StructuredContextProvider, build_router,
 };
 use remoteops_autopilot_sqlite::SqliteTicketStore;
 use remoteops_autopilot_worker::{
@@ -91,35 +96,23 @@ async fn run() -> Result<(), String> {
     let sqlite = Arc::new(
         SqliteTicketStore::open(&cfg.db_path).map_err(|err| format!("打开 SQLite 失败：{err}"))?,
     );
-    let store_adapter = Arc::new(BlockingTicketStoreAdapter::new(sqlite));
+    let store_adapter = Arc::new(BlockingTicketStoreAdapter::new(Arc::clone(&sqlite)));
     let attachments = Arc::new(
         DiskAttachmentStore::open(&cfg.attachments_dir)
             .map_err(|err| format!("初始化附件目录失败：{err}"))?,
     );
 
-    let (remote, relay_configured): (Arc<dyn RemoteExecutor>, bool) = if let Some(relay_cfg) =
-        &cfg.relay
-    {
-        let client = connect_relay(relay_cfg).await?;
-        let executor = RemoteOpsExecutor::with_config(
-            client,
-            RemoteOpsExecutorConfig {
-                allow_controlled_writes: cfg.allow_controlled_writes,
-                ..RemoteOpsExecutorConfig::default()
-            },
-        );
-        (Arc::new(executor), true)
-    } else {
-        tracing::info!("未配置 RemoteOps Relay，自动启用离线只读模式（UnavailableRemoteExecutor）");
-        (Arc::new(UnavailableRemoteExecutor::new()), false)
-    };
+    let (remote, relay_configured) = init_remote_executor(&cfg).await?;
 
     let clock: Arc<dyn remoteops_autopilot_core::Clock> = Arc::new(SystemClock);
+    let (notification_registry, notifier, wake_notify, dispatcher_config) =
+        init_notifications(&cfg.notifications, &sqlite, &clock);
+
     let engine = Arc::new(AutopilotEngine::new(
         Arc::clone(&store_adapter) as Arc<dyn TicketStore>,
         remote,
         Arc::clone(&clock),
-        None,
+        Some(notifier),
     ));
 
     let (registered_profiles, model_catalog) =
@@ -148,6 +141,14 @@ async fn run() -> Result<(), String> {
     );
 
     let worker_runtime = worker.spawn();
+    let dispatcher_runtime = NotificationDispatcher::new(
+        Arc::clone(&sqlite),
+        Arc::clone(&notification_registry),
+        Arc::clone(&clock),
+        wake_notify,
+        dispatcher_config,
+    )
+    .spawn();
 
     let app_state = AppState {
         engine,
@@ -166,6 +167,8 @@ async fn run() -> Result<(), String> {
         default_circuit_breaker_limits: CircuitBreakerLimits::new(20, 300_000, 10_000_000),
         relay_configured,
         allow_controlled_writes: cfg.allow_controlled_writes,
+        notification_store: Some(sqlite),
+        notification_registry,
     };
 
     let router = build_router(app_state);
@@ -180,8 +183,51 @@ async fn run() -> Result<(), String> {
         .map_err(|err| format!("HTTP 服务运行异常：{err}"))?;
 
     worker_runtime.shutdown().await;
+    dispatcher_runtime.shutdown().await;
     tracing::info!("remoteops-autopilot-server 已优雅退出");
     Ok(())
+}
+
+async fn init_remote_executor(
+    cfg: &ServerConfig,
+) -> Result<(Arc<dyn RemoteExecutor>, bool), String> {
+    if let Some(relay_cfg) = &cfg.relay {
+        let client = connect_relay(relay_cfg).await?;
+        let executor = RemoteOpsExecutor::with_config(
+            client,
+            RemoteOpsExecutorConfig {
+                allow_controlled_writes: cfg.allow_controlled_writes,
+                ..RemoteOpsExecutorConfig::default()
+            },
+        );
+        Ok((Arc::new(executor), true))
+    } else {
+        tracing::info!("未配置 RemoteOps Relay，自动启用离线只读模式（UnavailableRemoteExecutor）");
+        Ok((Arc::new(UnavailableRemoteExecutor::new()), false))
+    }
+}
+
+fn init_notifications(
+    cfg: &NotificationsConfig,
+    sqlite: &Arc<SqliteTicketStore>,
+    clock: &Arc<dyn remoteops_autopilot_core::Clock>,
+) -> (
+    Arc<NotificationRegistry>,
+    Arc<dyn Notifier>,
+    Arc<tokio::sync::Notify>,
+    DispatcherConfig,
+) {
+    let (registry, dispatcher_cfg) =
+        cfg.build_registry_and_dispatcher(clock, OutboundSecurityPolicy::strict());
+    let registry = Arc::new(registry);
+    let (outbox_notifier, wake_notify) =
+        OutboxNotifier::new(Arc::clone(sqlite), Arc::clone(&registry), Arc::clone(clock));
+    (
+        registry,
+        Arc::new(outbox_notifier) as Arc<dyn Notifier>,
+        wake_notify,
+        dispatcher_cfg,
+    )
 }
 
 fn load_effective_config(cli: CliArgs) -> Result<ServerConfig, String> {
@@ -212,6 +258,7 @@ fn load_effective_config(cli: CliArgs) -> Result<ServerConfig, String> {
             default_reasoning_effort: None,
             relay: None,
             context_sources: Vec::new(),
+            notifications: NotificationsConfig::default(),
         },
     };
 

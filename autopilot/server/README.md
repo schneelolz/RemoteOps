@@ -26,6 +26,9 @@
 | `POST /api/v1/tickets/{id}/access-code` | Bearer | 脱敏提交/更换短暂控制码（仅驻留内存） |
 | `POST /api/v1/tickets/{id}/emergency-stop` | Bearer | 独立急停抢占路径，快速结案并诚实回报确认态 |
 | `POST /api/v1/tickets/{id}/confirm` | Bearer | 独立提交人工最终确认（`HumanResolutionConfirmation`） |
+| `GET /api/v1/notification-channels` | Bearer | 脱敏外部通知通道目录（绝不含 URL、密钥或 Token） |
+| `GET /api/v1/tickets/{id}/notifications` | Bearer | 工单当前生效的通知策略与脱敏 Outbox 投递历史 |
+| `PATCH /api/v1/tickets/{id}/notifications` | Bearer | 动态修改工单持久化通知订阅/静音策略 |
 
 ## 许可证与验证命令
 
@@ -38,4 +41,4 @@ cargo +1.95.0 check -p remoteops-autopilot-server --all-targets --locked
 cargo test -p remoteops-autopilot-server --locked
 ```
 
-关于后台调度库请参阅 [`autopilot/worker/README.md`](../worker/README.md)，关于核心引擎请参阅 [`autopilot/core/README.md`](../core/README.md)。
+关于外部通知适配器请参阅 [`autopilot/adapters/notify/README.md`](../adapters/notify/README.md)，关于后台调度库请参阅 [`autopilot/worker/README.md`](../worker/README.md)，关于核心引擎请参阅 [`autopilot/core/README.md`](../core/README.md)。

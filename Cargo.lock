@@ -4688,6 +4688,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "remoteops-autopilot-notify"
+version = "0.2.0-preview.5"
+dependencies = [
+ "async-trait",
+ "chrono",
+ "hex",
+ "hmac 0.12.1",
+ "remoteops-autopilot-core",
+ "remoteops-autopilot-sqlite",
+ "reqwest",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.20",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
+ "zeroize",
+]
+
+[[package]]
 name = "remoteops-autopilot-remoteops"
 version = "0.2.0-preview.5"
 dependencies = [
@@ -4727,6 +4751,7 @@ dependencies = [
  "remoteops-ai",
  "remoteops-application",
  "remoteops-autopilot-core",
+ "remoteops-autopilot-notify",
  "remoteops-autopilot-remoteops",
  "remoteops-autopilot-sqlite",
  "remoteops-autopilot-worker",
@@ -4761,6 +4786,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.20",
  "tokio",
+ "uuid",
 ]
 
 [[package]]
