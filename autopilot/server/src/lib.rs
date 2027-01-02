@@ -5,13 +5,14 @@
 //! - [`MarkdownContextProvider`]、[`DirectoryContextProvider`]、[`StructuredContextProvider`] 与 [`ContextRegistry`]：本地只读背景知识提供器与脱敏注册表；
 //! - [`BearerTokenAuth`]：固定长度 SHA-256 常量时间比对的 Bearer Token 鉴权；
 //! - [`ServerConfig`] 与 [`ResolvedModelPool`]：JSON 配置、多模型池与环境变量/CLI 覆盖校验；
-//! - [`AppState`] 与 [`build_router`]：核心无头 HTTP + SSE 路由组合。
+//! - [`AppState`]、[`build_router`] 与 [`WebAssets`]：核心无头 HTTP + SSE 路由及安全静态前端托管。
 
 pub mod attachments;
 pub mod auth;
 pub mod config;
 pub mod context;
 pub mod http;
+pub mod web;
 
 pub use attachments::{AttachmentError, AttachmentMetadata, DiskAttachmentStore};
 pub use auth::{BearerTokenAuth, MIN_API_TOKEN_BYTES};
@@ -27,7 +28,7 @@ pub use context::{
     StructuredContextProvider,
 };
 pub use http::{
-    ActionSummary, AppState, ApproveActionHttpRequest, CheckpointSummary,
+    ActionSummary, AppState, ApproveActionHttpRequest, CapabilitiesResponse, CheckpointSummary,
     ConfirmContextHttpRequest, ContextsCatalogResponse, CreateTicketHttpRequest,
     EmergencyStopHttpRequest, EmergencyStopHttpResponse, HumanConfirmHttpRequest,
     ModelCatalogEntry, ModelsCatalogResponse, NotificationChannelsCatalogResponse,
@@ -35,5 +36,6 @@ pub use http::{
     ResumeTakeoverHttpRequest, SubmitAccessCodeHttpRequest, SubmitReplyHttpRequest,
     SwitchModelHttpRequest, TakeoverHttpRequest, TicketDetailResponse, TicketEnvelope,
     TicketNotificationPolicyResponse, TicketNotificationPolicyView, TicketNotificationsResponse,
-    UpdateTicketNotificationsHttpRequest, build_router,
+    UpdateTicketNotificationsHttpRequest, build_router, build_router_with_web_assets,
 };
+pub use web::{WEB_CSP_HEADER, WebAssets};

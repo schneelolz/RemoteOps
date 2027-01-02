@@ -506,6 +506,9 @@ pub struct ServerConfig {
     /// 可选外部通知推送配置（默认空且静默，100% 向后兼容旧版配置）。
     #[serde(default)]
     pub notifications: NotificationsConfig,
+    /// 可选静态前端目录覆盖路径（缺省使用单二进制内嵌资源）。
+    #[serde(default)]
+    pub web_dir: Option<PathBuf>,
 }
 
 impl std::fmt::Debug for ServerConfig {
@@ -524,6 +527,7 @@ impl std::fmt::Debug for ServerConfig {
             .field("relay", &self.relay)
             .field("context_sources", &self.context_sources)
             .field("notifications", &self.notifications)
+            .field("web_dir", &self.web_dir)
             .finish()
     }
 }
@@ -565,6 +569,9 @@ impl ServerConfig {
             ));
         }
         self.validate_notifications()?;
+        if let Some(dir) = &self.web_dir {
+            let _ = crate::web::WebAssets::from_dir(dir)?;
+        }
         Ok((addr, auth))
     }
 
@@ -805,6 +812,7 @@ mod tests {
             relay: None,
             context_sources: Vec::new(),
             notifications: NotificationsConfig::default(),
+            web_dir: None,
         }
     }
 
