@@ -10,15 +10,27 @@ use crate::{
     protocol_fallback_status, responses_text, responses_tool_calls, responses_user_item,
 };
 
+const ANTHROPIC_VERSION: &str = "2023-06-01";
+const DEFAULT_ANTHROPIC_MAX_TOKENS: u32 = 4_096;
+const ANTHROPIC_THINKING_OUTPUT_HEADROOM: u32 = 1_024;
+
 /// 模型单轮调用返回的结构化 Token 用量。
+///
+/// 统一口径契约：`input_tokens` 恒表示**总输入 Token 数**（含未缓存输入 + `cached_input_tokens` + `cache_creation_input_tokens`）：
+/// - `OpenAI` 协议：`input_tokens` 为原值，`cached_input_tokens` 为 `cached_tokens`，`cache_creation_input_tokens = 0`；
+/// - `Anthropic` 协议：`input_tokens = raw_input + cache_read_input_tokens + cache_creation_input_tokens`，
+///   `cached_input_tokens = cache_read_input_tokens`，`cache_creation_input_tokens = cache_creation_input_tokens`。
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 pub struct TokenUsage {
-    /// 本轮输入 Token 总数。
+    /// 本轮总输入 Token 数（含未缓存输入 + `cached_input_tokens` + `cache_creation_input_tokens`）。
     pub input_tokens: u32,
     /// 本轮输出 Token 总数。
     pub output_tokens: u32,
-    /// 命中提示缓存的输入 Token 数。
+    /// 命中提示缓存的输入 Token 数（`OpenAI` `cached_tokens` / `Anthropic` `cache_read_input_tokens`）。
     pub cached_input_tokens: u32,
+    /// 写入提示缓存的输入 Token 数（`Anthropic` `cache_creation_input_tokens`，`OpenAI` 恒为 0）。
+    #[serde(default)]
+    pub cache_creation_input_tokens: u32,
     /// 是否由上游供应商在响应中明确上报。
     pub reported_by_provider: bool,
 }
@@ -177,6 +189,27 @@ struct ChatPromptTokenDetails {
     cached_tokens: Option<u64>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SingleTurnAnthropicPayload {
+    #[serde(default)]
+    content: Vec<Value>,
+    #[serde(default)]
+    stop_reason: Option<String>,
+    #[serde(default)]
+    usage: Option<AnthropicUsage>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize)]
+#[allow(clippy::struct_field_names)]
+struct AnthropicUsage {
+    input_tokens: Option<u64>,
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_input_tokens: Option<u64>,
+    #[serde(default)]
+    cache_creation_input_tokens: Option<u64>,
+}
+
 impl AiClient {
     /// 执行单轮模型生成请求，返回结构化文本、工具调用与真实 Token 用量。
     ///
@@ -189,6 +222,7 @@ impl AiClient {
         let result = match self.config.protocol {
             AiProtocol::Responses => self.single_turn_responses(&request).await,
             AiProtocol::ChatCompletions => self.single_turn_chat(&request).await,
+            AiProtocol::Anthropic => self.single_turn_anthropic(&request).await,
             AiProtocol::Auto => match self.single_turn_responses(&request).await {
                 Ok(response) => Ok(response),
                 Err(failure) if failure.fallback_allowed => self.single_turn_chat(&request).await,
@@ -202,7 +236,7 @@ impl AiClient {
         &self,
         request: &SingleTurnRequest<'_>,
     ) -> Result<SingleTurnResponse, SingleTurnFailure> {
-        let body = build_responses_body(&self.config.model, request);
+        let body = build_responses_body(&self.config.model, request)?;
         let bytes = self.post_json_single_turn("responses", &body, true).await?;
         let payload = serde_json::from_slice::<SingleTurnResponsesPayload>(&bytes)
             .map_err(|error| parse_json_failure("Responses API", &error))?;
@@ -245,7 +279,7 @@ impl AiClient {
         &self,
         request: &SingleTurnRequest<'_>,
     ) -> Result<SingleTurnResponse, SingleTurnFailure> {
-        let body = build_chat_body(&self.config.model, request);
+        let body = build_chat_body(&self.config.model, request)?;
         let bytes = self
             .post_json_single_turn("chat/completions", &body, false)
             .await?;
@@ -296,6 +330,63 @@ impl AiClient {
             usage: payload.usage.and_then(parse_chat_usage),
             finish_reason,
         })
+    }
+
+    async fn single_turn_anthropic(
+        &self,
+        request: &SingleTurnRequest<'_>,
+    ) -> Result<SingleTurnResponse, SingleTurnFailure> {
+        let body = build_anthropic_body(&self.config.model, request)?;
+        let bytes = self.post_json_anthropic(&body).await?;
+        let payload = serde_json::from_slice::<SingleTurnAnthropicPayload>(&bytes)
+            .map_err(|error| parse_json_failure("Anthropic Messages", &error))?;
+
+        let (text, tool_calls) = parse_anthropic_content(&payload.content)?;
+        if text.is_none() && tool_calls.is_empty() {
+            return Err(SingleTurnFailure::new(
+                AiError::Protocol("Anthropic Messages 没有返回文字回答或工具调用".to_owned()),
+                false,
+            ));
+        }
+
+        let finish_reason = if tool_calls.is_empty() {
+            payload
+                .stop_reason
+                .filter(|reason| !reason.trim().is_empty())
+                .unwrap_or_else(|| "end_turn".to_owned())
+        } else {
+            "tool_calls".to_owned()
+        };
+
+        Ok(SingleTurnResponse {
+            text,
+            tool_calls,
+            usage: payload.usage.and_then(parse_anthropic_usage),
+            finish_reason,
+        })
+    }
+
+    async fn post_json_anthropic(&self, body: &Value) -> Result<Vec<u8>, SingleTurnFailure> {
+        let response = self
+            .http
+            .post(api_endpoint(&self.config.base_url, "messages"))
+            .header("x-api-key", &self.config.bearer_token)
+            .header("anthropic-version", ANTHROPIC_VERSION)
+            .json(body)
+            .send()
+            .await
+            .map_err(|error| classify_send_error(&error))?;
+
+        let status = response.status();
+        if !status.is_success() {
+            return Err(classify_http_status("messages", status, false));
+        }
+
+        response
+            .bytes()
+            .await
+            .map(|bytes| bytes.to_vec())
+            .map_err(|error| classify_body_error(&error))
     }
 
     async fn post_json_single_turn(
@@ -353,7 +444,10 @@ fn validate_single_turn_images(request: &SingleTurnRequest<'_>) -> Result<(), Ai
     image::validate_image_count(total_images)
 }
 
-fn build_responses_body(model: &str, request: &SingleTurnRequest<'_>) -> Value {
+fn build_responses_body(
+    model: &str,
+    request: &SingleTurnRequest<'_>,
+) -> Result<Value, SingleTurnFailure> {
     let mut system_parts = Vec::new();
     let mut input = Vec::new();
 
@@ -416,11 +510,7 @@ fn build_responses_body(model: &str, request: &SingleTurnRequest<'_>) -> Value {
         );
         body.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
     }
-    if let Some(effort) = request
-        .reasoning_effort
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(effort) = normalize_openai_responses_effort(request.reasoning_effort)? {
         body.insert(
             "reasoning".to_owned(),
             serde_json::json!({ "effort": effort }),
@@ -432,7 +522,7 @@ fn build_responses_body(model: &str, request: &SingleTurnRequest<'_>) -> Value {
             Value::from(max_output_tokens),
         );
     }
-    Value::Object(body)
+    Ok(Value::Object(body))
 }
 
 fn responses_single_turn_tools(tools: &[ToolDefinition]) -> Vec<Value> {
@@ -449,7 +539,10 @@ fn responses_single_turn_tools(tools: &[ToolDefinition]) -> Vec<Value> {
         .collect()
 }
 
-fn build_chat_body(model: &str, request: &SingleTurnRequest<'_>) -> Value {
+fn build_chat_body(
+    model: &str,
+    request: &SingleTurnRequest<'_>,
+) -> Result<Value, SingleTurnFailure> {
     let mut messages = Vec::new();
     for message in request.messages {
         match message.role {
@@ -516,11 +609,7 @@ fn build_chat_body(model: &str, request: &SingleTurnRequest<'_>) -> Value {
         body.insert("tools".to_owned(), Value::Array(chat_tools(request.tools)));
         body.insert("tool_choice".to_owned(), Value::String("auto".to_owned()));
     }
-    if let Some(effort) = request
-        .reasoning_effort
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(effort) = normalize_openai_chat_effort(request.reasoning_effort)? {
         body.insert(
             "reasoning_effort".to_owned(),
             Value::String(effort.to_owned()),
@@ -532,7 +621,318 @@ fn build_chat_body(model: &str, request: &SingleTurnRequest<'_>) -> Value {
             Value::from(max_output_tokens),
         );
     }
-    Value::Object(body)
+    Ok(Value::Object(body))
+}
+
+fn normalize_openai_responses_effort(
+    effort: Option<&str>,
+) -> Result<Option<&'static str>, SingleTurnFailure> {
+    let Some(raw) = effort.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "none" => Ok(None),
+        "low" => Ok(Some("low")),
+        "medium" => Ok(Some("medium")),
+        "high" => Ok(Some("high")),
+        "xhigh" | "max" => Ok(Some("xhigh")),
+        other => Err(SingleTurnFailure::new(
+            AiError::Configuration(format!(
+                "OpenAI Responses API 不支持的 reasoning_effort：{other}"
+            )),
+            false,
+        )),
+    }
+}
+
+fn normalize_openai_chat_effort(
+    effort: Option<&str>,
+) -> Result<Option<&'static str>, SingleTurnFailure> {
+    let Some(raw) = effort.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "none" => Ok(None),
+        "low" => Ok(Some("low")),
+        "medium" => Ok(Some("medium")),
+        "high" | "xhigh" | "max" => Ok(Some("high")),
+        other => Err(SingleTurnFailure::new(
+            AiError::Configuration(format!(
+                "OpenAI Chat Completions API 不支持的 reasoning_effort：{other}"
+            )),
+            false,
+        )),
+    }
+}
+
+fn map_anthropic_thinking_budget(effort: Option<&str>) -> Result<Option<u32>, SingleTurnFailure> {
+    let Some(raw) = effort.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(None);
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "none" => Ok(None),
+        "low" => Ok(Some(1_024)),
+        "medium" => Ok(Some(2_048)),
+        "high" => Ok(Some(4_096)),
+        "max" => Ok(Some(8_192)),
+        other => Err(SingleTurnFailure::new(
+            AiError::Configuration(format!(
+                "Anthropic Messages API 不支持的 reasoning_effort：{other}"
+            )),
+            false,
+        )),
+    }
+}
+
+fn push_anthropic_blocks(
+    merged: &mut Vec<(&'static str, Vec<Value>)>,
+    role: &'static str,
+    blocks: Vec<Value>,
+) {
+    if blocks.is_empty() {
+        return;
+    }
+    if let Some((last_role, last_blocks)) = merged.last_mut()
+        && *last_role == role
+    {
+        last_blocks.extend(blocks);
+    } else {
+        merged.push((role, blocks));
+    }
+}
+
+fn anthropic_image_block(image: &ImageInput) -> Value {
+    serde_json::json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": image.media_type(),
+            "data": image.base64_data()
+        }
+    })
+}
+
+fn convert_anthropic_message(
+    message: &TurnMessage,
+    system_parts: &mut Vec<String>,
+    merged: &mut Vec<(&'static str, Vec<Value>)>,
+) {
+    match message.role {
+        TurnRole::System => {
+            if !message.text.trim().is_empty() {
+                system_parts.push(message.text.clone());
+            }
+        }
+        TurnRole::User => {
+            let mut blocks =
+                Vec::with_capacity(message.images.len() + usize::from(!message.text.is_empty()));
+            if !message.text.is_empty() {
+                blocks.push(serde_json::json!({ "type": "text", "text": message.text }));
+            }
+            for image in &message.images {
+                blocks.push(anthropic_image_block(image));
+            }
+            push_anthropic_blocks(merged, "user", blocks);
+        }
+        TurnRole::Assistant => {
+            let mut blocks = Vec::with_capacity(
+                message.tool_calls.len() + usize::from(!message.text.is_empty()),
+            );
+            if !message.text.is_empty() {
+                blocks.push(serde_json::json!({ "type": "text", "text": message.text }));
+            }
+            for call in &message.tool_calls {
+                blocks.push(serde_json::json!({
+                    "type": "tool_use",
+                    "id": call.id,
+                    "name": call.name,
+                    "input": call.arguments
+                }));
+            }
+            push_anthropic_blocks(merged, "assistant", blocks);
+        }
+        TurnRole::Tool => {
+            let mut blocks = Vec::with_capacity(
+                message.tool_results.len()
+                    + message.images.len()
+                    + usize::from(!message.text.is_empty()),
+            );
+            for result in &message.tool_results {
+                blocks.push(serde_json::json!({
+                    "type": "tool_result",
+                    "tool_use_id": result.call_id,
+                    "content": result.content,
+                    "is_error": result.is_error
+                }));
+            }
+            if !message.text.is_empty() {
+                blocks.push(serde_json::json!({ "type": "text", "text": message.text }));
+            }
+            for image in &message.images {
+                blocks.push(anthropic_image_block(image));
+            }
+            push_anthropic_blocks(merged, "user", blocks);
+        }
+    }
+}
+
+fn build_anthropic_body(
+    model: &str,
+    request: &SingleTurnRequest<'_>,
+) -> Result<Value, SingleTurnFailure> {
+    let mut system_parts = Vec::new();
+    let mut merged: Vec<(&'static str, Vec<Value>)> = Vec::new();
+
+    for message in request.messages {
+        convert_anthropic_message(message, &mut system_parts, &mut merged);
+    }
+
+    if merged.is_empty() {
+        return Err(SingleTurnFailure::new(
+            AiError::Configuration("Anthropic 请求至少需要一条有效的非系统消息".to_owned()),
+            false,
+        ));
+    }
+    if merged[0].0 != "user" {
+        return Err(SingleTurnFailure::new(
+            AiError::Configuration(
+                "Anthropic 请求首条非系统消息角色必须为 user（不可直接以 assistant 开头）"
+                    .to_owned(),
+            ),
+            false,
+        ));
+    }
+
+    let messages: Vec<Value> = merged
+        .into_iter()
+        .map(|(role, content)| serde_json::json!({ "role": role, "content": content }))
+        .collect();
+
+    let mut max_tokens = request
+        .max_output_tokens
+        .filter(|&value| value > 0)
+        .unwrap_or(DEFAULT_ANTHROPIC_MAX_TOKENS);
+    let thinking_budget = map_anthropic_thinking_budget(request.reasoning_effort)?;
+
+    let mut body = serde_json::Map::new();
+    body.insert("model".to_owned(), Value::String(model.to_owned()));
+    if !system_parts.is_empty() {
+        body.insert(
+            "system".to_owned(),
+            Value::String(system_parts.join("\n\n")),
+        );
+    }
+    body.insert("messages".to_owned(), Value::Array(messages));
+    if !request.tools.is_empty() {
+        body.insert(
+            "tools".to_owned(),
+            Value::Array(anthropic_tools(request.tools)),
+        );
+    }
+    if let Some(budget_tokens) = thinking_budget {
+        max_tokens =
+            max_tokens.max(budget_tokens.saturating_add(ANTHROPIC_THINKING_OUTPUT_HEADROOM));
+        body.insert(
+            "thinking".to_owned(),
+            serde_json::json!({
+                "type": "enabled",
+                "budget_tokens": budget_tokens
+            }),
+        );
+    }
+    body.insert("max_tokens".to_owned(), Value::from(max_tokens));
+    Ok(Value::Object(body))
+}
+
+fn anthropic_tools(tools: &[ToolDefinition]) -> Vec<Value> {
+    tools
+        .iter()
+        .map(|tool| {
+            serde_json::json!({
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters
+            })
+        })
+        .collect()
+}
+
+fn parse_anthropic_content(
+    content: &[Value],
+) -> Result<(Option<String>, Vec<ToolCall>), SingleTurnFailure> {
+    let mut text_parts = Vec::new();
+    let mut tool_calls = Vec::new();
+
+    for block in content {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                if let Some(text) = block.get("text").and_then(Value::as_str) {
+                    text_parts.push(text);
+                }
+            }
+            Some("tool_use") => {
+                let id = block
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        SingleTurnFailure::new(
+                            AiError::Protocol("Anthropic tool_use 块缺少 id".to_owned()),
+                            false,
+                        )
+                    })?
+                    .to_owned();
+                let name = block
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| {
+                        SingleTurnFailure::new(
+                            AiError::Protocol("Anthropic tool_use 块缺少 name".to_owned()),
+                            false,
+                        )
+                    })?
+                    .to_owned();
+                let arguments = block
+                    .get("input")
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({}));
+                tool_calls.push(ToolCall {
+                    id,
+                    name,
+                    arguments,
+                });
+            }
+            // 严禁将 thinking / redacted_thinking 暴露到可见文本或历史中。
+            Some("thinking" | "redacted_thinking" | _) | None => {}
+        }
+    }
+
+    let joined = text_parts.join("\n");
+    let text = (!joined.trim().is_empty()).then_some(joined);
+    Ok((text, tool_calls))
+}
+
+fn parse_anthropic_usage(usage: AnthropicUsage) -> Option<TokenUsage> {
+    if usage.input_tokens.is_none()
+        && usage.output_tokens.is_none()
+        && usage.cache_read_input_tokens.is_none()
+        && usage.cache_creation_input_tokens.is_none()
+    {
+        return None;
+    }
+    let raw_input = usage.input_tokens.unwrap_or(0);
+    let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+    let cache_creation = usage.cache_creation_input_tokens.unwrap_or(0);
+    let total_input = raw_input
+        .saturating_add(cache_read)
+        .saturating_add(cache_creation);
+
+    Some(TokenUsage {
+        input_tokens: saturating_u64_to_u32(total_input),
+        output_tokens: saturating_u64_to_u32(usage.output_tokens.unwrap_or(0)),
+        cached_input_tokens: saturating_u64_to_u32(cache_read),
+        cache_creation_input_tokens: saturating_u64_to_u32(cache_creation),
+        reported_by_provider: true,
+    })
 }
 
 fn parse_responses_usage(usage: ResponsesUsage) -> Option<TokenUsage> {
@@ -547,6 +947,7 @@ fn parse_responses_usage(usage: ResponsesUsage) -> Option<TokenUsage> {
         input_tokens: saturating_u64_to_u32(usage.input_tokens.unwrap_or(0)),
         output_tokens: saturating_u64_to_u32(usage.output_tokens.unwrap_or(0)),
         cached_input_tokens: saturating_u64_to_u32(cached),
+        cache_creation_input_tokens: 0,
         reported_by_provider: true,
     })
 }
@@ -563,6 +964,7 @@ fn parse_chat_usage(usage: ChatUsage) -> Option<TokenUsage> {
         input_tokens: saturating_u64_to_u32(usage.prompt_tokens.unwrap_or(0)),
         output_tokens: saturating_u64_to_u32(usage.completion_tokens.unwrap_or(0)),
         cached_input_tokens: saturating_u64_to_u32(cached),
+        cache_creation_input_tokens: 0,
         reported_by_provider: true,
     })
 }
@@ -593,10 +995,10 @@ fn classify_http_status(
     status: StatusCode,
     allow_status_fallback: bool,
 ) -> SingleTurnFailure {
-    let api_name = if operation == "responses" {
-        "Responses API"
-    } else {
-        "Chat Completions"
+    let api_name = match operation {
+        "responses" => "Responses API",
+        "messages" => "Anthropic Messages",
+        _ => "Chat Completions",
     };
     SingleTurnFailure::new(
         AiError::HttpStatus {
@@ -796,6 +1198,7 @@ mod tests {
                 input_tokens: 1200,
                 output_tokens: 85,
                 cached_input_tokens: 400,
+                cache_creation_input_tokens: 0,
                 reported_by_provider: true,
             })
         );
@@ -899,6 +1302,7 @@ mod tests {
                 input_tokens: 900,
                 output_tokens: 42,
                 cached_input_tokens: 300,
+                cache_creation_input_tokens: 0,
                 reported_by_provider: true,
             })
         );
@@ -1060,6 +1464,7 @@ mod tests {
                 input_tokens: 500,
                 output_tokens: 25,
                 cached_input_tokens: 0,
+                cache_creation_input_tokens: 0,
                 reported_by_provider: true,
             })
         );
@@ -1120,6 +1525,312 @@ mod tests {
             *chat_hits.lock().expect("锁不应中毒"),
             0,
             "已发车超时的请求绝不可在 Auto 模式下静默回退重发"
+        );
+    }
+
+    #[test]
+    fn ai_protocol_parse_supports_anthropic_aliases() {
+        assert_eq!(
+            AiProtocol::parse("anthropic").expect("anthropic"),
+            AiProtocol::Anthropic
+        );
+        assert_eq!(
+            AiProtocol::parse("claude").expect("claude"),
+            AiProtocol::Anthropic
+        );
+        assert_eq!(
+            AiProtocol::parse("CLAUDE").expect("CLAUDE"),
+            AiProtocol::Anthropic
+        );
+    }
+
+    #[test]
+    fn anthropic_body_rejects_invalid_sequences() {
+        for invalid in [
+            Vec::new(),
+            vec![TurnMessage::text(TurnRole::System, "系统指令")],
+            vec![
+                TurnMessage::text(TurnRole::System, "系统指令"),
+                TurnMessage::text(TurnRole::Assistant, "先说话"),
+            ],
+        ] {
+            let res = build_anthropic_body(
+                "claude-sonnet-test",
+                &SingleTurnRequest {
+                    messages: &invalid,
+                    tools: &[],
+                    reasoning_effort: None,
+                    max_output_tokens: None,
+                },
+            );
+            assert!(
+                matches!(res, Err(failure) if matches!(failure.error, AiError::Configuration(_)))
+            );
+        }
+    }
+
+    #[test]
+    fn anthropic_body_merges_adjacent_roles_and_enforces_thinking_headroom() {
+        let img = sample_image(ImageDetail::High);
+        let messages = vec![
+            TurnMessage::text(TurnRole::System, "全局规则"),
+            TurnMessage::text(TurnRole::System, "项目规则"),
+            TurnMessage::text(TurnRole::User, "开始排查"),
+            TurnMessage::text(TurnRole::Assistant, "第一段分析"),
+            TurnMessage {
+                role: TurnRole::Assistant,
+                text: String::new(),
+                images: Vec::new(),
+                tool_calls: vec![ToolCall {
+                    id: "toolu_01".to_owned(),
+                    name: "remote_action".to_owned(),
+                    arguments: serde_json::json!({"tool_name": "hostname"}),
+                }],
+                tool_results: Vec::new(),
+            },
+            TurnMessage {
+                role: TurnRole::Tool,
+                text: String::new(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_results: vec![ToolResult {
+                    call_id: "toolu_01".to_owned(),
+                    name: "remote_action".to_owned(),
+                    content: "store-pos-01".to_owned(),
+                    is_error: false,
+                }],
+            },
+            TurnMessage {
+                role: TurnRole::User,
+                text: "补充截图给你".to_owned(),
+                images: vec![img.clone()],
+                tool_calls: Vec::new(),
+                tool_results: Vec::new(),
+            },
+        ];
+
+        let body = build_anthropic_body(
+            "claude-sonnet-test",
+            &SingleTurnRequest {
+                messages: &messages,
+                tools: &[],
+                reasoning_effort: Some("max"),
+                max_output_tokens: Some(1_000),
+            },
+        )
+        .expect("合法对话序列应序列化成功");
+
+        assert_eq!(body["system"], "全局规则\n\n项目规则");
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 8_192);
+        assert_eq!(body["max_tokens"], 9_216);
+
+        let serialized_messages = body["messages"].as_array().expect("messages 数组");
+        assert_eq!(serialized_messages.len(), 3);
+        assert_eq!(serialized_messages[1]["role"], "assistant");
+        assert_eq!(serialized_messages[1]["content"][1]["id"], "toolu_01");
+
+        let merged_user = serialized_messages[2]["content"]
+            .as_array()
+            .expect("user blocks");
+        assert_eq!(merged_user.len(), 3);
+        assert_eq!(merged_user[0]["tool_use_id"], "toolu_01");
+        assert_eq!(merged_user[1]["text"], "补充截图给你");
+        assert_eq!(merged_user[2]["source"]["media_type"], "image/png");
+        assert_eq!(merged_user[2]["source"]["data"], img.base64_data());
+    }
+
+    #[test]
+    fn openai_reasoning_effort_normalizes_max_and_none_safely() {
+        let msgs = [TurnMessage::text(TurnRole::User, "测试难度映射")];
+
+        let resp_max = build_responses_body(
+            "gpt-5-mock",
+            &SingleTurnRequest {
+                messages: &msgs,
+                tools: &[],
+                reasoning_effort: Some("max"),
+                max_output_tokens: None,
+            },
+        )
+        .expect("responses max 映射");
+        assert_eq!(resp_max["reasoning"]["effort"], "xhigh");
+
+        let resp_none = build_responses_body(
+            "gpt-5-mock",
+            &SingleTurnRequest {
+                messages: &msgs,
+                tools: &[],
+                reasoning_effort: Some("none"),
+                max_output_tokens: None,
+            },
+        )
+        .expect("responses none 省略");
+        assert!(resp_none.get("reasoning").is_none());
+
+        let chat_max = build_chat_body(
+            "o3-mock",
+            &SingleTurnRequest {
+                messages: &msgs,
+                tools: &[],
+                reasoning_effort: Some("max"),
+                max_output_tokens: None,
+            },
+        )
+        .expect("chat max 映射到 high");
+        assert_eq!(chat_max["reasoning_effort"], "high");
+
+        let chat_none = build_chat_body(
+            "o3-mock",
+            &SingleTurnRequest {
+                messages: &msgs,
+                tools: &[],
+                reasoning_effort: Some("none"),
+                max_output_tokens: None,
+            },
+        )
+        .expect("chat none 省略");
+        assert!(chat_none.get("reasoning_effort").is_none());
+    }
+
+    type CapturedAnthropicHeaders =
+        Arc<Mutex<Vec<(Option<String>, Option<String>, Option<String>)>>>;
+
+    fn mock_anthropic_router(
+        captured_headers: CapturedAnthropicHeaders,
+        captured_bodies: Arc<Mutex<Vec<Value>>>,
+    ) -> Router {
+        Router::new().route(
+            "/v1/messages",
+            post(
+                move |headers: axum::http::HeaderMap, Json(body): Json<Value>| {
+                    let h_store = Arc::clone(&captured_headers);
+                    let b_store = Arc::clone(&captured_bodies);
+                    async move {
+                        let api_key = headers
+                            .get("x-api-key")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let version = headers
+                            .get("anthropic-version")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let auth = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        h_store
+                            .lock()
+                            .expect("锁不应中毒")
+                            .push((api_key, version, auth));
+                        b_store.lock().expect("锁不应中毒").push(body);
+
+                        Json(serde_json::json!({
+                            "id": "msg_mock_01",
+                            "type": "message",
+                            "role": "assistant",
+                            "stop_reason": "tool_use",
+                            "content": [
+                                { "type": "thinking", "thinking": "INTERNAL_SECRET_CHAIN_OF_THOUGHT_MUST_NOT_LEAK" },
+                                { "type": "redacted_thinking", "data": "REDACTED_SECRET_THINKING_PAYLOAD" },
+                                { "type": "text", "text": "我将先执行只读主机信息检查。" },
+                                {
+                                    "type": "tool_use",
+                                    "id": "toolu_mock_01",
+                                    "name": "remote_action",
+                                    "input": { "kind": "read_only", "tool_name": "get_target_info" }
+                                }
+                            ],
+                            "usage": {
+                                "input_tokens": 200,
+                                "output_tokens": 90,
+                                "cache_read_input_tokens": 1000,
+                                "cache_creation_input_tokens": 500
+                            }
+                        }))
+                    }
+                },
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn single_turn_anthropic_verifies_headers_isolates_thinking_and_normalizes_usage() {
+        let captured_headers: CapturedAnthropicHeaders = Arc::new(Mutex::new(Vec::new()));
+        let captured_bodies = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let router =
+            mock_anthropic_router(Arc::clone(&captured_headers), Arc::clone(&captured_bodies));
+
+        let base_url = spawn_mock_server(router).await;
+        let dummy_key = "dummy-anthropic-model-key";
+        let client = AiClient::new(AiClientConfig {
+            base_url,
+            model: "claude-3-7-sonnet-mock".to_owned(),
+            bearer_token: dummy_key.to_owned(),
+            protocol: AiProtocol::Anthropic,
+        })
+        .expect("Anthropic 客户端构造应成功");
+
+        let img = sample_image(ImageDetail::High);
+        let messages = vec![
+            TurnMessage::text(TurnRole::System, "只读诊断系统提示"),
+            TurnMessage {
+                role: TurnRole::User,
+                text: "请根据截图排查".to_owned(),
+                images: vec![img],
+                tool_calls: Vec::new(),
+                tool_results: Vec::new(),
+            },
+        ];
+        let tools = vec![ToolDefinition {
+            name: "remote_action".to_owned(),
+            description: "执行只读诊断".to_owned(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": { "tool_name": { "type": "string" } }
+            }),
+        }];
+
+        let resp = client
+            .complete_single_turn(SingleTurnRequest {
+                messages: &messages,
+                tools: &tools,
+                reasoning_effort: Some("high"),
+                max_output_tokens: Some(2_048),
+            })
+            .await
+            .expect("Anthropic 单轮调用应成功");
+
+        let headers = captured_headers.lock().expect("锁不应中毒");
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers[0].0.as_deref(), Some(dummy_key));
+        assert_eq!(headers[0].1.as_deref(), Some("2023-06-01"));
+        assert!(
+            headers[0].2.is_none(),
+            "Anthropic 协议不得发送多余 Authorization 头"
+        );
+
+        let bodies = captured_bodies.lock().expect("锁不应中毒");
+        assert_eq!(bodies[0]["system"], "只读诊断系统提示");
+        assert_eq!(bodies[0]["thinking"]["budget_tokens"], 4_096);
+        assert_eq!(bodies[0]["max_tokens"], 5_120);
+        assert!(bodies[0]["tools"][0].get("input_schema").is_some());
+
+        let visible = resp.text.as_deref().expect("应有可见文本");
+        assert_eq!(visible, "我将先执行只读主机信息检查。");
+        assert!(!visible.contains("INTERNAL_SECRET_CHAIN_OF_THOUGHT"));
+        assert!(!visible.contains("REDACTED_SECRET_THINKING_PAYLOAD"));
+        assert_eq!(resp.tool_calls[0].id, "toolu_mock_01");
+        assert_eq!(resp.finish_reason, "tool_calls");
+        assert_eq!(
+            resp.usage,
+            Some(TokenUsage {
+                input_tokens: 1_700,
+                output_tokens: 90,
+                cached_input_tokens: 1_000,
+                cache_creation_input_tokens: 500,
+                reported_by_provider: true,
+            })
         );
     }
 }

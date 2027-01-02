@@ -33,6 +33,10 @@ pub struct ModelPricing {
     pub input_micros_per_million: u64,
     /// 命中提示缓存的输入每百万 Token 费用（微单位）。
     pub cached_input_micros_per_million: u64,
+    /// 写入提示缓存的输入每百万 Token 费用（微单位，例如 Anthropic `cache_creation_input_tokens`；
+    /// 未配置时保守按 `1.25×` 非缓存输入单价向上取整核算）。
+    #[serde(default)]
+    pub cache_creation_input_micros_per_million: Option<u64>,
     /// 输出每百万 Token 费用（微单位）。
     pub output_micros_per_million: u64,
 }
@@ -46,13 +50,46 @@ impl ModelPricing {
         cached_input_tokens: u32,
         output_tokens: u32,
     ) -> u64 {
+        self.calculate_cost_micros_with_cache_creation(
+            input_tokens,
+            cached_input_tokens,
+            0,
+            output_tokens,
+        )
+    }
+
+    /// 计算包含缓存写入输入（如 Anthropic `cache_creation_input_tokens`）的微单位费用。
+    ///
+    /// - `input_tokens` 表示总输入 Token 数（含未缓存输入 + `cached_input_tokens` + `cache_creation_input_tokens`）；
+    /// - 若未配置 `cache_creation_input_micros_per_million`，按保守 `1.25×` 非缓存输入单价向上取整计算，绝不漏算或低报为 0。
+    #[must_use]
+    pub fn calculate_cost_micros_with_cache_creation(
+        &self,
+        input_tokens: u32,
+        cached_input_tokens: u32,
+        cache_creation_input_tokens: u32,
+        output_tokens: u32,
+    ) -> u64 {
+        let non_cached = u128::from(
+            input_tokens
+                .saturating_sub(cached_input_tokens)
+                .saturating_sub(cache_creation_input_tokens),
+        );
         let cached = u128::from(cached_input_tokens.min(input_tokens));
-        let uncached = u128::from(input_tokens).saturating_sub(cached);
+        let cache_creation = u128::from(cache_creation_input_tokens);
         let output = u128::from(output_tokens);
 
-        let weighted = uncached
+        let cache_creation_rate = match self.cache_creation_input_micros_per_million {
+            Some(rate) => u128::from(rate),
+            None => u128::from(self.input_micros_per_million)
+                .saturating_mul(5)
+                .div_ceil(4),
+        };
+
+        let weighted = non_cached
             .saturating_mul(u128::from(self.input_micros_per_million))
             .saturating_add(cached.saturating_mul(u128::from(self.cached_input_micros_per_million)))
+            .saturating_add(cache_creation.saturating_mul(cache_creation_rate))
             .saturating_add(output.saturating_mul(u128::from(self.output_micros_per_million)));
 
         if weighted == 0 {
@@ -231,7 +268,6 @@ impl RemoteOpsModelProvider {
 
         if let Some(effort) = request.reasoning_effort
             && effort != ReasoningEffort::None
-            && !self.capabilities.reasoning_efforts.is_empty()
             && !self.capabilities.reasoning_efforts.contains(&effort)
         {
             return Err(ModelError::UnsupportedCapability(format!(
@@ -379,9 +415,10 @@ impl ModelProvider for RemoteOpsModelProvider {
                 input_tokens: reported.input_tokens,
                 output_tokens: reported.output_tokens,
                 cached_input_tokens: reported.cached_input_tokens,
-                actual_cost_micros: self.pricing.calculate_cost_micros(
+                actual_cost_micros: self.pricing.calculate_cost_micros_with_cache_creation(
                     reported.input_tokens,
                     reported.cached_input_tokens,
+                    reported.cache_creation_input_tokens,
                     reported.output_tokens,
                 ),
             },
@@ -541,6 +578,7 @@ mod tests {
             ModelPricing {
                 input_micros_per_million: 2_000_000,
                 cached_input_micros_per_million: 500_000,
+                cache_creation_input_micros_per_million: None,
                 output_micros_per_million: 8_000_000,
             },
         );
@@ -552,6 +590,7 @@ mod tests {
         let pricing = ModelPricing {
             input_micros_per_million: 2_000_000,
             cached_input_micros_per_million: 500_000,
+            cache_creation_input_micros_per_million: None,
             output_micros_per_million: 8_000_000,
         };
         // 1000 input (400 cached + 600 uncached) + 100 output:
@@ -563,9 +602,94 @@ mod tests {
         let tiny_pricing = ModelPricing {
             input_micros_per_million: 100,
             cached_input_micros_per_million: 10,
+            cache_creation_input_micros_per_million: None,
             output_micros_per_million: 100,
         };
         assert_eq!(tiny_pricing.calculate_cost_micros(1, 0, 0), 1);
+    }
+
+    #[test]
+    fn pricing_supports_explicit_cache_creation_and_conservative_fallback() {
+        // 显式单价：input=3_000_000, cache_read=300_000, cache_creation=4_000_000, output=15_000_000
+        let explicit = ModelPricing {
+            input_micros_per_million: 3_000_000,
+            cached_input_micros_per_million: 300_000,
+            cache_creation_input_micros_per_million: Some(4_000_000),
+            output_micros_per_million: 15_000_000,
+        };
+        // total=1700 (non_cached=200, cached=1000, cache_creation=500), output=100
+        // (200*3M + 1000*0.3M + 500*4M + 100*15M) / 1M = (600 + 300 + 2000 + 1500) = 4400
+        assert_eq!(
+            explicit.calculate_cost_micros_with_cache_creation(1_700, 1_000, 500, 100),
+            4_400
+        );
+
+        // 未配置 cache_creation 单价时，保守按 1.25× input_micros_per_million（3_750_000）计算：
+        // (200*3M + 1000*0.3M + 500*3.75M + 100*15M) / 1M = 600 + 300 + 1875 + 1500 = 4275
+        let fallback = ModelPricing {
+            cache_creation_input_micros_per_million: None,
+            ..explicit
+        };
+        assert_eq!(
+            fallback.calculate_cost_micros_with_cache_creation(1_700, 1_000, 500, 100),
+            4_275
+        );
+    }
+
+    #[test]
+    fn estimate_cost_rejects_unsupported_reasoning_effort() {
+        let provider = sample_provider(true, 8_192);
+        let unsupported = ModelRequest {
+            profile_id: provider.profile_id().clone(),
+            messages: vec![ModelMessage {
+                role: MessageRole::User,
+                text: "测试".to_owned(),
+                attachments: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_results: Vec::new(),
+            }],
+            tools: Vec::new(),
+            reasoning_effort: Some(ReasoningEffort::Max),
+            max_output_tokens: Some(64),
+            idempotency_key: IdempotencyKey::generate(),
+        };
+        assert!(matches!(
+            provider.estimate_cost(&unsupported),
+            Err(ModelError::UnsupportedCapability(_))
+        ));
+
+        // 即使 reasoning_efforts 为空，请求非 None 档位也必须拦截。
+        let no_reasoning_client = Arc::new(
+            AiClient::new(AiClientConfig {
+                base_url: "http://127.0.0.1:1/v1".to_owned(),
+                model: "plain-model".to_owned(),
+                bearer_token: "dummy-model-key".to_owned(),
+                protocol: AiProtocol::Responses,
+            })
+            .expect("client"),
+        );
+        let no_reasoning_provider = RemoteOpsModelProvider::without_attachments(
+            no_reasoning_client,
+            RemoteOpsModelProviderConfig::new(
+                ModelProfileId::new("plain-profile").expect("id"),
+                ModelCapabilities {
+                    supports_vision: true,
+                    reasoning_efforts: Vec::new(),
+                    context_window_tokens: 8_192,
+                    data_scope: ModelDataScope::PrivateCloud,
+                },
+                ModelPricing::default(),
+            ),
+        );
+        let req_low = ModelRequest {
+            profile_id: no_reasoning_provider.profile_id().clone(),
+            reasoning_effort: Some(ReasoningEffort::Low),
+            ..unsupported
+        };
+        assert!(matches!(
+            no_reasoning_provider.estimate_cost(&req_low),
+            Err(ModelError::UnsupportedCapability(_))
+        ));
     }
 
     #[test]

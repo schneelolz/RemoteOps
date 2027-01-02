@@ -33,6 +33,7 @@ fn default_pricing() -> ModelPricing {
     ModelPricing {
         input_micros_per_million: 2_000_000,
         cached_input_micros_per_million: 500_000,
+        cache_creation_input_micros_per_million: None,
         output_micros_per_million: 8_000_000,
     }
 }
@@ -337,4 +338,106 @@ async fn model_adapter_maps_timeout_to_uncertain_billing_and_http_errors_accurat
         .await
         .expect_err("HTTP 429 应返回 RateLimited");
     assert!(matches!(err, ModelError::RateLimited(_)));
+}
+
+#[tokio::test]
+async fn model_adapter_anthropic_calculates_cache_creation_and_blocks_unsupported_effort() {
+    let hit_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let hits = Arc::clone(&hit_count);
+
+    let router = Router::new().route(
+        "/v1/messages",
+        post(move || {
+            let hits = Arc::clone(&hits);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Json(json!({
+                    "id": "msg_adapter_01",
+                    "type": "message",
+                    "role": "assistant",
+                    "stop_reason": "end_turn",
+                    "content": [
+                        { "type": "thinking", "thinking": "HIDDEN_ADAPTER_THINKING" },
+                        { "type": "text", "text": "已完成 Anthropic 只读诊断。" }
+                    ],
+                    "usage": {
+                        "input_tokens": 200,
+                        "output_tokens": 100,
+                        "cache_read_input_tokens": 1_000,
+                        "cache_creation_input_tokens": 500
+                    }
+                }))
+            }
+        }),
+    );
+
+    let base_url = spawn_mock_openai(router).await;
+    let client = Arc::new(
+        AiClient::new(AiClientConfig {
+            base_url,
+            model: "claude-sonnet-mock".to_owned(),
+            bearer_token: "dummy-anthropic-adapter-key".to_owned(),
+            protocol: AiProtocol::Anthropic,
+        })
+        .expect("AiClient 构造应成功"),
+    );
+
+    let profile_id = ModelProfileId::new("claude-adapter").expect("profile");
+    let provider = RemoteOpsModelProvider::without_attachments(
+        client,
+        RemoteOpsModelProviderConfig::new(
+            profile_id.clone(),
+            ModelCapabilities {
+                supports_vision: true,
+                reasoning_efforts: vec![ReasoningEffort::Low, ReasoningEffort::High],
+                context_window_tokens: 200_000,
+                data_scope: ModelDataScope::PrivateCloud,
+            },
+            ModelPricing {
+                input_micros_per_million: 3_000_000,
+                cached_input_micros_per_million: 300_000,
+                cache_creation_input_micros_per_million: None,
+                output_micros_per_million: 15_000_000,
+            },
+        ),
+    );
+
+    // 1. 不支持的 reasoning_effort（Max）必须在发包前拦截。
+    let unsupported_req = ModelRequest {
+        profile_id: profile_id.clone(),
+        messages: vec![ModelMessage {
+            role: MessageRole::User,
+            text: "请排查服务日志".to_owned(),
+            attachments: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
+        }],
+        tools: Vec::new(),
+        reasoning_effort: Some(ReasoningEffort::Max),
+        max_output_tokens: Some(1_024),
+        idempotency_key: IdempotencyKey::generate(),
+    };
+    assert!(matches!(
+        provider.generate(&unsupported_req).await,
+        Err(ModelError::UnsupportedCapability(_))
+    ));
+    assert_eq!(hit_count.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // 2. 支持的 High 档位正常调用，按保守 1.25× 计算 cache_creation 费用（4_275 micros）。
+    let supported_req = ModelRequest {
+        reasoning_effort: Some(ReasoningEffort::High),
+        ..unsupported_req
+    };
+    let outcome = provider
+        .generate(&supported_req)
+        .await
+        .expect("Anthropic 适配器调用应成功");
+    let ModelCallOutcome::Completed(resp) = outcome else {
+        panic!("期望 Completed，实际得到 {outcome:?}");
+    };
+    assert_eq!(resp.text.as_deref(), Some("已完成 Anthropic 只读诊断。"));
+    assert_eq!(resp.usage.input_tokens, 1_700);
+    assert_eq!(resp.usage.cached_input_tokens, 1_000);
+    assert_eq!(resp.usage.output_tokens, 100);
+    assert_eq!(resp.usage.actual_cost_micros, 4_275);
 }

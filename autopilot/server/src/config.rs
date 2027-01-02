@@ -1,12 +1,15 @@
-//! 服务端配置结构、安全默认校验（回环地址守卫 + 最小 16 字节 Token）与敏感字段脱敏。
+//! 服务端配置结构、多模型池校验、安全默认校验（回环地址守卫 + 最小 16 字节 Token）与敏感字段脱敏。
 
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     path::{Path, PathBuf},
 };
 
 use remoteops_ai::AiProtocol;
-use remoteops_autopilot_core::{ContextScope, ModelDataScope, PolicyRuleSet, ReasoningEffort};
+use remoteops_autopilot_core::{
+    ContextScope, ModelDataScope, ModelProfileId, PolicyRuleSet, ReasoningEffort,
+};
 use remoteops_autopilot_remoteops::ModelPricing;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -30,19 +33,32 @@ pub enum ConfigError {
     Validation(String),
 }
 
-/// 单个 `OpenAI` 兼容模型配置。
+/// 本地只读背景知识来源类型。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextSourceKind {
+    /// 单个本地 `.md` 文件（默认，向后兼容 M2-B）。
+    #[default]
+    Markdown,
+    /// 本地目录（递归扫描 `.md` / `.txt` / `.json` / `.toml`，带越界与容量硬护栏）。
+    Directory,
+    /// 单个结构化 `.json` 或 `.toml` 知识库文件。
+    Structured,
+}
+
+/// 单个模型配置（支持 `OpenAI` 兼容协议与原生 `Anthropic` Messages 协议）。
 #[derive(Clone, Serialize, Deserialize)]
 pub struct ModelServerConfig {
     /// 模型档案唯一标识（默认 `default`）。
     #[serde(default = "default_model_profile_id")]
     pub profile_id: String,
-    /// `OpenAI` 兼容 API 基础地址（例如 `https://api.openai.com/v1`）。
+    /// API 基础地址（例如 `https://api.openai.com/v1` 或 `https://api.anthropic.com/v1`）。
     pub base_url: String,
     /// 模型名称。
     pub model: String,
     /// 模型 API Key / Bearer Token（调试输出恒脱敏）。
     pub api_key: String,
-    /// 协议模式（`auto`、`responses`、`chat_completions`）。
+    /// 协议模式（`auto`、`responses`、`chat_completions`、`anthropic`）。
     #[serde(default)]
     pub protocol: AiProtocol,
     /// 是否支持视觉图片输入（默认 `true`）。
@@ -60,6 +76,22 @@ pub struct ModelServerConfig {
     /// 微单位计价配置。
     #[serde(default)]
     pub pricing: ModelPricing,
+    /// 可选顶层覆盖项：缓存写入输入每百万 Token 费用（微单位，兼容简化配置写法）。
+    #[serde(default)]
+    pub cache_creation_input_micros_per_million: Option<u64>,
+}
+
+impl ModelServerConfig {
+    /// 返回合并顶层 `cache_creation_input_micros_per_million` 后的有效计价配置。
+    #[must_use]
+    pub const fn effective_pricing(&self) -> ModelPricing {
+        let mut pricing = self.pricing;
+        if pricing.cache_creation_input_micros_per_million.is_none() {
+            pricing.cache_creation_input_micros_per_million =
+                self.cache_creation_input_micros_per_million;
+        }
+        pricing
+    }
 }
 
 impl std::fmt::Debug for ModelServerConfig {
@@ -74,9 +106,24 @@ impl std::fmt::Debug for ModelServerConfig {
             .field("reasoning_efforts", &self.reasoning_efforts)
             .field("context_window_tokens", &self.context_window_tokens)
             .field("data_scope", &self.data_scope)
-            .field("pricing", &self.pricing)
+            .field("pricing", &self.effective_pricing())
+            .field(
+                "cache_creation_input_micros_per_million",
+                &self.cache_creation_input_micros_per_million,
+            )
             .finish()
     }
+}
+
+/// 经过启动校验的规范化多模型池结果。
+#[derive(Debug, Clone)]
+pub struct ResolvedModelPool {
+    /// 按配置顺序解析的 `(ModelProfileId, ModelServerConfig)` 列表（保证无重复 ID）。
+    pub models: Vec<(ModelProfileId, ModelServerConfig)>,
+    /// 默认模型档案 ID（保证存在于 `models` 中）。
+    pub default_profile_id: ModelProfileId,
+    /// 默认推理档位（若非 `None`，保证受默认模型支持）。
+    pub default_reasoning_effort: Option<ReasoningEffort>,
 }
 
 /// 可选的 `RemoteOps` Relay 连接配置（缺省时自动以 `UnavailableRemoteExecutor` 离线模式启动）。
@@ -112,19 +159,22 @@ impl std::fmt::Debug for RelayServerConfig {
     }
 }
 
-/// 本地 Markdown 背景知识来源配置项。
+/// 本地只读背景知识来源配置项（支持 Markdown 单文件、目录扫描与 JSON/TOML 结构化知识库）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextSourceConfig {
     /// 背景来源唯一标识。
     pub source_id: String,
     /// 展示名称。
     pub name: String,
+    /// 背景来源类型（`markdown` / `directory` / `structured`，默认 `markdown`）。
+    #[serde(default)]
+    pub kind: ContextSourceKind,
     /// 简要说明。
     #[serde(default)]
     pub description: String,
     /// 作用域（`global` 或 `project`）。
     pub scope: ContextScope,
-    /// 本地 `.md` 文件路径。
+    /// 本地文件或目录路径（仅服务端加载使用，绝不向外部 HTTP 接口返回）。
     pub path: PathBuf,
     /// 可选附带的策略约束规则。
     #[serde(default)]
@@ -132,6 +182,15 @@ pub struct ContextSourceConfig {
     /// 是否启用（默认 `true`）。
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// 目录来源最大文件数护栏（仅 `directory` 生效，默认 200）。
+    #[serde(default)]
+    pub max_files: Option<usize>,
+    /// 目录来源单文件最大字节数护栏（仅 `directory` 生效，默认 256 KiB）。
+    #[serde(default)]
+    pub max_file_bytes: Option<u64>,
+    /// 目录来源总字节数护栏（仅 `directory` 生效，默认 4 MiB）。
+    #[serde(default)]
+    pub max_total_bytes: Option<u64>,
 }
 
 /// Autopilot 无头服务端完整配置。
@@ -152,12 +211,22 @@ pub struct ServerConfig {
     /// Bearer API Token（必填，长度 >= 16 字节，调试输出恒脱敏）。
     #[serde(default)]
     pub api_token: String,
-    /// 模型提供方配置。
-    pub model: ModelServerConfig,
+    /// 兼容 M2-B 的单模型配置（与 `models` 互斥，不可同时提供）。
+    #[serde(default)]
+    pub model: Option<ModelServerConfig>,
+    /// M3-A 多模型池配置列表（与 `model` 互斥）。
+    #[serde(default)]
+    pub models: Vec<ModelServerConfig>,
+    /// 可选默认模型档案 ID（缺省取列表首项；指定时必须存在于模型池中）。
+    #[serde(default)]
+    pub default_model_profile_id: Option<String>,
+    /// 可选默认推理投入档位（若指定非 `None`，必须受默认模型支持）。
+    #[serde(default)]
+    pub default_reasoning_effort: Option<ReasoningEffort>,
     /// 可选 Relay 连接配置（省略则自动启用离线只读模式）。
     #[serde(default)]
     pub relay: Option<RelayServerConfig>,
-    /// 可选本地 Markdown 背景来源列表。
+    /// 可选本地只读背景来源列表。
     #[serde(default)]
     pub context_sources: Vec<ContextSourceConfig>,
 }
@@ -171,6 +240,9 @@ impl std::fmt::Debug for ServerConfig {
             .field("allow_non_loopback", &self.allow_non_loopback)
             .field("api_token", &"[REDACTED]")
             .field("model", &self.model)
+            .field("models", &self.models)
+            .field("default_model_profile_id", &self.default_model_profile_id)
+            .field("default_reasoning_effort", &self.default_reasoning_effort)
             .field("relay", &self.relay)
             .field("context_sources", &self.context_sources)
             .finish()
@@ -207,6 +279,86 @@ impl ServerConfig {
         let auth = BearerTokenAuth::from_token(&self.api_token).map_err(ConfigError::Validation)?;
         Ok((addr, auth))
     }
+
+    /// 校验并解析多模型池配置（兼容 M2-B 单 `model` 与 M3-A 多 `models`）。
+    ///
+    /// # Errors
+    ///
+    /// 当 `model` 与 `models` 同时提供或均为空、`profile_id` 重复、
+    /// `default_model_profile_id` 不存在或 `default_reasoning_effort` 不被默认模型支持时报错拒绝。
+    pub fn resolve_models(&self) -> Result<ResolvedModelPool, ConfigError> {
+        let raw_models: Vec<ModelServerConfig> = match (&self.model, self.models.is_empty()) {
+            (Some(_), false) => {
+                return Err(ConfigError::Validation(
+                    "配置项 `model` 与 `models` 互斥，不可同时提供".to_owned(),
+                ));
+            }
+            (None, true) => {
+                return Err(ConfigError::Validation(
+                    "必须配置 `model` 或非空的 `models` 模型池列表".to_owned(),
+                ));
+            }
+            (Some(single), true) => vec![single.clone()],
+            (None, false) => self.models.clone(),
+        };
+
+        let mut seen = HashSet::with_capacity(raw_models.len());
+        let mut resolved = Vec::with_capacity(raw_models.len());
+        for model_cfg in raw_models {
+            let profile_id = ModelProfileId::new(&model_cfg.profile_id).map_err(|err| {
+                ConfigError::Validation(format!(
+                    "无效模型档案 ID `{}`：{err}",
+                    model_cfg.profile_id
+                ))
+            })?;
+            if !seen.insert(profile_id.clone()) {
+                return Err(ConfigError::Validation(format!(
+                    "模型池中存在重复的 profile_id：`{profile_id}`"
+                )));
+            }
+            resolved.push((profile_id, model_cfg));
+        }
+
+        let default_profile_id = match self.default_model_profile_id.as_deref() {
+            Some(raw) => {
+                let parsed = ModelProfileId::new(raw).map_err(|err| {
+                    ConfigError::Validation(format!("无效 default_model_profile_id `{raw}`：{err}"))
+                })?;
+                if !seen.contains(&parsed) {
+                    return Err(ConfigError::Validation(format!(
+                        "default_model_profile_id `{parsed}` 不存在于已配置的模型池中"
+                    )));
+                }
+                parsed
+            }
+            None => resolved[0].0.clone(),
+        };
+
+        let default_model = resolved
+            .iter()
+            .find(|(id, _)| id == &default_profile_id)
+            .map(|(_, cfg)| cfg)
+            .ok_or_else(|| {
+                ConfigError::Validation(format!(
+                    "default_model_profile_id `{default_profile_id}` 不存在于已配置的模型池中"
+                ))
+            })?;
+
+        if let Some(effort) = self.default_reasoning_effort
+            && effort != ReasoningEffort::None
+            && !default_model.reasoning_efforts.contains(&effort)
+        {
+            return Err(ConfigError::Validation(format!(
+                "默认模型 `{default_profile_id}` 不支持 default_reasoning_effort `{effort:?}`"
+            )));
+        }
+
+        Ok(ResolvedModelPool {
+            models: resolved,
+            default_profile_id,
+            default_reasoning_effort: self.default_reasoning_effort,
+        })
+    }
 }
 
 fn default_model_profile_id() -> String {
@@ -241,6 +393,26 @@ const fn default_data_scope() -> ModelDataScope {
 mod tests {
     use super::*;
 
+    fn sample_model(
+        profile_id: &str,
+        protocol: AiProtocol,
+        efforts: Vec<ReasoningEffort>,
+    ) -> ModelServerConfig {
+        ModelServerConfig {
+            profile_id: profile_id.to_owned(),
+            base_url: "http://127.0.0.1:9999/v1".to_owned(),
+            model: format!("model-{profile_id}"),
+            api_key: "dummy-model-placeholder".to_owned(),
+            protocol,
+            supports_vision: true,
+            reasoning_efforts: efforts,
+            context_window_tokens: 32_768,
+            data_scope: ModelDataScope::PrivateCloud,
+            pricing: ModelPricing::default(),
+            cache_creation_input_micros_per_million: None,
+        }
+    }
+
     fn sample_config(listen_addr: &str, allow_non_loopback: bool, token: &str) -> ServerConfig {
         ServerConfig {
             db_path: PathBuf::from("test.db"),
@@ -248,18 +420,10 @@ mod tests {
             listen_addr: listen_addr.to_owned(),
             allow_non_loopback,
             api_token: token.to_owned(),
-            model: ModelServerConfig {
-                profile_id: "default".to_owned(),
-                base_url: "http://127.0.0.1:9999/v1".to_owned(),
-                model: "test".to_owned(),
-                api_key: "dummy-model-placeholder".to_owned(),
-                protocol: AiProtocol::Responses,
-                supports_vision: true,
-                reasoning_efforts: Vec::new(),
-                context_window_tokens: 32_768,
-                data_scope: ModelDataScope::PrivateCloud,
-                pricing: ModelPricing::default(),
-            },
+            model: Some(sample_model("default", AiProtocol::Responses, Vec::new())),
+            models: Vec::new(),
+            default_model_profile_id: None,
+            default_reasoning_effort: None,
             relay: None,
             context_sources: Vec::new(),
         }
@@ -292,5 +456,63 @@ mod tests {
         let debug_str = format!("{:?}", sample_config("127.0.0.1:8787", false, valid_token));
         assert!(!debug_str.contains(valid_token));
         assert!(!debug_str.contains("dummy-model-placeholder"));
+    }
+
+    #[test]
+    fn model_pool_resolution_validates_exclusivity_duplicates_defaults_and_effort() {
+        let valid_token = "aaaaaaaaaaaaaaaaaaaa";
+
+        // 1. 兼容旧版单 model 配置。
+        let single = sample_config("127.0.0.1:8787", false, valid_token);
+        let pool = single.resolve_models().expect("单模型兼容应通过");
+        assert_eq!(pool.models.len(), 1);
+        assert_eq!(pool.default_profile_id.as_str(), "default");
+
+        // 2. 同时提供 model 与 models 拒绝。
+        let mut both = sample_config("127.0.0.1:8787", false, valid_token);
+        both.models = vec![sample_model("m2", AiProtocol::Anthropic, Vec::new())];
+        assert!(both.resolve_models().is_err());
+
+        // 3. 均为空拒绝。
+        let mut empty = sample_config("127.0.0.1:8787", false, valid_token);
+        empty.model = None;
+        assert!(empty.resolve_models().is_err());
+
+        // 4. 重复 profile_id 拒绝。
+        let mut dup = sample_config("127.0.0.1:8787", false, valid_token);
+        dup.model = None;
+        dup.models = vec![
+            sample_model("same-id", AiProtocol::Responses, vec![ReasoningEffort::Low]),
+            sample_model(
+                "same-id",
+                AiProtocol::Anthropic,
+                vec![ReasoningEffort::High],
+            ),
+        ];
+        assert!(dup.resolve_models().is_err());
+
+        // 5. default_model_profile_id 不存在拒绝。
+        let mut missing_default = sample_config("127.0.0.1:8787", false, valid_token);
+        missing_default.model = None;
+        missing_default.models = vec![sample_model(
+            "claude",
+            AiProtocol::Anthropic,
+            vec![ReasoningEffort::Low, ReasoningEffort::High],
+        )];
+        missing_default.default_model_profile_id = Some("not-found".to_owned());
+        assert!(missing_default.resolve_models().is_err());
+
+        // 6. default_reasoning_effort 不受默认模型支持拒绝。
+        let mut bad_effort = missing_default.clone();
+        bad_effort.default_model_profile_id = Some("claude".to_owned());
+        bad_effort.default_reasoning_effort = Some(ReasoningEffort::Max);
+        assert!(bad_effort.resolve_models().is_err());
+
+        // 7. 合法多模型池 + Anthropic 协议 + 默认难度通过。
+        let mut valid_pool = bad_effort;
+        valid_pool.default_reasoning_effort = Some(ReasoningEffort::High);
+        let ok = valid_pool.resolve_models().expect("合法多模型池应通过");
+        assert_eq!(ok.default_profile_id.as_str(), "claude");
+        assert_eq!(ok.default_reasoning_effort, Some(ReasoningEffort::High));
     }
 }
