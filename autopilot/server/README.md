@@ -6,6 +6,7 @@
 
 - **受保护本地图片附件存储（`DiskAttachmentStore`）**：白名单 MIME（`image/png`、`image/jpeg`、`image/webp`、`image/gif`）、魔数与声明类型一致性校验、10 MiB 硬上限、单条消息最多 5 张且去重、随机 UUID v4 文件名防路径穿越、Unix `0700`/`0600` 权限隔离、跨工单防越权绑定与孤儿 TTL 清理。
 - **最小本地 Markdown 背景提供器（`MarkdownContextProvider`）**：基于内容 SHA-256 前缀生成快照版本，支持标题大纲引导、有界游标分页检索与严格 UTF-8 字符边界分段读取；支持 `Global` 与 `Project` 作用域及策略规则合并。
+- **内置官方移动端 Web Demo（`autopilot/web`）**：单二进制默认内嵌零构建原生 HTML5/ES Modules 静态前端，支持 `--web-dir` / `AUTOPILOT_WEB_DIR` 开发覆盖并执行白名单 + `canonicalize` 防穿越/防符号链接逃逸校验；全部静态响应强制注入严格 `CSP`、`nosniff`、`DENY` 与 `no-referrer` 安全头。
 - **安全默认**：
   - 默认仅监听 `127.0.0.1:8787`；非回环监听地址须显式开启 `--allow-non-loopback` / `allow_non_loopback = true`；
   - 强制要求长度 ≥ 16 字节的 Bearer API Token，采用固定长度 SHA-256 摘要常量时间比对；
@@ -16,7 +17,9 @@
 
 | 方法与路径 | 鉴权 | 说明 |
 |---|---|---|
+| `GET /` / `/index.html` / `/assets/{file}` | 免鉴权 | 单二进制内嵌移动端 Web Demo（强制严格 CSP 与防路径穿越白名单） |
 | `GET /healthz` | 免鉴权 | 精简健康状态与 Relay 启用标记 |
+| `GET /api/v1/capabilities` | Bearer | 脱敏能力摘要（Relay、受控写、允许权限档位、通知启用状态与上传/候选上限） |
 | `POST /api/v1/attachments` | Bearer | 原始二进制图片上传（上限 10 MiB） |
 | `POST /api/v1/tickets` | Bearer | 一屏建单并唤醒后台 Worker |
 | `GET /api/v1/tickets` | Bearer | 基于 `TicketCatalog` 的有界游标分页列表 |
@@ -41,4 +44,4 @@ cargo +1.95.0 check -p remoteops-autopilot-server --all-targets --locked
 cargo test -p remoteops-autopilot-server --locked
 ```
 
-关于外部通知适配器请参阅 [`autopilot/adapters/notify/README.md`](../adapters/notify/README.md)，关于后台调度库请参阅 [`autopilot/worker/README.md`](../worker/README.md)，关于核心引擎请参阅 [`autopilot/core/README.md`](../core/README.md)。
+关于内置移动端 Web Demo 与 6 步真机验收清单请参阅 [`autopilot/web/README.md`](../web/README.md)，关于外部通知适配器请参阅 [`autopilot/adapters/notify/README.md`](../adapters/notify/README.md)，关于后台调度库请参阅 [`autopilot/worker/README.md`](../worker/README.md)，关于核心引擎请参阅 [`autopilot/core/README.md`](../core/README.md)。

@@ -1816,6 +1816,7 @@ async fn m3a_e2e_06_zero_leak_audit_across_debug_http_sse_and_sqlite() {
         relay: None,
         context_sources: Vec::new(),
         notifications: remoteops_autopilot_server::NotificationsConfig::default(),
+        web_dir: None,
     };
     let cfg_debug = format!("{cfg:?}");
     assert!(!cfg_debug.contains(secret_api_key));

@@ -25,7 +25,7 @@ use remoteops_autopilot_server::{
     AppState, ContextRegistry, ContextSourceConfig, ContextSourceKind, DirectoryContextLimits,
     DirectoryContextProvider, DiskAttachmentStore, MarkdownContextProvider, ModelCatalogEntry,
     ModelServerConfig, NotificationsConfig, ResolvedModelPool, ServerConfig,
-    StructuredContextProvider, build_router,
+    StructuredContextProvider, WebAssets, build_router_with_web_assets,
 };
 use remoteops_autopilot_sqlite::SqliteTicketStore;
 use remoteops_autopilot_worker::{
@@ -36,7 +36,7 @@ use remoteops_domain::{ControllerInstanceId, ControllerOwnerId};
 /// `RemoteOps` Autopilot 无头服务端命令行参数。
 #[derive(Debug, Parser)]
 #[command(name = "remoteops-autopilot-server")]
-#[command(about = "RemoteOps Autopilot M3-A 无头 HTTP/SSE 最小只读闭环服务端")]
+#[command(about = "RemoteOps Autopilot HTTP/SSE 服务端（内置官方移动端 Web Demo）")]
 struct CliArgs {
     /// JSON 配置文件路径（可选；未指定时须通过 CLI/环境变量提供必填项）。
     #[arg(long, env = "AUTOPILOT_CONFIG")]
@@ -68,6 +68,9 @@ struct CliArgs {
     /// 单模型兼容参数：模型 API Key。
     #[arg(long, env = "AUTOPILOT_MODEL_API_KEY")]
     model_api_key: Option<String>,
+    /// 可选静态前端目录覆盖路径（开发调试用，默认内嵌单二进制静态资源）。
+    #[arg(long, env = "AUTOPILOT_WEB_DIR")]
+    web_dir: Option<PathBuf>,
 }
 
 #[tokio::main]
@@ -91,6 +94,10 @@ async fn run() -> Result<(), String> {
     let (listen_addr, auth) = cfg
         .validate_security_defaults()
         .map_err(|err| err.to_string())?;
+    let web_assets = match &cfg.web_dir {
+        Some(dir) => WebAssets::from_dir(dir).map_err(|err| err.to_string())?,
+        None => WebAssets::embedded(),
+    };
     let model_pool = cfg.resolve_models().map_err(|err| err.to_string())?;
 
     let sqlite = Arc::new(
@@ -171,7 +178,7 @@ async fn run() -> Result<(), String> {
         notification_registry,
     };
 
-    let router = build_router(app_state);
+    let router = build_router_with_web_assets(app_state, web_assets);
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
         .map_err(|err| format!("绑定监听地址 {listen_addr} 失败：{err}"))?;
@@ -259,6 +266,7 @@ fn load_effective_config(cli: CliArgs) -> Result<ServerConfig, String> {
             relay: None,
             context_sources: Vec::new(),
             notifications: NotificationsConfig::default(),
+            web_dir: None,
         },
     };
 
@@ -279,6 +287,9 @@ fn load_effective_config(cli: CliArgs) -> Result<ServerConfig, String> {
     }
     if let Some(api_token) = cli.api_token {
         cfg.api_token = api_token;
+    }
+    if let Some(web_dir) = cli.web_dir {
+        cfg.web_dir = Some(web_dir);
     }
     if cli.model_base_url.is_some() || cli.model_name.is_some() || cli.model_api_key.is_some() {
         let target = cfg.model.as_mut().ok_or_else(|| {

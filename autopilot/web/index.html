@@ -1,0 +1,570 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>RemoteOps Autopilot 移动控制台</title>
+    <link rel="stylesheet" href="/assets/styles.css" />
+    <script type="module" src="/assets/app.js"></script>
+  </head>
+  <body>
+    <section id="auth-screen" class="auth-screen" aria-label="令牌认证">
+      <div class="auth-card">
+        <div class="brand-row">
+          <span class="brand-mark" aria-hidden="true">RO</span>
+          <div>
+            <h1 class="auth-title">RemoteOps Autopilot</h1>
+            <p class="auth-subtitle">官方移动友好控制台（V1）</p>
+          </div>
+        </div>
+        <p class="auth-hint">
+          请输入服务端 Bearer Token。令牌仅保存在当前浏览器标签页的
+          <code>sessionStorage</code> 中，不会写入持久化存储或 URL 参数，关闭页面或点击退出即刻清除。
+        </p>
+        <form id="auth-form" class="stack-md" autocomplete="off">
+          <label class="field-label" for="auth-token-input">Bearer API Token</label>
+          <div class="secret-input-row">
+            <input
+              id="auth-token-input"
+              class="text-input"
+              type="password"
+              name="bearer_token"
+              autocomplete="off"
+              spellcheck="false"
+              placeholder="输入至少 16 位服务端 API Token"
+              required
+            />
+            <button
+              id="auth-token-toggle"
+              class="btn btn-secondary btn-compact"
+              type="button"
+              aria-label="切换令牌明文显示"
+            >
+              显示
+            </button>
+          </div>
+          <p id="auth-error" class="inline-alert tone-danger hidden" role="alert"></p>
+          <button id="auth-submit-btn" class="btn btn-primary btn-block" type="submit">
+            连接 Autopilot 服务
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <div id="app-shell" class="app-shell hidden">
+      <header class="topbar">
+        <div class="topbar-brand">
+          <span class="brand-mark brand-mark-sm" aria-hidden="true">RO</span>
+          <div class="topbar-titles">
+            <strong class="topbar-name">Autopilot</strong>
+            <div id="topbar-caps" class="topbar-caps"></div>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <span id="sse-indicator" class="pill pill-muted">未订阅流</span>
+          <button id="btn-logout" class="btn btn-ghost btn-compact" type="button">
+            退出
+          </button>
+        </div>
+      </header>
+
+      <nav id="mobile-nav" class="mobile-nav" aria-label="主视图切换">
+        <button id="nav-tab-list" class="nav-tab is-active" type="button" data-view="list">
+          工单列表
+        </button>
+        <button id="nav-tab-create" class="nav-tab" type="button" data-view="create">
+          新建工单
+        </button>
+        <button id="nav-tab-detail" class="nav-tab" type="button" data-view="detail">
+          工单详情
+        </button>
+      </nav>
+
+      <div id="global-notice" class="global-notice hidden" role="status" aria-live="polite"></div>
+
+      <main class="workspace">
+        <section id="pane-list" class="pane pane-list" aria-label="工单列表">
+          <div class="pane-header">
+            <h2 class="pane-title">工单列表</h2>
+            <div class="row-gap-sm">
+              <button id="btn-refresh-list" class="btn btn-secondary btn-compact" type="button">
+                刷新
+              </button>
+              <button id="btn-open-create" class="btn btn-primary btn-compact" type="button">
+                + 新建
+              </button>
+            </div>
+          </div>
+
+          <div id="status-filters" class="filter-bar" role="tablist" aria-label="工单状态筛选">
+            <button class="filter-chip is-active" type="button" data-status="all">全部</button>
+            <button class="filter-chip" type="button" data-status="running">运行中</button>
+            <button class="filter-chip" type="button" data-status="waiting">待处理</button>
+            <button class="filter-chip" type="button" data-status="closed">已结束</button>
+            <button class="filter-chip" type="button" data-status="active_remote_session">
+              连机中
+            </button>
+          </div>
+
+          <div id="ticket-list" class="ticket-list"></div>
+          <button id="btn-load-more" class="btn btn-secondary btn-block hidden" type="button">
+            加载更多工单
+          </button>
+        </section>
+
+        <section id="pane-create" class="pane pane-main hidden" aria-label="新建工单">
+          <div class="pane-header">
+            <h2 class="pane-title">新建工单</h2>
+            <button id="btn-cancel-create" class="btn btn-secondary btn-compact" type="button">
+              返回列表
+            </button>
+          </div>
+
+          <form id="create-ticket-form" class="card stack-lg" autocomplete="off">
+            <div class="field-group">
+              <label class="field-label" for="create-prompt">问题描述（必填）</label>
+              <textarea
+                id="create-prompt"
+                class="textarea-input"
+                rows="4"
+                placeholder="请描述故障现象、报错信息或需要排查的设备/服务……"
+                required
+              ></textarea>
+            </div>
+
+            <div class="field-group">
+              <div class="field-label-row">
+                <label class="field-label" for="create-files">现场截图 / 拍照上传</label>
+                <span id="create-attachment-hint" class="field-hint">最多 5 张，单张 ≤ 10 MB</span>
+              </div>
+              <input
+                id="create-files"
+                class="file-input"
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/gif"
+                multiple
+              />
+              <div id="create-previews" class="preview-grid"></div>
+            </div>
+
+            <div class="field-group">
+              <div class="field-label-row">
+                <label class="field-label" for="create-access-code">远端控制码（选填）</label>
+                <span class="field-hint">支持 9 位 / 36 位控制码，提交即清零</span>
+              </div>
+              <div class="secret-input-row">
+                <input
+                  id="create-access-code"
+                  class="text-input mono-input"
+                  type="password"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="如需连接现场 Agent，在此输入控制码"
+                />
+                <button
+                  id="create-code-toggle"
+                  class="btn btn-secondary btn-compact"
+                  type="button"
+                >
+                  显示
+                </button>
+              </div>
+            </div>
+
+            <div class="grid-2">
+              <div class="field-group">
+                <label class="field-label" for="create-model">模型档案</label>
+                <select id="create-model" class="select-input"></select>
+              </div>
+              <div class="field-group">
+                <label class="field-label" for="create-effort">推理投入档位</label>
+                <select id="create-effort" class="select-input"></select>
+              </div>
+            </div>
+            <p id="create-model-meta" class="field-hint"></p>
+
+            <div class="field-group">
+              <label class="field-label" for="create-permission">操作权限档位</label>
+              <select id="create-permission" class="select-input"></select>
+              <p id="create-permission-hint" class="field-hint"></p>
+            </div>
+
+            <div class="field-group">
+              <div class="field-label-row">
+                <span class="field-label">项目背景知识</span>
+                <div class="segmented-mini" role="group" aria-label="背景模式">
+                  <button
+                    id="ctx-mode-selected"
+                    class="seg-btn is-active"
+                    type="button"
+                    data-mode="selected"
+                  >
+                    直接多选
+                  </button>
+                  <button
+                    id="ctx-mode-candidate"
+                    class="seg-btn"
+                    type="button"
+                    data-mode="candidate"
+                  >
+                    候选自动识别
+                  </button>
+                </div>
+              </div>
+              <p id="create-contexts-hint" class="field-hint"></p>
+              <div id="create-contexts-list" class="check-list"></div>
+            </div>
+
+            <div id="create-notify-section" class="field-group">
+              <div class="field-label-row">
+                <span class="field-label">外部推送通知（可选）</span>
+                <label class="inline-check">
+                  <input id="create-notify-muted" type="checkbox" />
+                  <span>本工单静音</span>
+                </label>
+              </div>
+              <div id="create-notify-channels" class="check-list"></div>
+            </div>
+
+            <button id="btn-submit-create" class="btn btn-primary btn-block" type="submit">
+              提交工单并启动排查
+            </button>
+          </form>
+        </section>
+
+        <section id="pane-detail" class="pane pane-main" aria-label="工单详情">
+          <div id="detail-empty" class="empty-state card">
+            <h2 class="empty-title">选择一个工单查看实时进展</h2>
+            <p class="empty-desc">
+              从左侧列表点击任意工单，或点击「新建」发起一屏图文 + 控制码排查任务。
+            </p>
+          </div>
+
+          <div id="detail-content" class="stack-lg hidden">
+            <div class="card stack-md">
+              <div class="detail-head-row">
+                <div>
+                  <div class="row-gap-sm wrap">
+                    <span id="detail-ticket-id" class="mono-id"></span>
+                    <span id="detail-status-badge" class="pill"></span>
+                    <span id="detail-confirm-badge" class="pill pill-muted"></span>
+                  </div>
+                  <p id="detail-updated-at" class="field-hint"></p>
+                </div>
+                <button id="btn-refresh-detail" class="btn btn-secondary btn-compact" type="button">
+                  同步
+                </button>
+              </div>
+
+              <div class="metrics-grid">
+                <div class="metric-box">
+                  <span class="metric-label">模型 / 档位</span>
+                  <strong id="metric-model" class="metric-value">-</strong>
+                </div>
+                <div class="metric-box">
+                  <span class="metric-label">步数 / 耗时</span>
+                  <strong id="metric-steps" class="metric-value">-</strong>
+                </div>
+                <div class="metric-box">
+                  <span class="metric-label">已确认 / 预估费用</span>
+                  <strong id="metric-cost" class="metric-value">-</strong>
+                </div>
+                <div class="metric-box">
+                  <span class="metric-label">远端会话</span>
+                  <strong id="metric-remote" class="metric-value">-</strong>
+                </div>
+              </div>
+              <p id="metric-remote-detail" class="field-hint mono-text"></p>
+            </div>
+
+            <section
+              id="card-unknown-reconcile"
+              class="card card-danger stack-md hidden"
+              aria-label="未核对 Unknown 写动作强阻断提醒"
+            >
+              <div class="card-banner-title">
+                <span class="pill pill-danger">强制阻断</span>
+                <h3>存在未核对的 Unknown 写动作，严禁跳过或盲目重放</h3>
+              </div>
+              <p class="field-hint">
+                以下变更动作因超时或断链导致远端落地状态未知。必须先确认已完成只读核对动作，并提交核对收敛结论（<code>reconcile</code>）后才可继续。
+              </p>
+              <div id="unknown-actions-list" class="stack-md"></div>
+            </section>
+
+            <section
+              id="card-approval"
+              class="card card-danger stack-md hidden"
+              aria-label="高风险动作人工审批"
+            >
+              <div class="card-banner-title">
+                <span class="pill pill-danger">待审批</span>
+                <h3>请核对动作详情与参数指纹</h3>
+              </div>
+              <p class="field-hint">
+                批准请求将严格携带当前动作指纹（<code>expected_fingerprint</code>）及活跃远端会话标识与代际号，防止 TOCTOU 篡改或跨会话误批。
+              </p>
+              <div id="approval-actions-list" class="stack-md"></div>
+            </section>
+
+            <section
+              id="card-need-info"
+              class="card card-warning stack-md hidden"
+              aria-label="补充信息"
+            >
+              <div class="card-banner-title">
+                <span class="pill pill-warning">NeedInfo</span>
+                <h3>补充现场说明或图片</h3>
+              </div>
+              <form id="reply-form" class="stack-md" autocomplete="off">
+                <textarea
+                  id="reply-text"
+                  class="textarea-input"
+                  rows="3"
+                  placeholder="输入补充说明、日志片段或回答 AI 的问题……"
+                ></textarea>
+                <div class="field-group">
+                  <label class="field-label" for="reply-files">补传截图（可选）</label>
+                  <input
+                    id="reply-files"
+                    class="file-input"
+                    type="file"
+                    accept="image/png,image/jpeg,image/webp,image/gif"
+                    multiple
+                  />
+                  <div id="reply-previews" class="preview-grid"></div>
+                </div>
+                <button id="btn-submit-reply" class="btn btn-primary btn-block" type="submit">
+                  发送补充回复
+                </button>
+              </form>
+            </section>
+
+            <section
+              id="card-access-code"
+              class="card card-warning stack-md hidden"
+              aria-label="补填或更换远端控制码"
+            >
+              <div class="card-banner-title">
+                <span id="access-code-badge" class="pill pill-warning">NeedAccessCode</span>
+                <h3 id="access-code-title">补填 / 更换远端控制码</h3>
+              </div>
+              <p id="access-code-desc" class="field-hint">
+                控制码仅在服务端内存短时用于配对，提交成功后输入框将立即清零，不落盘、不回显。
+              </p>
+              <form id="access-code-form" class="stack-md" autocomplete="off">
+                <div class="secret-input-row">
+                  <input
+                    id="detail-access-code-input"
+                    class="text-input mono-input"
+                    type="password"
+                    autocomplete="off"
+                    spellcheck="false"
+                    placeholder="输入 9 位或 36 位远端控制码"
+                    required
+                  />
+                  <button
+                    id="detail-code-toggle"
+                    class="btn btn-secondary btn-compact"
+                    type="button"
+                  >
+                    显示
+                  </button>
+                </div>
+                <button id="btn-submit-access-code" class="btn btn-primary btn-block" type="submit">
+                  提交控制码并继续
+                </button>
+              </form>
+            </section>
+
+            <section
+              id="card-context-selection"
+              class="card card-warning stack-md hidden"
+              aria-label="确认项目背景归属"
+            >
+              <div class="card-banner-title">
+                <span class="pill pill-warning">NeedContextSelection</span>
+                <h3>请确认所属项目背景</h3>
+              </div>
+              <p class="field-hint">
+                候选识别模式在确认归属前保持只读锁定。请勾选符合现场环境的项目背景来源：
+              </p>
+              <form id="context-confirm-form" class="stack-md">
+                <div id="context-confirm-list" class="check-list"></div>
+                <button id="btn-submit-context" class="btn btn-primary btn-block" type="submit">
+                  确认项目背景归属
+                </button>
+              </form>
+            </section>
+
+            <section
+              id="card-budget-top-up"
+              class="card card-warning stack-md hidden"
+              aria-label="单轮预算续杯"
+            >
+              <div class="card-banner-title">
+                <span class="pill pill-warning">BudgetTopUp</span>
+                <h3>单轮步数 / 耗时已达软上限</h3>
+              </div>
+              <p class="field-hint">
+                您可授权单轮预算续杯让 AI 继续执行，或在下方常驻控制区切换更高配模型与推理档位。
+              </p>
+              <button id="btn-top-up" class="btn btn-primary btn-block" type="button">
+                授权单轮预算续杯
+              </button>
+            </section>
+
+            <section
+              id="card-human-takeover"
+              class="card card-info stack-md hidden"
+              aria-label="人工接管状态"
+            >
+              <div class="card-banner-title">
+                <span class="pill pill-info">HumanTakeover</span>
+                <h3>当前已由人工接管（远端会话保持连接）</h3>
+              </div>
+              <p class="field-hint">
+                AI 自动化已暂停，远端会话仍保持活跃供您核查。完成手工处置后可附简要说明恢复 AI 继续排查。
+              </p>
+              <form id="resume-form" class="stack-md" autocomplete="off">
+                <input
+                  id="resume-summary-input"
+                  class="text-input"
+                  type="text"
+                  placeholder="可选：简述人工操作内容，便于 AI 核对现场状态"
+                />
+                <button id="btn-resume-ai" class="btn btn-primary btn-block" type="submit">
+                  恢复 AI 继续
+                </button>
+              </form>
+            </section>
+
+            <section
+              id="card-human-confirm"
+              class="card card-info stack-md hidden"
+              aria-label="工单人工最终确认"
+            >
+              <div class="card-banner-title">
+                <span class="pill pill-info">人工最终确认</span>
+                <h3>确认本工单最终处理结果</h3>
+              </div>
+              <p class="field-hint">
+                AI 结案结论与人工最终确认相互独立。请根据现场实际情况记录最终确认结果：
+              </p>
+              <input
+                id="confirm-note-input"
+                class="text-input"
+                type="text"
+                placeholder="可选：补充人工验收备注或放弃原因"
+              />
+              <div class="confirm-btn-row">
+                <button
+                  id="btn-confirm-resolved"
+                  class="btn btn-success"
+                  type="button"
+                  data-confirmation="confirmed_resolved"
+                >
+                  已解决
+                </button>
+                <button
+                  id="btn-confirm-unresolved"
+                  class="btn btn-secondary"
+                  type="button"
+                  data-confirmation="marked_unresolved"
+                >
+                  未解决 / 放弃
+                </button>
+                <button
+                  id="btn-confirm-reopen"
+                  class="btn btn-warning"
+                  type="button"
+                  data-confirmation="reopened"
+                >
+                  重开工单
+                </button>
+              </div>
+            </section>
+
+            <section id="card-controls" class="card stack-md" aria-label="常驻控制区">
+              <h3 class="section-heading">常驻控制</h3>
+
+              <div class="control-block">
+                <span class="field-label">中途切换模型与推理档位</span>
+                <div class="switch-model-row">
+                  <select id="detail-model-select" class="select-input"></select>
+                  <select id="detail-effort-select" class="select-input"></select>
+                  <button id="btn-switch-model" class="btn btn-secondary" type="button">
+                    切换
+                  </button>
+                </div>
+              </div>
+
+              <div class="control-action-row">
+                <button id="btn-takeover" class="btn btn-secondary" type="button">
+                  人工接管
+                </button>
+                <button id="btn-emergency-stop-open" class="btn btn-danger" type="button">
+                  紧急停止
+                </button>
+              </div>
+
+              <div id="emergency-confirm-box" class="danger-confirm-box stack-sm hidden">
+                <p class="danger-confirm-text">
+                  确认立即紧急停止该工单？将立即抢占当前任务、请求远端急停并释放会话，工单将进入 Aborted 结案态。
+                </p>
+                <input
+                  id="emergency-reason-input"
+                  class="text-input"
+                  type="text"
+                  placeholder="可选：填写急停原因"
+                />
+                <div class="row-gap-sm">
+                  <button id="btn-emergency-stop-confirm" class="btn btn-danger" type="button">
+                    确认立即急停
+                  </button>
+                  <button id="btn-emergency-stop-cancel" class="btn btn-secondary" type="button">
+                    取消
+                  </button>
+                </div>
+              </div>
+
+              <div id="detail-notify-block" class="control-block">
+                <div class="field-label-row">
+                  <span class="field-label">本工单通知策略</span>
+                  <label class="inline-check">
+                    <input id="detail-notify-muted" type="checkbox" />
+                    <span>静音</span>
+                  </label>
+                </div>
+                <div id="detail-notify-channels" class="check-list"></div>
+                <div class="row-gap-sm">
+                  <button id="btn-save-notify" class="btn btn-secondary btn-compact" type="button">
+                    保存通知策略
+                  </button>
+                  <span id="detail-notify-summary" class="field-hint"></span>
+                </div>
+                <div id="detail-notify-deliveries" class="delivery-list"></div>
+              </div>
+            </section>
+
+            <section id="card-actions" class="card stack-sm" aria-label="动作记录">
+              <div class="field-label-row">
+                <h3 class="section-heading">动作与审批记录</h3>
+                <span id="detail-actions-count" class="field-hint">0 条</span>
+              </div>
+              <div id="detail-actions-list" class="stack-sm"></div>
+            </section>
+
+            <section id="card-timeline" class="card stack-sm" aria-label="实时事件时间线">
+              <div class="field-label-row">
+                <h3 class="section-heading">实时事件时间线</h3>
+                <span id="detail-timeline-count" class="field-hint">0 条</span>
+              </div>
+              <ol id="detail-timeline" class="timeline-list"></ol>
+            </section>
+          </div>
+        </section>
+      </main>
+    </div>
+  </body>
+</html>

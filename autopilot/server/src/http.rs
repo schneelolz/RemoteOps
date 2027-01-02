@@ -23,7 +23,7 @@ use axum::{
 };
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
 use futures_util::Stream;
-use remoteops_ai::{AiProtocol, MAX_IMAGE_BYTES};
+use remoteops_ai::{AiProtocol, MAX_IMAGE_BYTES, MAX_IMAGES_PER_REQUEST};
 use remoteops_autopilot_core::{
     ActionFingerprint, ActionId, ActionKind, ActionRecord, ActionStatus, ApprovalId,
     ApprovalRecord, ApprovalSource, ApprovalValidationError, AutopilotEngine, BudgetSpent,
@@ -51,7 +51,8 @@ use zeroize::Zeroize as _;
 use crate::{
     attachments::{AttachmentError, DiskAttachmentStore},
     auth::{BearerTokenAuth, require_bearer_auth},
-    context::{ContextCatalogEntry, ContextRegistry},
+    context::{ContextCatalogEntry, ContextRegistry, MAX_CANDIDATE_CONTEXT_SOURCES},
+    web::WebAssets,
 };
 
 const ATTACHMENT_BODY_LIMIT_BYTES: usize = MAX_IMAGE_BYTES + 1024;
@@ -144,14 +145,20 @@ impl AppState {
     }
 }
 
-/// 组装核心无头 HTTP + SSE 路由（含模型池/背景目录与中途切模型、续杯、候选确认接口）。
+/// 组装核心无头 HTTP + SSE 与默认单二进制内嵌静态前端路由。
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_web_assets(state, WebAssets::embedded())
+}
+
+/// 组装核心无头 HTTP + SSE 与指定静态前端资源（内嵌或 `--web-dir` 覆盖）的完整路由。
+pub fn build_router_with_web_assets(state: AppState, web_assets: WebAssets) -> Router {
     let attachment_upload_route = Router::new()
         .route("/attachments", post(upload_attachment))
         .layer(DefaultBodyLimit::max(ATTACHMENT_BODY_LIMIT_BYTES));
 
     let api_v1 = Router::new()
         .merge(attachment_upload_route)
+        .route("/capabilities", get(get_capabilities))
         .route("/models", get(list_models))
         .route("/contexts", get(list_contexts))
         .route("/notification-channels", get(list_notification_channels))
@@ -188,10 +195,17 @@ pub fn build_router(state: AppState) -> Router {
             require_bearer_auth,
         ));
 
+    let web_routes = Router::new()
+        .route("/", get(crate::web::serve_index))
+        .route("/index.html", get(crate::web::serve_index))
+        .route("/assets/{file}", get(crate::web::serve_asset))
+        .with_state(web_assets);
+
     Router::new()
         .route("/healthz", get(healthz))
         .nest("/api/v1", api_v1)
         .with_state(state)
+        .merge(web_routes)
 }
 
 // ============================================================================
@@ -272,6 +286,25 @@ pub struct SwitchModelHttpRequest {
 pub struct ConfirmContextHttpRequest {
     /// 确认归属的 `Project` 作用域背景来源 ID 列表。
     pub selected_context_sources: Vec<String>,
+}
+
+/// `GET /api/v1/capabilities` 脱敏能力摘要响应（绝不含任何 Relay 地址、密钥、数据库路径或通知凭据）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapabilitiesResponse {
+    /// 当前是否已配置并连接 `RemoteOps` Relay。
+    pub relay_configured: bool,
+    /// 当前服务端是否显式开启受控审批写能力。
+    pub allow_controlled_writes: bool,
+    /// 当前允许建单请求的权限档位列表（绝不出现 `full_access`）。
+    pub allowed_permission_levels: Vec<PermissionLevel>,
+    /// 当前是否存在至少 1 个已启用的外部通知通道。
+    pub notifications_configured: bool,
+    /// 单条消息允许附带的图片附件数量上限。
+    pub max_attachments: usize,
+    /// 单张图片附件允许的最大字节数上限。
+    pub max_attachment_bytes: usize,
+    /// 多背景候选识别模式允许传入的候选来源数量上限。
+    pub max_candidate_context_sources: usize,
 }
 
 /// `GET /api/v1/models` 响应体。
@@ -807,6 +840,33 @@ async fn healthz(State(state): State<AppState>) -> Json<serde_json::Value> {
         "relay_configured": state.relay_configured,
         "controlled_writes_enabled": state.allow_controlled_writes,
     }))
+}
+
+// ============================================================================
+// 路由 1A：GET /api/v1/capabilities（脱敏能力摘要，严禁泄露任何内部地址或凭据）
+// ============================================================================
+
+async fn get_capabilities(State(state): State<AppState>) -> Json<CapabilitiesResponse> {
+    let allowed_permission_levels = if state.allow_controlled_writes {
+        vec![PermissionLevel::ReadOnly, PermissionLevel::ExternalApproval]
+    } else {
+        vec![PermissionLevel::ReadOnly]
+    };
+    let notifications_configured = state
+        .notification_registry
+        .catalog()
+        .iter()
+        .any(|channel| channel.enabled);
+
+    Json(CapabilitiesResponse {
+        relay_configured: state.relay_configured,
+        allow_controlled_writes: state.allow_controlled_writes,
+        allowed_permission_levels,
+        notifications_configured,
+        max_attachments: MAX_IMAGES_PER_REQUEST,
+        max_attachment_bytes: MAX_IMAGE_BYTES,
+        max_candidate_context_sources: MAX_CANDIDATE_CONTEXT_SOURCES,
+    })
 }
 
 // ============================================================================
